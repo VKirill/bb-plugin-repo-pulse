@@ -116,7 +116,13 @@ export default async function plugin(bb: BbPluginApi) {
     },
     logger: bb.log,
   });
-  await dispatchService.loadInstalled();
+  try {
+    await dispatchService.loadInstalled();
+  } catch {
+    bb.log.warn(
+      "[server] Deferred initial plugin inventory load until first request",
+    );
+  }
 
   registerDispatchHandlers({
     bb,

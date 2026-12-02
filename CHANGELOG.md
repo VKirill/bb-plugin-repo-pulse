@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-03
 
 - Refactor the plugin to the Structured Modules (Technical Layer) architecture: `src/contracts/`, `src/shared/`, and `src/modules/{settings,placement,checks,policy,review,activity,dispatch,schedule}/` now carry the implementation; `server.ts`, `host.ts`, and `app.tsx` are thin BB runtime entries, while legacy root files remain backward-compatible re-export shims.
 - Add native `<plugin> -> PR` child groups for repository sections through `project-folders` `group_create`, place PR root threads there with `thread_place`, and recursively place child and grandchild subthreads from `thread.created` lineage tracking.
