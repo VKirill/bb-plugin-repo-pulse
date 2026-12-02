@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeThreadResponse,
@@ -332,7 +332,7 @@ describe("PR automation lifecycle", () => {
       expect(mergePrompt).toContain("REPO PULSE — GREEN-LANE MERGE STAGE");
       expect(mergePrompt).toContain("test-bench");
       expect(mergePrompt).toContain(
-        "gh pr merge 7 --repo owner/repo --squash --auto",
+        "gh pr merge 7 --repo owner/repo --squash --auto --match-head-commit sha_green_1",
       );
       expect(sendInputs(h)[0].threadId).toBe("thr_root");
 
@@ -428,4 +428,144 @@ describe("PR automation lifecycle", () => {
       }
     },
   );
+
+  it("blocks green-lane auto-merge when a new headSha is pushed during review", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const fixture = greenFixture({ headSha: "sha_green_1" });
+      installGithubFetch(fixture);
+      h = await setupAutomationHost();
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      expect(JSON.stringify(spawnInputs(h)[0])).toContain(
+        "REPO PULSE — PR REVIEW STAGE",
+      );
+
+      // Author pushes an unreviewed commit while AI review is running.
+      fixture.headSha = "sha_green_2";
+      fixture.files = [
+        { filename: "src/feature.ts", additions: 24, deletions: 2 },
+      ];
+      await h.harness.behavior.callRpc("refresh", null);
+      expect((await item(h)).headSha).toBe("sha_green_2");
+
+      await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
+      expect(sendInputs(h)).toHaveLength(0);
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "awaiting_decision",
+        riskLane: "yellow_lane",
+        reviewVerdict: "approve_auto",
+        headSha: "sha_green_2",
+        lastReviewedSha: "sha_green_1",
+      });
+      expect(current.riskReasons).toContain("headShaChanged");
+
+      // A subsequent poll must keep awaiting_decision and never auto-merge the unreviewed SHA.
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      expect(sendInputs(h)).toHaveLength(0);
+      expect((await item(h)).status).toBe("awaiting_decision");
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("blocks green-lane auto-merge when headSha is missing on review completion", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(greenFixture({ headSha: "sha_green_1" }));
+      h = await setupAutomationHost();
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+
+      const stored = await h.bb.storage.kv.get<any>("item:owner/repo:pr:101");
+      const { headSha: _dropped, ...withoutHeadSha } = stored;
+      await h.bb.storage.kv.set("item:owner/repo:pr:101", withoutHeadSha);
+      h = await h.harness.lifecycle.reload(plugin);
+      const reloadWarnSpy = vi.spyOn(h.bb.log, "warn");
+
+      await h.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: makeThreadResponse({ id: "thr_root", status: "idle" }),
+        lastAssistantText: "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto",
+      });
+
+      expect(sendInputs(h)).toHaveLength(0);
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "awaiting_decision",
+        riskLane: "yellow_lane",
+        reviewVerdict: "approve_auto",
+        lastReviewedSha: "sha_green_1",
+      });
+      expect(current.riskReasons).toContain("headShaChanged");
+      expect(
+        [...warnSpy.mock.calls, ...reloadWarnSpy.mock.calls].some((args) =>
+          String(args[0]).includes("[FIX]"),
+        ),
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("logs a warning and falls back to failedCheckNames when check-runs fetch fails during feedback dispatch", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      let checkRunsCalls = 0;
+      const baseFixture = greenFixture({
+        headSha: "sha_fail_fallback",
+        checks: [
+          { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+          {
+            name: "test (windows)",
+            status: "completed",
+            conclusion: "failure",
+          },
+          { name: "test (macos)", status: "completed", conclusion: "success" },
+        ],
+      });
+      installGithubFetch(baseFixture);
+      const baseFetch = globalThis.fetch;
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(String(input));
+        if (
+          url.pathname ===
+            "/repos/owner/repo/commits/sha_fail_fallback/check-runs" &&
+          ++checkRunsCalls >= 2
+        )
+          return new Response("server error", { status: 500 });
+        return baseFetch(input, init);
+      };
+      h = await setupAutomationHost();
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      const prompt = JSON.stringify(spawnInputs(h)[0]);
+      expect(prompt).toContain("REPO PULSE — PR FAILURE FEEDBACK STAGE");
+      expect(prompt).toContain("test (windows)");
+      expect(
+        warnSpy.mock.calls.some((args) =>
+          String(args[0]).includes("Failed to fetch check-runs"),
+        ),
+      ).toBe(true);
+      expect(
+        warnSpy.mock.calls.some((args) =>
+          String(args[0]).includes("Failed to collect failed check excerpt"),
+        ),
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
 });

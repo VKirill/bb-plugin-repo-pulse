@@ -317,6 +317,21 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       if (prRun.phase === "review") {
         const verdict = parseReviewVerdict(assistantText);
         const config = deps.getConfig();
+        if (!item.headSha || item.headSha !== prRun.headSha) {
+          deps.logger?.warn?.(
+            `[FIX] [dispatch] Blocked green-lane merge because PR head SHA changed during review: ${item.repo} #${item.number} reviewed=${shortSha(prRun.headSha)} current=${shortSha(item.headSha ?? "unknown")}`,
+          );
+          await put({
+            ...item,
+            lastReviewedSha: prRun.headSha,
+            ...(verdict ? { reviewVerdict: verdict } : {}),
+            riskLane: "yellow_lane",
+            riskReasons: ["headShaChanged"],
+            status: "awaiting_decision",
+          });
+          publish();
+          return;
+        }
         const risk = evaluatePrRisk({
           author: item.author,
           owner: config.owner,
@@ -339,6 +354,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         };
 
         if (verdict === "approve_auto" && risk.eligibleForAutoMerge) {
+          deps.logger?.info?.(
+            `[FIX] [dispatch] Verified PR head SHA pin before green-lane merge: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
           try {
             const rows = await deps.projectFolders.list();
             const route = resolveRoute(item.repo, config, rows);
@@ -1051,14 +1069,21 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             let checkRuns: any[] | null = null;
             try {
               checkRuns = await api.checkRuns(item.repo, item.headSha!);
-            } catch {
+            } catch (error) {
+              deps.logger?.warn?.(
+                `[FIX] [dispatch] Failed to fetch check-runs for failure excerpts: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+              );
               checkRuns = null;
             }
             if (checkRuns) {
               let commitStatus: { state?: string } | null = null;
               try {
                 commitStatus = await api.commitStatus(item.repo, item.headSha!);
-              } catch {}
+              } catch (error) {
+                deps.logger?.warn?.(
+                  `[FIX] [dispatch] Failed to fetch commit status for failure excerpts: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+                );
+              }
               summaryChecks = summarizePrChecks(
                 item.headSha!,
                 checkRuns,
@@ -1073,7 +1098,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
               }));
             if (summaryChecks.length)
               failedChecks = await collectFailedCheckExcerpts(
-                { github: api },
+                { github: api, logger: deps.logger },
                 item.repo,
                 summaryChecks,
               );
