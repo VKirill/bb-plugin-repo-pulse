@@ -1,0 +1,1323 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import {
+  actionable,
+  githubItem,
+  installedRepo,
+  mergeItem,
+  threadStatus,
+  type Item,
+} from "../../../activity/index";
+import {
+  Github,
+  type ActivityMeta,
+  type ItemRepository,
+  type PollPluginInventory,
+} from "../../../activity/server/index";
+import { collectFailedCheckExcerpts } from "../../../checks/server/index";
+import { summarizePrChecks } from "../../../checks/index";
+import {
+  evaluatePrRisk,
+  shouldRunReview,
+  shouldSendFailureFeedback,
+} from "../../../policy/index";
+import {
+  findPrGroup,
+  normalizedPath,
+  resolveRoute,
+  type Route,
+  type Section,
+} from "../../../placement/index";
+import {
+  prThreadKey,
+  type PlacementService,
+  type ProjectFoldersClient,
+} from "../../../placement/server/index";
+import {
+  activePhase,
+  analysisPrompt,
+  completion,
+  decisionPrompt,
+  parseReviewVerdict,
+  prCompletion,
+  prFailureFeedbackPrompt,
+  prGreenLaneMergePrompt,
+  prReviewPrompt,
+  type Decision,
+} from "../../../review/index";
+import { nextCheck } from "../../../schedule/index";
+import type { Config } from "../../../settings/index";
+
+const activeThreadStatuses = ["active", "starting", "pending", "stopping"];
+const isActiveThread = (status: string) => activeThreadStatuses.includes(status);
+
+const prRunSchema = z.object({
+  phase: z.enum(["failure_feedback", "review", "green_lane_merge"]),
+  itemId: z.string(),
+  headSha: z.string(),
+});
+type PrRun = z.infer<typeof prRunSchema>;
+type PrPhase = PrRun["phase"];
+
+type Logger = {
+  info?: (message: string) => void;
+  warn?: (message: string) => void;
+  error?: (message: string) => void;
+};
+
+type DispatchKvStorage = {
+  get<T>(key: string): Promise<T | undefined>;
+  set(key: string, value: unknown): Promise<void>;
+  delete?(key: string): Promise<void>;
+};
+
+export type DispatchHostClient = {
+  call(
+    method: "inspect",
+    input: { path: string; repo: string },
+    options: { hostId: string; signal?: AbortSignal },
+  ): Promise<{ path: string }>;
+  call(
+    method: "scan",
+    input: { root: string },
+    options: { hostId: string; signal?: AbortSignal },
+  ): Promise<Record<string, string>>;
+};
+
+type ConfigRepositoryLike = {
+  saveConfig(config: Config): Promise<Config>;
+  resolveGithubToken(): Promise<string | undefined>;
+};
+
+type PollServiceLike = {
+  poll(serviceSignal?: AbortSignal): Promise<ActivityMeta>;
+};
+
+export type DispatchServiceDependencies = {
+  plugins: BbPluginApi["sdk"]["plugins"];
+  threads: BbPluginApi["sdk"]["threads"];
+  realtime: BbPluginApi["realtime"];
+  host: DispatchHostClient;
+  kv: DispatchKvStorage;
+  configRepo: ConfigRepositoryLike;
+  itemRepo: ItemRepository;
+  projectFolders: ProjectFoldersClient;
+  placementService: PlacementService;
+  pollService: PollServiceLike;
+  items: Map<string, Item>;
+  archivedRepos: Set<string>;
+  lifecycle: AbortController;
+  getConfig(): Config;
+  setConfig(config: Config): void;
+  getMeta(): ActivityMeta;
+  setMeta(meta: ActivityMeta): void;
+  getScheduledAt(): string | null;
+  setScheduledAt(value: string | null): void;
+  fetcher?: typeof fetch;
+  logger?: Logger;
+};
+
+type ReadyRoute = Route & { folderId: string };
+
+type DispatchPrPhaseInput = {
+  item: Item;
+  headSha: string;
+  phase: PrPhase;
+  prompt: string;
+  route: ReadyRoute;
+  prGroupId: string;
+  checkoutPath: string;
+  nextStatus: Item["status"];
+  extraPatch?: Partial<Item>;
+};
+
+const errorMessage = (error: unknown, fallback = "dispatchFailed") =>
+  error instanceof Error ? error.message : fallback;
+
+const shortSha = (sha: string) => sha.slice(0, 7);
+
+export function createDispatchService(deps: DispatchServiceDependencies) {
+  let inactivePlugins = new Set<string>();
+  let activePlugins = new Set<string>();
+  let aliases: { repo: string; names: string[] }[] = [];
+
+  async function loadInstalled(
+    repos = [
+      ...new Set([
+        ...Object.keys(deps.getConfig().checkouts),
+        ...deps.getConfig().repositories,
+      ]),
+    ],
+  ): Promise<PollPluginInventory> {
+    const config = deps.getConfig();
+    const { plugins } = await deps.plugins.list();
+    aliases = plugins.flatMap((plugin) => {
+      const repo = installedRepo(plugin, config.owner, repos);
+      return repo
+        ? [
+            {
+              repo,
+              names: [
+                plugin.id,
+                plugin.name ?? "",
+                repo.split("/")[1].replace(/^bb-plugin-/, ""),
+              ],
+            },
+          ]
+        : [];
+    });
+    activePlugins = new Set(
+      plugins
+        .filter((plugin) => plugin.enabled)
+        .map((plugin) => installedRepo(plugin, config.owner, repos))
+        .filter((repo): repo is string => !!repo)
+        .map((repo) => repo.toLowerCase()),
+    );
+    inactivePlugins = new Set(
+      plugins
+        .filter((plugin) => !plugin.enabled)
+        .map((plugin) => installedRepo(plugin, config.owner, repos))
+        .filter((repo): repo is string => !!repo)
+        .map((repo) => repo.toLowerCase()),
+    );
+    return { aliases, activePlugins, inactivePlugins };
+  }
+
+  const watching = (repo: string) => {
+    const config = deps.getConfig();
+    return (
+      !inactivePlugins.has(repo.toLowerCase()) &&
+      !deps.archivedRepos.has(repo.toLowerCase()) &&
+      !config.excludedRepositories.some(
+        (entry) => entry.toLowerCase() === repo.toLowerCase(),
+      )
+    );
+  };
+
+  const displayItem = (item: Item): Item => {
+    const config = deps.getConfig();
+    return {
+      ...item,
+      ignored:
+        item.sourceRepo === "get-bb/marketplace"
+          ? config.excludedRepositories.some(
+              (entry) => entry.toLowerCase() === item.repo.toLowerCase(),
+            )
+          : !watching(item.repo) ||
+            (item.kind === "ci" && !activePlugins.has(item.repo.toLowerCase())),
+    };
+  };
+
+  const attention = () =>
+    [...deps.items.values()].filter((item) => actionable(displayItem(item)))
+      .length;
+
+  const snapshot = () => ({
+    ...deps.getMeta(),
+    nextCheck: deps.getScheduledAt(),
+    timeZone: deps.getConfig().schedule.timeZone,
+    items: [...deps.items.values()]
+      .map(displayItem)
+      .sort((a, b) => b.updated.localeCompare(a.updated))
+      .slice(0, 2000),
+    count: attention(),
+  });
+
+  const publish = () =>
+    deps.realtime.publish("changed", { count: attention() });
+
+  async function put(item: Item) {
+    deps.items.set(item.id, item);
+    await deps.itemRepo.saveItem(item);
+  }
+
+  async function saveConfigState(next: Config): Promise<Config> {
+    const saved = await deps.configRepo.saveConfig(next);
+    deps.setConfig(saved);
+    return saved;
+  }
+
+  async function createGithub(signal = deps.lifecycle.signal) {
+    const budget = await deps.itemRepo.loadAnonymousBudget();
+    const credential = await deps.configRepo.resolveGithubToken();
+    const limits = await deps.itemRepo.loadRateLimits(credential);
+    const api = new Github(
+      credential,
+      {
+        get: (key) => deps.itemRepo.getCache(key),
+        set: (key, value) => deps.itemRepo.setCache(key, value),
+      },
+      deps.fetcher ?? fetch,
+      budget,
+      signal,
+      limits,
+    );
+    return { api, budget, credential };
+  }
+
+  async function persistGithub(state: {
+    api: Github;
+    budget: { used: number; reset: number };
+    credential?: string;
+  }) {
+    await deps.itemRepo.saveRateLimits(state.credential, state.api.limits);
+    await deps.itemRepo.saveAnonymousBudget(state.budget);
+  }
+
+  const prRunKey = (threadId: string) => "pr-run:" + threadId;
+
+  async function readPrRun(threadId: string): Promise<PrRun | undefined> {
+    const parsed = prRunSchema.safeParse(await deps.kv.get(prRunKey(threadId)));
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  async function clearPrRun(threadId: string) {
+    if (deps.kv.delete) await deps.kv.delete(prRunKey(threadId));
+    else await deps.kv.set(prRunKey(threadId), null);
+  }
+
+  async function handleThreadIdleOrDone(
+    threadId: string,
+    assistantText: string | null | undefined,
+    isActive: boolean,
+  ) {
+    if (isActive) {
+      for (const item of deps.items.values())
+        if (item.threadId === threadId) await put(threadStatus(item, true));
+      publish();
+      return;
+    }
+
+    const prRun = await readPrRun(threadId);
+    const automationItem = prRun ? deps.items.get(prRun.itemId) : undefined;
+    if (prRun && automationItem?.threadId === threadId) {
+      await clearPrRun(threadId);
+      const item = automationItem;
+      if (prRun.phase === "failure_feedback") {
+        const result = prCompletion(assistantText);
+        if (result === "feedback_sent") {
+          await put({
+            ...item,
+            status: "waiting",
+            lastFeedbackSha: prRun.headSha,
+          });
+          deps.logger?.info?.(
+            `[dispatch] PR failure feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
+        } else {
+          await put({ ...item, status: "awaiting_decision" });
+          deps.logger?.warn?.(
+            `[dispatch] PR failure feedback unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
+        }
+        publish();
+        return;
+      }
+
+      if (prRun.phase === "review") {
+        const verdict = parseReviewVerdict(assistantText);
+        const config = deps.getConfig();
+        const risk = evaluatePrRisk({
+          author: item.author,
+          owner: config.owner,
+          changedFiles: item.prFiles ?? [],
+          changedLines: item.prChangedLines ?? 0,
+          checksState: item.prChecksState ?? "pending",
+          reviewVerdict: verdict,
+          isDraft: item.isDraft,
+          isMarketplace: false,
+          policy: config.prAutomation,
+        });
+        deps.logger?.info?.(
+          `[dispatch] PR review finished: ${item.repo} #${item.number} verdict=${verdict ?? "unparsed"} lane=${risk.lane} reasons=${risk.reasons.join(",") || "none"} sha=${shortSha(prRun.headSha)}`,
+        );
+        const baseFields: Partial<Item> = {
+          lastReviewedSha: prRun.headSha,
+          ...(verdict ? { reviewVerdict: verdict } : {}),
+          riskLane: risk.lane,
+          riskReasons: risk.reasons,
+        };
+
+        if (verdict === "approve_auto" && risk.eligibleForAutoMerge) {
+          try {
+            const rows = await deps.projectFolders.list();
+            const route = resolveRoute(item.repo, config, rows);
+            if (route.status !== "ready" || !route.folderId)
+              throw Error(route.status);
+            const checked = await deps.host.call(
+              "inspect",
+              { path: route.checkoutPath, repo: item.repo },
+              { hostId: route.hostId, signal: deps.lifecycle.signal },
+            );
+            const prGroupId =
+              item.prGroupId ??
+              (
+                await deps.placementService.ensurePrGroup(
+                  {
+                    projectId: route.projectId,
+                    folderId: route.folderId,
+                    hostId: route.hostId,
+                  },
+                  rows,
+                  config.prAutomation.prGroupName,
+                )
+              ).id;
+            const prompt = prGreenLaneMergePrompt({
+              config,
+              item,
+              checkout: checked.path,
+              headSha: prRun.headSha,
+              runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+            });
+            await dispatchPrPhase({
+              item: { ...item, ...baseFields },
+              headSha: prRun.headSha,
+              phase: "green_lane_merge",
+              prompt,
+              route: { ...route, folderId: route.folderId },
+              prGroupId,
+              checkoutPath: checked.path,
+              nextStatus: "implementing",
+            });
+            deps.logger?.info?.(
+              `[dispatch] Dispatched green-lane merge: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            );
+          } catch (error) {
+            const riskReasons = [
+              ...risk.reasons,
+              ...(risk.reasons.includes("autoMergeDispatchFailed")
+                ? []
+                : ["autoMergeDispatchFailed"]),
+            ];
+            deps.logger?.warn?.(
+              `[dispatch] Green-lane merge dispatch blocked: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+            );
+            await put({
+              ...item,
+              ...baseFields,
+              status: "awaiting_decision",
+              riskLane: "yellow_lane",
+              riskReasons,
+            });
+          }
+        } else if (verdict === "request_changes") {
+          await put({ ...item, ...baseFields, status: "waiting" });
+        } else {
+          if (!verdict || verdict === "approve_auto")
+            deps.logger?.warn?.(
+              `[dispatch] PR auto-merge skipped: ${item.repo} #${item.number} reasons=${risk.reasons.join(",") || "unparsedVerdict"}`,
+            );
+          await put({ ...item, ...baseFields, status: "awaiting_decision" });
+        }
+        publish();
+        return;
+      }
+
+      const result = prCompletion(assistantText);
+      if (result === "done") {
+        await put({ ...item, status: "done" });
+        deps.logger?.info?.(
+          `[dispatch] Green-lane merge finished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+        );
+      } else if (result === "feedback_sent") {
+        await put({
+          ...item,
+          status: "waiting",
+          lastFeedbackSha: prRun.headSha,
+        });
+        deps.logger?.info?.(
+          `[dispatch] Green-lane test feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+        );
+      } else {
+        await put({ ...item, status: "awaiting_decision" });
+        deps.logger?.warn?.(
+          `[dispatch] Green-lane merge unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+        );
+      }
+      publish();
+      return;
+    }
+
+    if (prRun) await clearPrRun(threadId);
+    const result = completion(assistantText);
+    for (const item of deps.items.values())
+      if (item.threadId === threadId)
+        await put(threadStatus(item, false, result));
+    publish();
+  }
+
+  async function reconcile() {
+    const ids = [
+      ...new Set(
+        [...deps.items.values()]
+          .filter((item) => activePhase(item.status) && item.threadId)
+          .map((item) => item.threadId!),
+      ),
+    ];
+    for (const id of ids) {
+      try {
+        const thread = await deps.threads.get({ threadId: id });
+        if (isActiveThread(thread.status)) continue;
+        const prRun = await readPrRun(id);
+        let output: string | null | undefined;
+        if (
+          prRun ||
+          [...deps.items.values()].some(
+            (item) => item.threadId === id && item.status === "implementing",
+          )
+        ) {
+          try {
+            output = (await deps.threads.output({ threadId: id })).output;
+          } catch {}
+        }
+        await handleThreadIdleOrDone(id, output, false);
+      } catch {
+        for (const item of deps.items.values())
+          if (item.threadId === id && activePhase(item.status))
+            await put(threadStatus(item, false));
+      }
+    }
+  }
+
+  async function scan() {
+    const config = deps.getConfig();
+    if (!config.hostId || !config.scanRoot) throw Error("configureHost");
+    const found = await deps.host.call(
+      "scan",
+      { root: config.scanRoot },
+      { hostId: config.hostId, signal: deps.lifecycle.signal },
+    );
+    // A fresh scan wins: a moved checkout must not keep its old path forever.
+    const next = {
+      ...config,
+      checkouts: { ...config.checkouts, ...found },
+    };
+    await saveConfigState(next);
+    return next.checkouts;
+  }
+
+  async function routes() {
+    const config = deps.getConfig();
+    const rows = await deps.projectFolders.list();
+    const repos = [
+      ...new Set([
+        ...Object.keys(config.checkouts),
+        ...Object.keys(config.bindings),
+        ...[...deps.items.values()].map((item) => item.repo),
+        ...config.repositories,
+      ]),
+    ];
+    return {
+      sections: rows,
+      routes: repos.map((repo) => {
+        const route = resolveRoute(repo, config, rows);
+        return {
+          ...route,
+          prGroupId: route.folderId
+            ? (findPrGroup(
+                rows,
+                route.folderId,
+                config.prAutomation.prGroupName,
+              )?.id ?? null)
+            : null,
+        };
+      }),
+    };
+  }
+
+  async function bindSection(repo: string, folderId: string | null) {
+    const rows = await deps.projectFolders.list();
+    const config = deps.getConfig();
+    const bindings = { ...config.bindings };
+    if (folderId) {
+      const section = rows.find(
+        (row) => row.id === folderId && row.kind === "folder",
+      );
+      if (!section) throw Error("sectionMissing");
+      const current = resolveRoute(repo, config, rows);
+      if (section.hostId !== current.hostId) throw Error("bindingInvalid");
+      if (!current.checkoutPath) throw Error("configureCheckout");
+      bindings[repo] = {
+        projectId: section.projectId,
+        folderId: section.id,
+        hostId: section.hostId,
+        checkoutPath: current.checkoutPath,
+      };
+    } else delete bindings[repo];
+    const next = { ...config, bindings };
+    await saveConfigState(next);
+    publish();
+    return resolveRoute(repo, next, rows);
+  }
+
+  async function createSection(repo: string) {
+    const rows = await deps.projectFolders.list();
+    const config = deps.getConfig();
+    const route = resolveRoute(repo, config, rows);
+    if (route.status === "ready") return route;
+    if (!route.checkoutPath || !route.hostId || !route.projectId)
+      throw Error("configureCheckout");
+    const checked = await deps.host.call(
+      "inspect",
+      { path: route.checkoutPath, repo },
+      { hostId: route.hostId, signal: deps.lifecycle.signal },
+    );
+    const parent =
+      rows.find(
+        (section) =>
+          section.id === config.parentFolderId &&
+          section.hostId === route.hostId &&
+          section.projectId === route.projectId,
+      ) ??
+      rows.find(
+        (section) =>
+          section.projectId === route.projectId &&
+          section.hostId === route.hostId &&
+          normalizedPath(section.path) === normalizedPath(config.scanRoot),
+      );
+    if (!parent) throw Error("parentMissing");
+    const created = await deps.projectFolders.createSection({
+      projectId: route.projectId,
+      folderId: parent.id,
+      hostId: route.hostId,
+      name: repo
+        .split("/")
+        .pop()!
+        .replace(/^bb-plugin-/, "")
+        .replace(/^bb-/, ""),
+      relativePath: checked.path,
+    });
+    return bindSection(repo, created.id);
+  }
+
+  async function repositoryBusy(repo: string): Promise<boolean> {
+    for (const threadId of new Set(
+      [...deps.items.values()]
+        .filter((item) => item.repo === repo && item.threadId)
+        .map((item) => item.threadId!),
+    )) {
+      const thread = await deps.threads.get({ threadId });
+      if (isActiveThread(thread.status)) return true;
+    }
+    return [...deps.items.values()].some(
+      (item) => item.repo === repo && activePhase(item.status),
+    );
+  }
+
+  async function runUnlocked(id: string, dryRun = false, automatic = false) {
+    const item = deps.items.get(id);
+    if (!item) throw Error("itemMissing");
+    await loadInstalled();
+    if (displayItem(item).ignored) throw Error("notWatching");
+    if (
+      item.reason === "maintainerLabel" ||
+      item.status === "maintainer_waiting"
+    )
+      throw Error("maintainer_waiting");
+    if (item.repo === "get-bb/marketplace") throw Error("marketplaceUnmapped");
+    if (item.status === "awaiting_decision") throw Error("decisionRequired");
+    if (item.closed || ["done", "muted", "rejected"].includes(item.status))
+      throw Error("itemResolved");
+    await reconcile();
+    if (await repositoryBusy(item.repo)) throw Error("repoBusy");
+    if (
+      [...deps.items.values()].some(
+        (entry) =>
+          entry.repo === item.repo && entry.status === "awaiting_decision",
+      )
+    )
+      throw Error("decisionRequired");
+    const config = deps.getConfig();
+    const rows = await deps.projectFolders.list();
+    const route = resolveRoute(item.repo, config, rows);
+    if (route.status !== "ready" || !route.folderId) throw Error(route.status);
+    const checked = await deps.host.call(
+      "inspect",
+      { path: route.checkoutPath, repo: item.repo },
+      { hostId: route.hostId, signal: deps.lifecycle.signal },
+    );
+    const checkoutPath = checked.path;
+    const group = [...deps.items.values()].filter(
+      (entry) =>
+        entry.repo === item.repo &&
+        (entry.id === id ||
+          (entry.status === "new" && actionable(displayItem(entry)))),
+    );
+    const prompt = analysisPrompt(config, group, checkoutPath);
+    const usePrGroup =
+      config.prAutomation.enabled &&
+      (item.kind === "pr" || item.kind === "marketplace");
+    let targetFolderId = route.folderId;
+    if (usePrGroup) {
+      const existingPrGroup = findPrGroup(
+        rows,
+        route.folderId,
+        config.prAutomation.prGroupName,
+      );
+      if (existingPrGroup) targetFolderId = existingPrGroup.id;
+    }
+    if (usePrGroup && !dryRun) {
+      const prGroup = await deps.placementService.ensurePrGroup(
+        {
+          projectId: route.projectId,
+          folderId: route.folderId,
+          hostId: route.hostId,
+        },
+        rows,
+        config.prAutomation.prGroupName,
+      );
+      targetFolderId = prGroup.id;
+    }
+    if (dryRun)
+      return {
+        threadId: null,
+        prompt,
+        checkoutPath,
+        projectId: route.projectId,
+        folderId: targetFolderId,
+      };
+    const thread = await deps.threads.spawn({
+      projectId: route.projectId,
+      environment: {
+        type: "host",
+        hostId: route.hostId,
+        workspace: { type: "unmanaged", path: checkoutPath },
+      },
+      providerId: config.provider,
+      model: config.model,
+      reasoningLevel: config.reasoning,
+      permissionMode: config.permission,
+      prompt,
+      title: `Repo Pulse: ${item.repo}`,
+      pluginMetadata: {
+        repo: item.repo,
+        itemIds: group.map((entry) => entry.id),
+        automatic,
+        phase: "analysis",
+        folderId: targetFolderId,
+        checkoutPath,
+      },
+    });
+    await deps.placementService.placeAndTrackThread({
+      threadId: thread.id,
+      projectId: route.projectId,
+      folderId: route.folderId,
+      targetFolderId,
+      repo: item.repo,
+      isPrGroup: usePrGroup,
+    });
+    for (const entry of group) {
+      const next: Item = {
+        ...entry,
+        status: "analysis",
+        threadId: thread.id,
+        seen: entry.fingerprint,
+        ...(usePrGroup || entry.prGroupId !== undefined
+          ? { prGroupId: usePrGroup ? targetFolderId : entry.prGroupId }
+          : {}),
+      };
+      delete next.decision;
+      await put(next);
+    }
+    publish();
+    return {
+      threadId: thread.id,
+      prompt: "",
+      checkoutPath,
+      projectId: route.projectId,
+      folderId: targetFolderId,
+    };
+  }
+
+  async function decideUnlocked(
+    id: string,
+    decision: Decision,
+    note: string,
+  ) {
+    await reconcile();
+    const item = deps.items.get(id);
+    await loadInstalled();
+    if (item && displayItem(item).ignored) throw Error("notWatching");
+    if (!item?.threadId) throw Error("itemMissing");
+    if (item.status !== "awaiting_decision" || item.closed)
+      throw Error("decisionRequired");
+    const thread = await deps.threads.get({ threadId: item.threadId });
+    if (isActiveThread(thread.status)) throw Error("repoBusy");
+    const config = deps.getConfig();
+    const route = resolveRoute(
+      item.repo,
+      config,
+      await deps.projectFolders.list(),
+    );
+    if (route.status !== "ready") throw Error(route.status);
+    await deps.host.call(
+      "inspect",
+      { path: route.checkoutPath, repo: item.repo },
+      { hostId: route.hostId, signal: deps.lifecycle.signal },
+    );
+    // Persist before send; our dispatch hook recognizes pluginSubmission and never re-enters this queue.
+    await put({ ...item, status: "implementing", decision });
+    try {
+      await deps.threads.send({
+        threadId: item.threadId,
+        input: [
+          {
+            type: "text",
+            mentions: [],
+            text: decisionPrompt(
+              config,
+              [item],
+              route.checkoutPath,
+              decision,
+              note,
+            ),
+          },
+        ],
+        mode: "start",
+        permissionMode: config.permission,
+        pluginSubmission: { pluginId: "repo-pulse", data: { id, decision } },
+      });
+    } catch (error) {
+      await put(item);
+      throw error;
+    }
+    publish();
+    return { threadId: item.threadId };
+  }
+
+  async function batchUnlocked(automatic = false) {
+    await loadInstalled();
+    const threads: string[] = [],
+      errors: string[] = [];
+    const repos = new Set<string>();
+    const repoOrder: string[] = [];
+    const candidates = new Map<string, Item>();
+    const prPlaced = (item: Item) =>
+      item.kind === "pr" || item.kind === "marketplace";
+    for (const item of deps.items.values()) {
+      if (!actionable(displayItem(item)) || item.status !== "new") continue;
+      if (!candidates.has(item.repo)) repoOrder.push(item.repo);
+      const current = candidates.get(item.repo);
+      if (!current || (prPlaced(current) && !prPlaced(item)))
+        candidates.set(item.repo, item);
+    }
+    for (const repo of repoOrder) {
+      const item = candidates.get(repo)!;
+      if (repos.has(item.repo)) continue;
+      repos.add(item.repo);
+      try {
+        const result = await runUnlocked(item.id, false, automatic);
+        if (result.threadId) threads.push(result.threadId);
+      } catch (error) {
+        errors.push(
+          `${item.repo}: ${errorMessage(error, "launchFailed")}`,
+        );
+      }
+    }
+    return { threads, errors };
+  }
+
+  async function ensurePrThreadLineage(
+    threadId: string,
+    input: {
+      projectId: string;
+      folderId: string;
+      prGroupId: string;
+      repo: string;
+    },
+  ) {
+    await deps.kv.set(prThreadKey(threadId), input);
+  }
+
+  async function dispatchPrPhase(input: DispatchPrPhaseInput) {
+    const config = deps.getConfig();
+    const { item, prGroupId } = input;
+    let continueExisting = false;
+    if (item.threadId) {
+      try {
+        const thread = await deps.threads.get({
+          threadId: item.threadId,
+        });
+        continueExisting = !isActiveThread(thread.status);
+      } catch {
+        continueExisting = false;
+      }
+    }
+
+    if (item.threadId && continueExisting) {
+      const threadId = item.threadId;
+      const next: Item = {
+        ...item,
+        status: input.nextStatus,
+        prGroupId,
+        seen: item.fingerprint,
+        ...input.extraPatch,
+      };
+      await put(next);
+      try {
+        await deps.kv.set(prRunKey(threadId), {
+          phase: input.phase,
+          itemId: item.id,
+          headSha: input.headSha,
+        });
+        await ensurePrThreadLineage(threadId, {
+          projectId: input.route.projectId,
+          folderId: input.route.folderId,
+          prGroupId,
+          repo: item.repo,
+        });
+        await deps.threads.send({
+          threadId,
+          input: [
+            {
+              type: "text",
+              mentions: [],
+              text: input.prompt,
+            },
+          ],
+          mode: "start",
+          permissionMode: config.permission,
+          pluginSubmission: {
+            pluginId: "repo-pulse",
+            data: { id: item.id, phase: input.phase, headSha: input.headSha },
+          },
+        });
+      } catch (error) {
+        await put(item);
+        await clearPrRun(threadId);
+        throw error;
+      }
+      publish();
+      return { threadId };
+    }
+
+    const thread = await deps.threads.spawn({
+      projectId: input.route.projectId,
+      environment: {
+        type: "host",
+        hostId: input.route.hostId,
+        workspace: { type: "unmanaged", path: input.checkoutPath },
+      },
+      providerId: config.provider,
+      model: config.model,
+      reasoningLevel: config.reasoning,
+      permissionMode: config.permission,
+      prompt: input.prompt,
+      title: `Repo Pulse PR: ${item.repo} #${item.number}`,
+      pluginMetadata: {
+        repo: item.repo,
+        itemIds: [item.id],
+        automatic: true,
+        phase: input.phase,
+        folderId: prGroupId,
+        checkoutPath: input.checkoutPath,
+        headSha: input.headSha,
+      },
+    });
+    let placed = false;
+    try {
+      await deps.placementService.placeAndTrackThread({
+        threadId: thread.id,
+        projectId: input.route.projectId,
+        folderId: input.route.folderId,
+        targetFolderId: prGroupId,
+        repo: item.repo,
+        isPrGroup: true,
+      });
+      placed = true;
+      await put({
+        ...item,
+        status: input.nextStatus,
+        threadId: thread.id,
+        prGroupId,
+        seen: item.fingerprint,
+        ...input.extraPatch,
+      });
+      await deps.kv.set(prRunKey(thread.id), {
+        phase: input.phase,
+        itemId: item.id,
+        headSha: input.headSha,
+      });
+    } catch (error) {
+      if (placed) {
+        try {
+          await deps.threads.stop({ threadId: thread.id });
+        } catch {}
+      }
+      throw error;
+    }
+    publish();
+    return { threadId: thread.id };
+  }
+
+  async function runPrAutomation() {
+    const config = deps.getConfig();
+    if (!config.prAutomation.enabled) return;
+    let rows: Section[];
+    try {
+      rows = await deps.projectFolders.list();
+    } catch (error) {
+      deps.logger?.warn?.(
+        `[dispatch] PR automation skipped: ${errorMessage(error, "foldersUnavailable")}`,
+      );
+      return;
+    }
+
+    let githubState: Awaited<ReturnType<typeof createGithub>> | null = null;
+    const github = async () => {
+      githubState ??= await createGithub(deps.lifecycle.signal);
+      return githubState;
+    };
+
+    try {
+      const repos = new Set<string>();
+      const candidates = [...deps.items.values()].filter(
+        (item) =>
+          item.kind === "pr" &&
+          !item.closed &&
+          item.sourceRepo !== "get-bb/marketplace" &&
+          !item.isDraft &&
+          !["muted", "done", "rejected"].includes(item.status),
+      );
+      for (const item of candidates) {
+        if (repos.has(item.repo)) continue;
+        const display = displayItem(item);
+        if (display.ignored) continue;
+        const route = resolveRoute(item.repo, config, rows);
+        if (route.status !== "ready" || !route.folderId) {
+          deps.logger?.warn?.(
+            `[dispatch] PR automation route unavailable: ${item.repo} status=${route.status}`,
+          );
+          continue;
+        }
+
+        const active = activePhase(item.status);
+        const failure = shouldSendFailureFeedback(
+          {
+            headSha: item.headSha,
+            lastFeedbackSha: item.lastFeedbackSha,
+            prChecksState: item.prChecksState,
+            closed: item.closed,
+            ignored: display.ignored,
+            active,
+            awaitingDecision: item.status === "awaiting_decision",
+          },
+          config.prAutomation,
+        );
+        const review = shouldRunReview(
+          {
+            headSha: item.headSha,
+            lastReviewedSha: item.lastReviewedSha,
+            prChecksState: item.prChecksState,
+            closed: item.closed,
+            ignored: display.ignored,
+            active,
+            awaitingDecision: item.status === "awaiting_decision",
+          },
+          config.prAutomation,
+        );
+        if (!failure && !review) continue;
+        repos.add(item.repo);
+
+        try {
+          if (await repositoryBusy(item.repo)) continue;
+          const checked = await deps.host.call(
+            "inspect",
+            { path: route.checkoutPath, repo: item.repo },
+            { hostId: route.hostId, signal: deps.lifecycle.signal },
+          );
+          const prGroup = await deps.placementService.ensurePrGroup(
+            {
+              projectId: route.projectId,
+              folderId: route.folderId,
+              hostId: route.hostId,
+            },
+            rows,
+            config.prAutomation.prGroupName,
+          );
+          const readyRoute: ReadyRoute = { ...route, folderId: route.folderId };
+
+          if (failure) {
+            const { api } = await github();
+            let failedChecks: Awaited<
+              ReturnType<typeof collectFailedCheckExcerpts>
+            > = [];
+            let summaryChecks: {
+              name: string;
+              id?: number;
+              detailsUrl?: string;
+              conclusion: string;
+            }[] = [];
+            let checkRuns: any[] | null = null;
+            try {
+              checkRuns = await api.checkRuns(item.repo, item.headSha!);
+            } catch {
+              checkRuns = null;
+            }
+            if (checkRuns) {
+              let commitStatus: { state?: string } | null = null;
+              try {
+                commitStatus = await api.commitStatus(item.repo, item.headSha!);
+              } catch {}
+              summaryChecks = summarizePrChecks(
+                item.headSha!,
+                checkRuns,
+                commitStatus,
+                config.prAutomation.requiredChecks,
+              ).failedChecks;
+            }
+            if (!summaryChecks.length)
+              summaryChecks = (item.failedCheckNames ?? []).map((name) => ({
+                name,
+                conclusion: "failure",
+              }));
+            if (summaryChecks.length)
+              failedChecks = await collectFailedCheckExcerpts(
+                { github: api },
+                item.repo,
+                summaryChecks,
+              );
+            const prompt = prFailureFeedbackPrompt({
+              config,
+              item,
+              checkout: checked.path,
+              headSha: item.headSha!,
+              failedChecks,
+            });
+            await dispatchPrPhase({
+              item,
+              headSha: item.headSha!,
+              phase: "failure_feedback",
+              prompt,
+              route: readyRoute,
+              prGroupId: prGroup.id,
+              checkoutPath: checked.path,
+              nextStatus: "implementing",
+            });
+            deps.logger?.info?.(
+              `[dispatch] Dispatched PR failure feedback: ${item.repo} #${item.number} sha=${shortSha(item.headSha!)}`,
+            );
+            continue;
+          }
+
+          const riskHint = evaluatePrRisk({
+            author: item.author,
+            owner: config.owner,
+            changedFiles: item.prFiles ?? [],
+            changedLines: item.prChangedLines ?? 0,
+            checksState: "passing",
+            reviewVerdict: "approve_auto",
+            isDraft: item.isDraft,
+            isMarketplace: false,
+            policy: config.prAutomation,
+          });
+          const prompt = prReviewPrompt({
+            config,
+            item,
+            checkout: checked.path,
+            headSha: item.headSha!,
+            changedFiles: item.prFiles ?? [],
+            changedLines: item.prChangedLines ?? 0,
+            riskLaneHint: riskHint.lane,
+            riskReasons: riskHint.reasons,
+          });
+          await dispatchPrPhase({
+            item,
+            headSha: item.headSha!,
+            phase: "review",
+            prompt,
+            route: readyRoute,
+            prGroupId: prGroup.id,
+            checkoutPath: checked.path,
+            nextStatus: "analysis",
+          });
+          deps.logger?.info?.(
+            `[dispatch] Dispatched PR AI Factory review: ${item.repo} #${item.number} sha=${shortSha(item.headSha!)}`,
+          );
+        } catch (error) {
+          deps.logger?.error?.(
+            `[dispatch] PR automation failed: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+          );
+        }
+      }
+    } finally {
+      if (githubState)
+        try {
+          await persistGithub(githubState);
+        } catch (error) {
+          deps.logger?.warn?.(
+            `[dispatch] GitHub automation state save failed: ${errorMessage(error)}`,
+          );
+        }
+    }
+  }
+
+  async function refresh(serviceSignal?: AbortSignal) {
+    const result = await deps.pollService.poll(serviceSignal);
+    deps.setMeta({
+      lastCheck: result.lastCheck,
+      errors: result.errors,
+      authenticated: result.authenticated,
+      remaining: result.remaining,
+      limits: result.limits,
+    });
+    deps.setScheduledAt(
+      nextCheck(
+        deps.getConfig().schedule,
+        deps.getConfig().intervalMinutes,
+        Date.now(),
+      ),
+    );
+    if (deps.getConfig().prAutomation.enabled) await runPrAutomation();
+    return snapshot();
+  }
+
+  async function track(repo: string, number: number) {
+    if (
+      !/^[\w.-]+\/[\w.-]+$/.test(repo) ||
+      !Number.isSafeInteger(number) ||
+      number <= 0
+    )
+      throw Error("invalidSettings");
+    if (repo.split("/")[0].toLowerCase() !== deps.getConfig().owner.toLowerCase())
+      throw Error("itemMissing");
+    const budget = await deps.itemRepo.loadAnonymousBudget();
+    const credential = await deps.configRepo.resolveGithubToken();
+    const storedLimits = await deps.itemRepo.loadRateLimits(credential);
+    const api = new Github(
+      credential,
+      { get: async () => undefined, set: async () => {} },
+      deps.fetcher ?? fetch,
+      budget,
+      deps.lifecycle.signal,
+      storedLimits,
+    );
+    try {
+      const row = await api.get(`/repos/${repo}/issues/${number}`);
+      const item: Item = {
+        ...githubItem(repo, row.pull_request ? "pr" : "issue", row),
+        manual: true,
+      };
+      await put(mergeItem(deps.items.get(item.id), item));
+      publish();
+      return deps.items.get(item.id)!;
+    } finally {
+      await deps.itemRepo.saveRateLimits(credential, api.limits);
+      await deps.itemRepo.saveAnonymousBudget(budget);
+    }
+  }
+
+  async function mark(
+    id: string,
+    status: "new" | "done" | "muted" | "waiting",
+  ) {
+    const item = deps.items.get(id);
+    if (!item) throw Error("itemMissing");
+    if (activePhase(item.status)) throw Error("repoBusy");
+    await put({
+      ...item,
+      status:
+        status === "new" && item.reason === "maintainerLabel"
+          ? "maintainer_waiting"
+          : status,
+      seen: item.fingerprint,
+    });
+    publish();
+    return true;
+  }
+
+  async function saveConfig(next: Config) {
+    const config = await saveConfigState(next);
+    deps.setScheduledAt(
+      nextCheck(config.schedule, config.intervalMinutes, Date.now()),
+    );
+    publish();
+    return config;
+  }
+
+  async function applyOwnerDecision(threadId: string, decision: Decision) {
+    for (const item of deps.items.values())
+      if (
+        item.threadId === threadId &&
+        item.status === "awaiting_decision" &&
+        !item.closed
+      )
+        await put({ ...item, status: "implementing", decision });
+    publish();
+  }
+
+  async function handleThreadEvent(
+    event:
+      | "thread.active"
+      | "thread.idle"
+      | "thread.failed"
+      | "thread.archived"
+      | "thread.deleted"
+      | "interaction.pending",
+    payload: {
+      thread: { id: string };
+      lastAssistantText?: string | null;
+    },
+  ) {
+    if (event === "interaction.pending") {
+      publish();
+      return;
+    }
+    await handleThreadIdleOrDone(
+      payload.thread.id,
+      payload.lastAssistantText,
+      event === "thread.active",
+    );
+  }
+
+  async function list() {
+    await loadInstalled();
+    await reconcile();
+    return snapshot();
+  }
+
+  function attentionItems(limit: number) {
+    return [...deps.items.values()]
+      .filter((item) => actionable(displayItem(item)))
+      .slice(0, limit)
+      .map(({ id, repo, kind, title, url, status, threadId }) => ({
+        id,
+        repo,
+        kind,
+        title,
+        url,
+        status,
+        threadId,
+      }));
+  }
+
+  return {
+    loadInstalled,
+    displayItem,
+    attention,
+    snapshot,
+    publish,
+    reconcile,
+    scan,
+    routes,
+    bindSection,
+    createSection,
+    runUnlocked,
+    decideUnlocked,
+    batchUnlocked,
+    refresh,
+    runPrAutomation,
+    dispatchPrPhase,
+    handleThreadIdleOrDone,
+    handleThreadEvent,
+    track,
+    mark,
+    saveConfig,
+    getConfig: deps.getConfig,
+    applyOwnerDecision,
+    list,
+    attentionItems,
+  };
+}
+
+export type DispatchService = ReturnType<typeof createDispatchService>;

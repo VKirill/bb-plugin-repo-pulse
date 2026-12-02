@@ -8,18 +8,27 @@ import {
   UrlLink,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import type { rpcContract } from "./server";
-import { activePhase } from "./workflow";
+import type { rpcContract } from "./src/contracts/rpc";
+import { activePhase } from "./src/modules/review/index";
 import {
   actionable,
   isBot,
-  type Config,
   type Item,
   type RateLimits,
-} from "./core";
-import { useRoutes, RepositorySection } from "./repository-sections";
-import { mountChromeLocalization, detectLocale } from "./i18n";
-import { useStrings, strings, errorText, type en } from "./i18n";
+} from "./src/modules/activity/index";
+import type { Config } from "./src/modules/settings/index";
+import {
+  useRoutes,
+  RepositorySection,
+} from "./src/modules/placement/ui/repository-sections";
+import {
+  mountChromeLocalization,
+  detectLocale,
+  useStrings,
+  strings,
+  errorText,
+  type en,
+} from "./src/shared/i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -32,7 +41,7 @@ import {
   SelectValue,
   SelectContent,
   SelectItem,
-} from "./components/ui/select";
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import "./app.css";
 type Snapshot = {
@@ -91,6 +100,32 @@ const kindKeys = {
 function statusLabel(item: Item, t: typeof en) {
   return item.status === "done" ? t.resolved : t[item.status];
 }
+const prCheckPills: Record<
+  NonNullable<Item["prChecksState"]>,
+  { key: keyof typeof en; className: string }
+> = {
+  passing: { key: "prChecksPassing", className: "rp-pill-success" },
+  failing: { key: "prChecksFailing", className: "rp-pill-danger" },
+  pending: { key: "prChecksPending", className: "rp-pill-neutral" },
+};
+const riskLanePills: Record<
+  NonNullable<Item["riskLane"]>,
+  { key: keyof typeof en; className: string }
+> = {
+  green_lane: { key: "laneGreen", className: "rp-pill-success" },
+  yellow_lane: { key: "laneYellow", className: "rp-pill-warning" },
+};
+const reviewVerdictPills: Record<
+  NonNullable<Item["reviewVerdict"]>,
+  { key: keyof typeof en; className: string }
+> = {
+  approve_auto: { key: "verdictApproveAuto", className: "rp-pill-success" },
+  request_changes: {
+    key: "verdictRequestChanges",
+    className: "rp-pill-warning",
+  },
+  needs_owner: { key: "verdictNeedsOwner", className: "rp-pill-warning" },
+};
 function Settings({
   initial,
   onSaved,
@@ -106,6 +141,12 @@ function Settings({
   const [excluded, setExcluded] = useState(
     initial.excludedRepositories.join("\n"),
   );
+  const [trustedAuthors, setTrustedAuthors] = useState(
+    initial.prAutomation.trustedAuthors.join("\n"),
+  );
+  const [protectedPaths, setProtectedPaths] = useState(
+    initial.prAutomation.protectedPaths.join("\n"),
+  );
   const [busy, setBusy] = useState(false);
   const rpc = useRpc<typeof rpcContract>();
   const context = useBbContext();
@@ -113,12 +154,29 @@ function Settings({
   const t = useStrings();
   const change = (key: keyof Config, value: unknown) =>
     setConfig((current) => ({ ...current, [key]: value }));
+  function changePrAutomation<K extends keyof Config["prAutomation"]>(
+    key: K,
+    value: Config["prAutomation"][K],
+  ) {
+    setConfig((current) => ({
+      ...current,
+      prAutomation: { ...current.prAutomation, [key]: value },
+    }));
+  }
   async function save(scan = false) {
     setBusy(true);
     try {
       const latest = await rpc.call("config");
       let value = await rpc.call("save_config", {
         ...config,
+        prAutomation: {
+          ...config.prAutomation,
+          trustedAuthors: trustedAuthors.split(/\s+/).filter(Boolean),
+          protectedPaths: protectedPaths
+            .split(/\n/)
+            .map((line) => line.trim())
+            .filter(Boolean),
+        },
         bindings: latest.bindings,
         projectId: config.projectId || context.projectId || "",
         repositories: repos.split(/\s+/).filter(Boolean),
@@ -286,6 +344,69 @@ function Settings({
             <Label htmlFor={`rp-${key}`}>{t[key]}</Label>
           </div>
         ))}
+        <h3 className="text-sm font-medium">{t.prAutomationHeading}</h3>
+        {(
+          [
+            ["enabled", t.prAutomationEnabled],
+            ["autoReviewOnGreen", t.autoReviewOnGreen],
+            ["autoFeedbackOnFailure", t.autoFeedbackOnFailure],
+            ["autoMergeGreenLane", t.autoMergeGreenLane],
+            ["runTestBenchBeforeMerge", t.runTestBenchBeforeMerge],
+          ] as const
+        ).map(([key, label]) => (
+          <div key={key} className="flex items-center gap-3">
+            <Switch
+              className="rp-switch"
+              id={`rp-pr-${key}`}
+              checked={config.prAutomation[key]}
+              onCheckedChange={(value) => changePrAutomation(key, value)}
+            />
+            <Label htmlFor={`rp-pr-${key}`}>{label}</Label>
+          </div>
+        ))}
+        <div>
+          <Label htmlFor="rp-pr-group-name">{t.prGroupName}</Label>
+          <Input
+            id="rp-pr-group-name"
+            type="text"
+            value={config.prAutomation.prGroupName}
+            onChange={(e) => changePrAutomation("prGroupName", e.target.value)}
+          />
+        </div>
+        <div>
+          <Label htmlFor="rp-max-auto-merge-changed-lines">
+            {t.maxAutoMergeChangedLines}
+          </Label>
+          <Input
+            id="rp-max-auto-merge-changed-lines"
+            type="number"
+            min={1}
+            max={10000}
+            value={config.prAutomation.maxAutoMergeChangedLines}
+            onChange={(e) =>
+              changePrAutomation(
+                "maxAutoMergeChangedLines",
+                Number(e.target.value),
+              )
+            }
+          />
+        </div>
+        <div>
+          <Label htmlFor="rp-trusted-authors">{t.trustedAuthors}</Label>
+          <Textarea
+            id="rp-trusted-authors"
+            value={trustedAuthors}
+            onChange={(e) => setTrustedAuthors(e.target.value)}
+          />
+        </div>
+        <div>
+          <Label htmlFor="rp-protected-paths">{t.protectedPaths}</Label>
+          <Textarea
+            id="rp-protected-paths"
+            value={protectedPaths}
+            onChange={(e) => setProtectedPaths(e.target.value)}
+          />
+        </div>
         <div>
           <Label htmlFor="rp-prompt">{t.prompt}</Label>
           <Textarea
@@ -307,6 +428,7 @@ function Settings({
             route={route}
             sections={routeData.sections}
             reload={routeData.reload}
+            prGroupName={config.prAutomation.prGroupName}
           />
         ))}
         <div className="rp-actions">
@@ -497,6 +619,7 @@ function Page() {
                 route={routeData.routes.find((r) => r.repo === repo)}
                 sections={routeData.sections}
                 reload={routeData.reload}
+                prGroupName={config?.prAutomation.prGroupName ?? "PR"}
               />
               <div className="rp-panel-body overflow-x-auto rp-items">
                 <Table>
@@ -518,6 +641,27 @@ function Page() {
                                   ? t.checksFailed
                                   : statusLabel(item, t)}
                               </span>
+                              {item.kind === "pr" && item.prChecksState && (
+                                <span
+                                  className={`rp-pill ${prCheckPills[item.prChecksState].className}`}
+                                >
+                                  {t[prCheckPills[item.prChecksState].key]}
+                                </span>
+                              )}
+                              {item.kind === "pr" && item.riskLane && (
+                                <span
+                                  className={`rp-pill ${riskLanePills[item.riskLane].className}`}
+                                >
+                                  {t[riskLanePills[item.riskLane].key]}
+                                </span>
+                              )}
+                              {item.kind === "pr" && item.reviewVerdict && (
+                                <span
+                                  className={`rp-pill ${reviewVerdictPills[item.reviewVerdict].className}`}
+                                >
+                                  {t[reviewVerdictPills[item.reviewVerdict].key]}
+                                </span>
+                              )}
                             </div>
                             {item.ignored && (
                               <span className="rp-pill rp-pill-muted">

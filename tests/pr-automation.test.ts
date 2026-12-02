@@ -1,0 +1,431 @@
+import { describe, expect, it } from "vitest";
+import {
+  createFakePluginHost,
+  makeThreadResponse,
+  type FakePluginHost,
+} from "@get-bb/plugin-sdk/testing";
+import plugin from "../server";
+import type { Section } from "../src/modules/placement/index";
+import { configSchema } from "../src/modules/settings/index";
+
+const parent: Section = {
+  id: "parent",
+  projectId: "project",
+  parentId: null,
+  name: "Plugins",
+  path: "/work",
+  hostId: "host",
+  kind: "folder",
+};
+const folder: Section = {
+  id: "folder",
+  projectId: "project",
+  parentId: "parent",
+  name: "repo",
+  path: "/work/repo",
+  hostId: "host",
+  kind: "folder",
+};
+
+type CheckFixture = {
+  name: string;
+  status?: string;
+  conclusion?: string | null;
+  id?: number;
+  details_url?: string;
+  completed_at?: string;
+};
+
+type PrFixture = {
+  headSha: string;
+  author: string;
+  files: Array<{ filename: string; additions: number; deletions: number }>;
+  checks: CheckFixture[];
+  commitState?: string;
+  log?: string;
+};
+
+const passingChecks = (): CheckFixture[] => [
+  { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+  { name: "test (windows)", status: "completed", conclusion: "success" },
+  { name: "test (macos)", status: "completed", conclusion: "success" },
+];
+
+const greenFixture = (overrides: Partial<PrFixture> = {}): PrFixture => ({
+  headSha: "sha_green_1",
+  author: "owner",
+  files: [{ filename: "src/feature.ts", additions: 18, deletions: 2 }],
+  checks: passingChecks(),
+  commitState: "success",
+  ...overrides,
+});
+
+function installGithubFetch(fixture: PrFixture) {
+  const requests: string[] = [];
+  const json = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { "x-ratelimit-remaining": "4990" },
+    });
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+    requests.push(path + url.search);
+    const user = { login: fixture.author, type: "User" };
+    const htmlUrl = "https://github.com/owner/repo/pull/7";
+    if (path === "/repos/owner/repo")
+      return json({ default_branch: "main", archived: false });
+    if (path === "/repos/owner/repo/issues")
+      return json([
+        {
+          id: 101,
+          number: 7,
+          title: "Safe improvement",
+          state: "open",
+          user,
+          html_url: htmlUrl,
+          updated_at: "2026-10-16",
+          pull_request: {},
+        },
+      ]);
+    if (path === "/repos/owner/repo/pulls/7")
+      return json({
+        id: 201,
+        number: 7,
+        state: "open",
+        draft: false,
+        user,
+        html_url: htmlUrl,
+        updated_at: "2026-10-16",
+        head: {
+          sha: fixture.headSha,
+          repo: { full_name: "owner/repo" },
+        },
+      });
+    if (
+      path ===
+      `/repos/owner/repo/commits/${fixture.headSha}/check-runs`
+    )
+      return json({ check_runs: fixture.checks });
+    if (path === `/repos/owner/repo/commits/${fixture.headSha}/status`)
+      return json({ state: fixture.commitState ?? "success" });
+    if (path === "/repos/owner/repo/pulls/7/files") return json(fixture.files);
+    if (
+      path === "/repos/owner/repo/issues/7/comments" ||
+      path === "/repos/owner/repo/pulls/7/reviews" ||
+      path === "/repos/owner/repo/pulls/7/comments" ||
+      path === "/repos/owner/repo/check-runs/123/annotations"
+    )
+      return json([]);
+    if (path === "/repos/owner/repo/actions/jobs/777/logs")
+      return new Response(fixture.log ?? "error: windows build failed", {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    return json([]);
+  };
+  return requests;
+}
+
+async function setupAutomationHost() {
+  const sections: Section[] = [
+    { ...parent },
+    { ...folder },
+  ];
+  let spawnCount = 0;
+  const threadStatuses = new Map<string, string>();
+  const h = createFakePluginHost({
+    settings: { githubToken: "test-only" },
+    pluginId: "repo-pulse",
+    experimental_callHostRpc: async (call: any) =>
+      call.method === "scan"
+        ? { "owner/repo": "/work/repo" }
+        : { path: call.input.path },
+    sdk: {
+      plugins: {
+        list: async () => ({ plugins: [] }),
+        callRpc: async (args: any) => {
+          if (args.method === "sections_list") return { sections };
+          if (args.method === "group_create") {
+            const created: Section = {
+              id: "grp_pr",
+              projectId: args.input.projectId,
+              parentId: args.input.folderId,
+              name: args.input.name,
+              path: "",
+              hostId: args.input.hostId,
+              kind: "group",
+            };
+            sections.push(created);
+            return created;
+          }
+          if (args.method === "thread_place") return { ok: true };
+          throw new Error(`unexpected RPC ${args.method}`);
+        },
+      },
+      threads: {
+        spawn: async () => {
+          const id = spawnCount++ === 0 ? "thr_root" : `thr_${spawnCount}`;
+          threadStatuses.set(id, "active");
+          return { id } as any;
+        },
+        get: async (input: any) =>
+          makeThreadResponse({
+            id: input.threadId,
+            status: threadStatuses.get(input.threadId) ?? "idle",
+          }),
+        send: async (input: any) => {
+          threadStatuses.set(input.threadId, "active");
+          return {} as any;
+        },
+        stop: async () => ({}) as any,
+      },
+    },
+  });
+  await plugin(h.bb);
+  await h.harness.behavior.callRpc(
+    "save_config",
+    configSchema.parse({
+      owner: "owner",
+      projectId: "project",
+      hostId: "host",
+      repositories: ["owner/repo"],
+      checkouts: { "owner/repo": "/work/repo" },
+      marketplace: false,
+    }),
+  );
+  (h as any).markThreadIdle = (threadId: string) =>
+    threadStatuses.set(threadId, "idle");
+  return h;
+}
+
+const calls = (h: FakePluginHost, path: string) =>
+  h.harness.inspection.sdk.callsTo(path).map(([args]) => args as any);
+const rpcInputs = (h: FakePluginHost, method: string) =>
+  calls(h, "plugins.callRpc")
+    .filter((args) => args.method === method)
+    .map((args) => args.input);
+const spawnInputs = (h: FakePluginHost) => calls(h, "threads.spawn");
+const sendInputs = (h: FakePluginHost) => calls(h, "threads.send");
+const item = async (h: FakePluginHost) =>
+  ((await h.harness.behavior.callRpc("list", null)) as any).items.find(
+    (entry: any) => entry.kind === "pr" && entry.number === 7,
+  );
+
+async function emitIdle(h: FakePluginHost, text: string) {
+  (h as any).markThreadIdle("thr_root");
+  await h.harness.behavior.emitThreadEvent("thread.idle", {
+    thread: makeThreadResponse({ id: "thr_root", status: "idle" }),
+    lastAssistantText: text,
+  });
+}
+
+describe("PR automation lifecycle", () => {
+  it("fetches bounded failing-check logs, sends feedback, and dedupes the same head SHA", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const requests = installGithubFetch(
+        greenFixture({
+          headSha: "sha_fail_1",
+          checks: [
+            { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+            {
+              name: "test (windows)",
+              status: "completed",
+              conclusion: "failure",
+              id: 123,
+              details_url:
+                "https://github.com/owner/repo/actions/runs/44/job/777",
+              completed_at: "2026-10-16T10:00:00Z",
+            },
+            { name: "test (macos)", status: "completed", conclusion: "success" },
+          ],
+          log: `install ok\nerror: windows assertion failed\n${"x".repeat(5000)}\nBearer abcdef1234567890`,
+        }),
+      );
+      h = await setupAutomationHost();
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      const prompt = JSON.stringify(spawnInputs(h)[0]);
+      expect(prompt).toContain("REPO PULSE — PR FAILURE FEEDBACK STAGE");
+      expect(prompt).toContain("test (windows)");
+      expect(prompt).toContain("windows assertion failed");
+      expect(prompt).toContain("[redacted-token]");
+      expect(prompt).not.toContain("abcdef1234567890");
+      const promptText = spawnInputs(h)[0].prompt as string;
+      const longestExcerptRun = Math.max(
+        0,
+        ...(promptText.match(/x+/g) ?? []).map((run) => run.length),
+      );
+      expect(longestExcerptRun).toBeLessThan(4000);
+      expect(rpcInputs(h, "group_create")).toEqual([
+        {
+          projectId: "project",
+          folderId: "folder",
+          hostId: "host",
+          name: "PR",
+        },
+      ]);
+      expect(rpcInputs(h, "thread_place")).toContainEqual({
+        threadId: "thr_root",
+        projectId: "project",
+        folderId: "grp_pr",
+      });
+      expect(
+        requests.some((path) =>
+          path.startsWith("/repos/owner/repo/check-runs/123/annotations"),
+        ),
+      ).toBe(true);
+      expect(requests).toContain("/repos/owner/repo/actions/jobs/777/logs");
+      expect(await item(h)).toMatchObject({
+        status: "implementing",
+        headSha: "sha_fail_1",
+        prGroupId: "grp_pr",
+      });
+
+      await emitIdle(h, "Feedback posted\nREPO_PULSE_RESULT: feedback_sent");
+      expect(await item(h)).toMatchObject({
+        status: "waiting",
+        lastFeedbackSha: "sha_fail_1",
+      });
+
+      const spawns = spawnInputs(h).length;
+      const sends = sendInputs(h).length;
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(spawns);
+      expect(sendInputs(h)).toHaveLength(sends);
+      expect(await item(h)).toMatchObject({
+        status: "waiting",
+        lastFeedbackSha: "sha_fail_1",
+      });
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("reviews a green low-risk PR and continues the same thread into green-lane merge", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(greenFixture());
+      h = await setupAutomationHost();
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      const reviewPrompt = JSON.stringify(spawnInputs(h)[0]);
+      expect(reviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+      expect(reviewPrompt).toContain("/aif-review");
+      expect(reviewPrompt).toContain("/aif-security-checklist");
+      expect(rpcInputs(h, "thread_place")).toContainEqual({
+        threadId: "thr_root",
+        projectId: "project",
+        folderId: "grp_pr",
+      });
+
+      await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
+      expect(spawnInputs(h)).toHaveLength(1);
+      expect(sendInputs(h)).toHaveLength(1);
+      const mergePrompt = JSON.stringify(sendInputs(h)[0]);
+      expect(mergePrompt).toContain("REPO PULSE — GREEN-LANE MERGE STAGE");
+      expect(mergePrompt).toContain("test-bench");
+      expect(mergePrompt).toContain(
+        "gh pr merge 7 --repo owner/repo --squash --auto",
+      );
+      expect(sendInputs(h)[0].threadId).toBe("thr_root");
+
+      await emitIdle(h, "Слито\nREPO_PULSE_RESULT: done");
+      expect(await item(h)).toMatchObject({
+        status: "done",
+        riskLane: "green_lane",
+        reviewVerdict: "approve_auto",
+        lastReviewedSha: "sha_green_1",
+      });
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("reports a green-lane test-bench failure back instead of marking the PR done", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(greenFixture());
+      h = await setupAutomationHost();
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
+      expect(sendInputs(h)).toHaveLength(1);
+
+      await emitIdle(
+        h,
+        "test-bench failed; feedback posted\nREPO_PULSE_RESULT: feedback_sent",
+      );
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "waiting",
+        lastFeedbackSha: "sha_green_1",
+      });
+      expect(current.status).not.toBe("done");
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it.each([
+    {
+      name: "protected path",
+      fixture: greenFixture({
+        files: [
+          {
+            filename: ".github/workflows/ci.yml",
+            additions: 4,
+            deletions: 1,
+          },
+        ],
+      }),
+      reason: "protectedPath:.github/workflows/ci.yml",
+    },
+    {
+      name: "external author",
+      fixture: greenFixture({ author: "outside-contributor" }),
+      reason: "untrustedAuthor",
+    },
+  ])(
+    "stops a yellow-lane PR at owner decision for $name",
+    async ({ fixture, reason }) => {
+      const original = globalThis.fetch;
+      let h: FakePluginHost | undefined;
+      try {
+        installGithubFetch(fixture);
+        h = await setupAutomationHost();
+
+        await h.harness.behavior.callRpc("refresh", null);
+        expect(spawnInputs(h)).toHaveLength(1);
+        expect(JSON.stringify(spawnInputs(h)[0])).toContain(
+          "REPO PULSE — PR REVIEW STAGE",
+        );
+
+        await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
+        expect(sendInputs(h)).toHaveLength(0);
+        const current = await item(h);
+        expect(current).toMatchObject({
+          status: "awaiting_decision",
+          riskLane: "yellow_lane",
+          reviewVerdict: "approve_auto",
+        });
+        expect(current.riskReasons).toContain(reason);
+        expect(JSON.stringify(sendInputs(h))).not.toContain(
+          "REPO PULSE — GREEN-LANE MERGE STAGE",
+        );
+      } finally {
+        globalThis.fetch = original;
+        if (h) await h.harness.lifecycle.dispose();
+      }
+    },
+  );
+});

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Refactor the plugin to the Structured Modules (Technical Layer) architecture: `src/contracts/`, `src/shared/`, and `src/modules/{settings,placement,checks,policy,review,activity,dispatch,schedule}/` now carry the implementation; `server.ts`, `host.ts`, and `app.tsx` are thin BB runtime entries, while legacy root files remain backward-compatible re-export shims.
+- Add native `<plugin> -> PR` child groups for repository sections through `project-folders` `group_create`, place PR root threads there with `thread_place`, and recursively place child and grandchild subthreads from `thread.created` lineage tracking.
+- Add the automated PR lifecycle: failing checks produce bounded redacted log excerpts and one English feedback comment per `headSha`; passing checks trigger AI Factory `/aif-review` and `/aif-security-checklist`; deterministic Green-Lane PRs run `test-bench --json` before `gh pr merge --squash --auto`, while Yellow-Lane PRs stop for owner approval.
+- Add PR automation settings, the PR group readiness indicator, and localized English/Russian PR check, lane, and review-verdict pills.
+- Moved checkouts heal themselves: every check rescans the checkout folder and the fresh path replaces the saved one, so routes match project sections again after a folder moves (for example to another disk behind a symlink). Paths set by hand outside the scanned folder stay. A host that is offline no longer fails the check when checkouts are already known.
+
 ## 0.1.9 — 2026-10-17
 
 - Track GitHub core, search and GraphQL rate limits independently, including resource-specific blocking and persistence. Show the main hourly core budget; surface search only when exhausted.

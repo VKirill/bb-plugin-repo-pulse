@@ -16,7 +16,10 @@ const first = githubItem("owner/repo", "issue", {
 export async function setup() {
   let h = createFakePluginHost({
     pluginId: "repo-pulse",
-    experimental_callHostRpc: async (call: any) => ({ path: call.input.path }),
+    experimental_callHostRpc: async (call: any) =>
+      call.method === "scan"
+        ? { "owner/repo": "/work/repo" }
+        : { path: call.input.path },
     sdk: {
       plugins: {
         list: async () => ({ plugins: [] }),
@@ -297,6 +300,24 @@ describe("section-aware dispatch", () => {
       await h.harness.lifecycle.dispose();
     }
   });
+});
+
+it("lets a fresh scan replace the saved path of a moved checkout", async () => {
+  const h = await setup();
+  try {
+    const value = (await h.harness.behavior.callRpc("config", null)) as any;
+    await h.harness.behavior.callRpc("save_config", {
+      ...value,
+      scanRoot: "/work",
+      checkouts: { "owner/repo": "/old/repo", "owner/kept": "/manual/kept" },
+    });
+    expect(await h.harness.behavior.callRpc("scan", null)).toEqual({
+      "owner/repo": "/work/repo",
+      "owner/kept": "/manual/kept",
+    });
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
 });
 
 it("creates a missing section through project-folders and binds its existing checkout", async () => {

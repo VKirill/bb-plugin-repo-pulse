@@ -1,0 +1,158 @@
+import { z } from "zod";
+import type { PrAutomation } from "../../settings/index";
+
+export const riskLaneSchema = z.enum(["green_lane", "yellow_lane"]);
+export type RiskLane = z.infer<typeof riskLaneSchema>;
+
+export const reviewVerdictSchema = z.enum([
+  "approve_auto",
+  "request_changes",
+  "needs_owner",
+]);
+export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
+
+export type PrRiskInput = {
+  author: string;
+  owner: string;
+  changedFiles: string[];
+  changedLines: number;
+  checksState: "pending" | "passing" | "failing";
+  missingRequiredChecks?: string[];
+  reviewVerdict?: ReviewVerdict;
+  isDraft?: boolean;
+  isMarketplace?: boolean;
+  policy: PrAutomation;
+};
+
+export type PrRiskEvaluation = {
+  lane: RiskLane;
+  eligibleForAutoMerge: boolean;
+  reasons: string[];
+};
+
+const normalizePath = (value: string) => {
+  let normalized = value.replace(/\\/g, "/");
+  while (normalized.startsWith("./")) normalized = normalized.slice(2);
+  while (normalized.startsWith("/")) normalized = normalized.slice(1);
+  return normalized;
+};
+
+const hasSensitiveFileName = (filePath: string) => {
+  const fileName = normalizePath(filePath).split("/").pop()?.toLowerCase() ?? "";
+  return (
+    fileName === ".env" ||
+    fileName.startsWith(".env.") ||
+    fileName.includes("secret") ||
+    fileName.includes("credential") ||
+    fileName.endsWith(".pem") ||
+    fileName.endsWith(".key")
+  );
+};
+
+export function isProtectedPath(
+  filePath: string,
+  protectedPaths: string[],
+): boolean {
+  if (hasSensitiveFileName(filePath)) return true;
+  const normalizedFile = normalizePath(filePath);
+  return protectedPaths.some((entry) => {
+    const normalizedEntry = normalizePath(entry);
+    if (!normalizedEntry) return false;
+    if (normalizedEntry.endsWith("/"))
+      return normalizedFile.startsWith(normalizedEntry);
+    return normalizedFile === normalizedEntry;
+  });
+}
+
+export function isTrustedAuthor(
+  author: string,
+  owner: string,
+  trustedAuthors: string[],
+): boolean {
+  const normalizedAuthor = author.trim().toLowerCase();
+  if (!normalizedAuthor) return false;
+  return [owner, ...trustedAuthors].some(
+    (trusted) => trusted.trim().toLowerCase() === normalizedAuthor,
+  );
+}
+
+export function evaluatePrRisk(input: PrRiskInput): PrRiskEvaluation {
+  const { policy } = input;
+  const reasons: string[] = [];
+  if (!policy.enabled) reasons.push("prAutomationDisabled");
+  if (!policy.autoMergeGreenLane) reasons.push("autoMergeDisabled");
+  if (input.isMarketplace) reasons.push("marketplacePr");
+  if (input.isDraft) reasons.push("draftPr");
+  if (!isTrustedAuthor(input.author, input.owner, policy.trustedAuthors))
+    reasons.push("untrustedAuthor");
+  for (const file of input.changedFiles)
+    if (isProtectedPath(file, policy.protectedPaths))
+      reasons.push(`protectedPath:${file}`);
+  if (
+    input.changedLines > policy.maxAutoMergeChangedLines ||
+    input.changedFiles.length === 0
+  )
+    reasons.push("diffTooLarge");
+  if (
+    input.checksState !== "passing" ||
+    (input.missingRequiredChecks?.length ?? 0) > 0
+  )
+    reasons.push("checksNotPassing");
+  if (input.reviewVerdict !== "approve_auto") reasons.push("reviewNotApproved");
+  const eligibleForAutoMerge = reasons.length === 0;
+  return {
+    lane: eligibleForAutoMerge ? "green_lane" : "yellow_lane",
+    eligibleForAutoMerge,
+    reasons,
+  };
+}
+
+export function shouldSendFailureFeedback(
+  state: {
+    headSha?: string;
+    lastFeedbackSha?: string;
+    prChecksState?: "pending" | "passing" | "failing";
+    closed?: boolean;
+    ignored?: boolean;
+    active?: boolean;
+    awaitingDecision?: boolean;
+  },
+  policy: PrAutomation,
+): boolean {
+  return (
+    policy.enabled &&
+    policy.autoFeedbackOnFailure &&
+    !state.closed &&
+    !state.ignored &&
+    !state.active &&
+    !state.awaitingDecision &&
+    state.prChecksState === "failing" &&
+    !!state.headSha &&
+    state.lastFeedbackSha !== state.headSha
+  );
+}
+
+export function shouldRunReview(
+  state: {
+    headSha?: string;
+    lastReviewedSha?: string;
+    prChecksState?: "pending" | "passing" | "failing";
+    closed?: boolean;
+    ignored?: boolean;
+    active?: boolean;
+    awaitingDecision?: boolean;
+  },
+  policy: PrAutomation,
+): boolean {
+  return (
+    policy.enabled &&
+    policy.autoReviewOnGreen &&
+    !state.closed &&
+    !state.ignored &&
+    !state.active &&
+    !state.awaitingDecision &&
+    state.prChecksState === "passing" &&
+    !!state.headSha &&
+    state.lastReviewedSha !== state.headSha
+  );
+}

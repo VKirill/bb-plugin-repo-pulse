@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { it, expect, vi } from "vitest";
-import { fireEvent } from "@testing-library/react";
+import { fireEvent, waitFor } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { configSchema } from "../core";
 import { toast } from "sonner";
@@ -269,6 +269,190 @@ it("shows the core hourly budget, hides healthy search, and labels only exhauste
       "Europe/Madrid",
     );
     expect(slot.queryByLabelText(ru.intervalMinutes)).toBeNull();
+  } finally {
+    slot.lifecycle.unmount();
+    document.documentElement.lang = "en";
+  }
+});
+
+it("renders PR check, risk lane, review verdict, and PR group pills", async () => {
+  document.documentElement.lang = "ru-RU";
+  const app = await loadPluginApp(() => import("../app"));
+  const base = {
+    repo: "owner/plugin",
+    kind: "pr",
+    author: "owner",
+    title: "Improve the plugin",
+    updated: "2026-10-16",
+    fingerprint: "one",
+    closed: false,
+  };
+  const slot = renderSlot(
+    app.navPanels[0],
+    { subPath: "" },
+    {
+      rpc: {
+        list: () => ({
+          items: [
+            {
+              ...base,
+              id: "green-pr",
+              number: 7,
+              url: "https://github.com/owner/plugin/pull/7",
+              status: "waiting",
+              prChecksState: "passing",
+              riskLane: "green_lane",
+              reviewVerdict: "approve_auto",
+            },
+            {
+              ...base,
+              id: "yellow-pr",
+              number: 8,
+              url: "https://github.com/owner/plugin/pull/8",
+              status: "awaiting_decision",
+              prChecksState: "pending",
+              riskLane: "yellow_lane",
+              reviewVerdict: "needs_owner",
+            },
+          ],
+          count: 2,
+          lastCheck: null,
+          errors: [],
+          authenticated: true,
+          remaining: 10,
+        }),
+        config: () => configSchema.parse({}),
+        routes: () => ({
+          sections: [
+            {
+              id: "folder",
+              projectId: "project",
+              parentId: null,
+              name: "plugin",
+              path: "/work/plugin",
+              hostId: "host",
+              kind: "folder",
+            },
+            {
+              id: "grp_pr",
+              projectId: "project",
+              parentId: "folder",
+              name: "PR",
+              path: "",
+              hostId: "host",
+              kind: "group",
+            },
+          ],
+          routes: [
+            {
+              repo: "owner/plugin",
+              projectId: "project",
+              hostId: "host",
+              checkoutPath: "/work/plugin",
+              folderId: "folder",
+              label: "plugin",
+              status: "ready",
+              prGroupId: "grp_pr",
+            },
+          ],
+        }),
+      },
+    },
+  );
+  try {
+    await slot.findByRole("heading", { name: "owner/plugin" });
+    expect(await slot.findByText(ru.prChecksPassing)).toBeTruthy();
+    expect(await slot.findByText(ru.prChecksPending)).toBeTruthy();
+    expect(await slot.findByText(ru.laneGreen)).toBeTruthy();
+    expect(await slot.findByText(ru.laneYellow)).toBeTruthy();
+    expect(await slot.findByText(ru.verdictApproveAuto)).toBeTruthy();
+    expect(await slot.findByText(ru.verdictNeedsOwner)).toBeTruthy();
+    expect(
+      await slot.findByText(ru.prGroupReady.replace("{name}", "PR")),
+    ).toBeTruthy();
+  } finally {
+    slot.lifecycle.unmount();
+    document.documentElement.lang = "en";
+  }
+});
+
+it("renders PR automation settings and saves updated values", async () => {
+  document.documentElement.lang = "ru-RU";
+  const app = await loadPluginApp(() => import("../app"));
+  const initial = configSchema.parse({});
+  const slot = renderSlot(
+    app.navPanels[0],
+    { subPath: "" },
+    {
+      rpc: {
+        list: () => ({
+          items: [],
+          count: 0,
+          lastCheck: null,
+          errors: [],
+          authenticated: true,
+          remaining: 10,
+        }),
+        config: () => initial,
+        save_config: (input: unknown) => input,
+        routes: () => ({ sections: [], routes: [] }),
+      },
+    },
+  );
+  try {
+    fireEvent.click(await slot.findByRole("button", { name: ru.settings }));
+    const groupName = (await slot.findByLabelText(
+      ru.prGroupName,
+    )) as HTMLInputElement;
+    expect(groupName.value).toBe("PR");
+    expect(
+      slot.getByRole("switch", { name: ru.prAutomationEnabled }),
+    ).toBeTruthy();
+    expect(
+      slot.getByRole("switch", { name: ru.autoReviewOnGreen }),
+    ).toBeTruthy();
+    expect(
+      slot.getByRole("switch", { name: ru.autoFeedbackOnFailure }),
+    ).toBeTruthy();
+    expect(
+      slot.getByRole("switch", { name: ru.runTestBenchBeforeMerge }),
+    ).toBeTruthy();
+    expect(slot.getByLabelText(ru.trustedAuthors)).toBeTruthy();
+    expect(slot.getByLabelText(ru.protectedPaths)).toBeTruthy();
+
+    fireEvent.change(groupName, { target: { value: "Reviewed PR" } });
+    fireEvent.change(slot.getByLabelText(ru.maxAutoMergeChangedLines), {
+      target: { value: "123" },
+    });
+    fireEvent.change(slot.getByLabelText(ru.trustedAuthors), {
+      target: { value: "alice\nbob" },
+    });
+    fireEvent.change(slot.getByLabelText(ru.protectedPaths), {
+      target: { value: ".github/workflows/\ncustom/secret.txt" },
+    });
+    fireEvent.click(slot.getByRole("switch", { name: ru.autoMergeGreenLane }));
+    fireEvent.click(slot.getByRole("button", { name: ru.save }));
+
+    await waitFor(() => {
+      expect(
+        slot.inspection.rpcCalls.some(
+          (call: any) => call.method === "save_config",
+        ),
+      ).toBe(true);
+    });
+    const saveCall = slot.inspection.rpcCalls.find(
+      (call: any) => call.method === "save_config",
+    ) as any;
+    expect(saveCall.input.prAutomation).toMatchObject({
+      prGroupName: "Reviewed PR",
+      autoMergeGreenLane: false,
+      autoReviewOnGreen: true,
+      autoFeedbackOnFailure: true,
+      runTestBenchBeforeMerge: true,
+      trustedAuthors: ["alice", "bob"],
+      maxAutoMergeChangedLines: 123,
+      protectedPaths: [".github/workflows/", "custom/secret.txt"],
+    });
   } finally {
     slot.lifecycle.unmount();
     document.documentElement.lang = "en";

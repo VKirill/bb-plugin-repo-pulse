@@ -63,7 +63,11 @@ describe("complete interface localization", () => {
   });
   it("has no user-facing JSX text or labels outside the dictionary", () => {
     const violations: string[] = [];
-    for (const filename of ["app.tsx", "repository-sections.tsx"]) {
+    for (const filename of [
+      "app.tsx",
+      "repository-sections.tsx",
+      "src/modules/placement/ui/repository-sections.tsx",
+    ]) {
       const source = ts.createSourceFile(
         filename,
         readFileSync(filename, "utf8"),

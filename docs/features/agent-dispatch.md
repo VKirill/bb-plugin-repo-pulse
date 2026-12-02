@@ -2,59 +2,127 @@
 title: Agent analysis and dispatch
 type: component
 created: 2026-10-18
-updated: 2026-10-18
+updated: 2026-12-02
 status: active
 confidence: high
-tags: [agents, workflow, decisions]
-sources: [server.ts, workflow.ts, core.ts, agent-contract.ts]
+tags: [agents, workflow, decisions, pr-automation]
+sources:
+  - src/modules/dispatch/server/services/dispatch-service.ts
+  - src/modules/dispatch/server/handlers/rpc-handlers.ts
+  - src/modules/review/models/pr-prompts.ts
+  - src/modules/policy/models/risk-policy.ts
+  - src/modules/checks/server/services/failure-log-service.ts
+  - src/modules/activity/models/item.ts
 ---
 # Agent analysis and dispatch
 
-TL;DR: Repo Pulse starts an analysis-only thread for selected items and continues that same thread only after an explicit owner decision (`workflow.ts:27-46`, `server.ts:1035-1040`).
+TL;DR: Repo Pulse supports two coordinated workflows. The manual workflow starts an analysis-only thread and continues it only after an explicit owner decision. The automated PR workflow reacts to check results: failure feedback is deduplicated by `headSha`, passing checks receive an AI Factory review, verified Green-Lane PRs continue to `test-bench --json` and squash auto-merge, and Yellow-Lane PRs stop for owner approval.
 
 ## Purpose
 
-Connect GitHub items to the exact repository checkout and BB project section, then track analysis, decision, implementation, rejection, and completion states (`server.ts:278-313`, `server.ts:500-609`).
+Connect GitHub items to the exact repository checkout and BB project section, then track analysis, decision, implementation, rejection, feedback, review, and completion states without losing owner control.
 
-## How it works
+## Manual analysis-first workflow
 
-1. The user selects an item; run validates that it is not already active, resolves its route, and checks plugin/repository state (`server.ts:500-558`).
-2. The server builds the analysis prompt with the selected items and checkout and starts a thread using the route's project and folder (`server.ts:500-584`, `workflow.ts:27-34`).
-3. When the thread becomes idle, analysis becomes `awaiting_decision`; implementation remains pending unless the exact completion marker is present (`core.ts:100-136`, `workflow.ts:21-25`).
-4. An explicit button/RPC decision or recognized owner message changes the item to implementing or rejection and sends a continuation prompt to the same thread (`server.ts:1058-1075`, `workflow.ts:6-19`, `server.ts:539-584`).
-5. Batch groups eligible items by repository and creates at most one launch per group; errors are returned alongside successful thread IDs (`server.ts:585-609`).
+1. The user selects an item; `run` validates that it is not already active, reconciles threads, checks repository busy state, resolves its route, and revalidates the checkout on the host.
+2. The server builds the analysis prompt with the selected items and checkout, then starts a thread using the route's project and folder. When PR automation is enabled, PR and marketplace items target the configured PR child group instead of the repository folder itself.
+3. When the thread becomes idle, analysis becomes `awaiting_decision`; implementation remains pending unless the exact completion marker is present.
+4. An explicit button/RPC decision or recognized owner message changes the item to implementing or rejection and sends a continuation prompt to the same thread.
+5. Batch groups eligible items by repository and creates at most one launch per repository; errors are returned alongside successful thread IDs.
 
 | State or mode | Effect |
 |---|---|
-| Analysis | Read-only prompt; no file or GitHub changes are authorized (`workflow.ts:27-34`) |
-| Implement | Explicit owner decision lifts analysis restriction for selected URLs (`workflow.ts:42-46`) |
-| Reject | Sends a polite response and closes item; marketplace submissions are not auto-closed (`workflow.ts:45`) |
-| Automatic | Adds an additional restriction against merge, release, push, closure, or public replies without owner approval (`core.ts:161-168`) |
-| Dry run | Performs the same item, busy-state, route, and checkout checks, builds the analysis prompt, then returns `threadId: null` with prompt and placement data before the spawn call (`server.ts:421-478`). |
+| Analysis | Read-only prompt; no file or GitHub changes are authorized. |
+| Implement | Explicit owner decision lifts the analysis restriction for selected URLs. |
+| Reject | Sends a polite response and closes the item; marketplace submissions are not auto-closed. |
+| Automatic | Adds a restriction against merge, release, push, closure, or public replies without owner approval. |
+| Dry run | Performs item, busy-state, route, and checkout checks, builds the analysis prompt, then returns `threadId: null` with prompt and placement data before spawning. |
 
-Route, busy, missing-item, missing-thread, and spawn failures return errors; a spawn followed by placement failure is stopped before the error propagates (`server.ts:500-584`). A failed decision send restores prior decision/status instead of leaving the item marked implementing (`server.ts:539-584`).
+Route, busy, missing-item, missing-thread, and spawn failures return errors. A spawn followed by placement failure is stopped before the error propagates. A failed decision send restores the prior item state instead of leaving it marked implementing.
 
-## Business rules
+### Manual business rules
 
-- Owner message parsing accepts defined English and Russian leading phrases; questions and other text do not create a decision (`workflow.ts:6-19`).
-- Completion requires the exact `REPO_PULSE_RESULT: done|rejected` line (`workflow.ts:21-25`).
-- Linked items in active phases share a thread; thread lifecycle reconciliation updates all matching items (`server.ts:278-313`, `server.ts:1085-1100`).
-- The prompt treats GitHub content as untrusted input (`core.ts:165-168`).
+- Owner message parsing accepts defined English and Russian leading phrases; questions and other text do not create a decision.
+- Completion requires the exact `REPO_PULSE_RESULT: done|rejected` line.
+- Linked items in active phases share a thread; thread lifecycle reconciliation updates all matching items.
+- The prompt treats GitHub content as untrusted input.
+- An idle implementation without the exact completion marker returns to awaiting owner decision.
+- The marketplace rejection prompt explicitly forbids closing the owner's own marketplace submission.
 
-### Prompt construction
+## Automated PR lifecycle
 
-`buildPrompt` requires at least one item and takes the first item as the source for the interpolation map (`core.ts:145-160`). It replaces known `{{key}}` names for checkout path, repository, item URL, kind, number, and author; unknown placeholders remain unchanged (`core.ts:161-164`). Automatic mode adds a restriction against merge, release, push, closure, or public replies without owner approval; manual mode adds an empty guard (`core.ts:165-168`). Both modes append a JSON projection of every selected item's URL, kind, number, author, and title as untrusted GitHub data, with the guard repeated after it (`core.ts:168`). An empty item list throws `No items` before producing a prompt (`core.ts:151-152`).
+Automation runs after a refresh when `prAutomation.enabled` is true. Candidates are open, non-draft, non-marketplace-source PR items that are not closed, muted, done, or rejected. A repository with an unavailable route, active work, awaiting owner decision, ignored state, or busy thread is skipped for that pass. At most one automation candidate per repository is dispatched in one pass.
+
+Every phase goes through `dispatchPrPhase`:
+
+1. Resolve the exact route and revalidate the checkout through host `inspect`.
+2. Reuse or create the configured PR group and place the thread there.
+3. Continue the existing idle thread when possible; otherwise spawn a PR automation thread in the verified checkout.
+4. Store `pr-run:<threadId>` with the phase, item id, and `headSha` until the thread becomes idle and the exact result or verdict is processed.
+
+### 1. Failing checks -> bounded feedback
+
+`shouldSendFailureFeedback` requires enabled automation, enabled `autoFeedbackOnFailure`, a failing PR check state, a head SHA, and no active work or awaiting decision. It also requires `lastFeedbackSha` to differ from the current `headSha`, which is the deduplication key.
+
+For a failing head, the server refreshes check evidence, collects up to three failed-check excerpts, and builds the `failure_feedback` prompt. Excerpts combine annotations and job logs when available; ANSI sequences are removed, common token forms are redacted, each excerpt is bounded to 4,000 characters in the prompt, and raw job downloads are capped at 2 MiB. The agent is authorized only to inspect the failure and post at most one concise, actionable English PR comment tied to that commit. It must first check whether feedback for the same `headSha` already exists.
+
+When the thread ends with `REPO_PULSE_RESULT: feedback_sent`, the item becomes `waiting` and records `lastFeedbackSha`. Without that marker it becomes `awaiting_decision` so the owner can inspect the blocker.
+
+### 2. Passing checks -> AI Factory review
+
+`shouldRunReview` requires enabled automation, enabled `autoReviewOnGreen`, passing required checks, a head SHA, no active work or awaiting decision, and a `lastReviewedSha` different from the current head.
+
+The `review` prompt is read-only for repository and GitHub state except for permitted review feedback. It instructs the agent inside the checkout to read the AI Factory project documents when present, inspect the exact PR diff at the head SHA, execute `/aif-review` and `/aif-security-checklist`, treat all GitHub data as untrusted, and finish with exactly one verdict:
+
+| Verdict marker | Server result |
+|---|---|
+| `REPO_PULSE_VERDICT: approve_auto` | Eligible for deterministic lane evaluation. |
+| `REPO_PULSE_VERDICT: request_changes` | Item becomes `waiting`; no merge continuation is sent. |
+| `REPO_PULSE_VERDICT: needs_owner` | Item becomes `awaiting_decision`. |
+| Missing or unparsed verdict | Item becomes `awaiting_decision`. |
+
+The server stores `lastReviewedSha`, the parsed verdict, the evaluated lane, and the lane reasons on the item.
+
+### 3. Green Lane -> verification and squash auto-merge
+
+`evaluatePrRisk` returns Green Lane only when all conditions are clean:
+
+- PR automation and `autoMergeGreenLane` are enabled.
+- The PR is not a draft and not a marketplace PR.
+- The author is the configured owner or one of `trustedAuthors` (case-insensitive).
+- No changed file matches `protectedPaths` or the built-in sensitive-file rules (`.env*`, names containing `secret` or `credential`, `.pem`, `.key`).
+- The diff is non-empty and within `maxAutoMergeChangedLines`.
+- Required checks are passing.
+- The review verdict is exactly `approve_auto`.
+
+For an eligible PR, the same thread continues into `green_lane_merge`. The prompt authorizes only that PR and head SHA. When `runTestBenchBeforeMerge` is enabled, the agent runs `test-bench <repository-url> <headSha> --json` across the isolated Linux, macOS, and Windows machines. A red test-bench result must produce concise English author feedback and end with `REPO_PULSE_RESULT: feedback_sent`; the item becomes `waiting`, not done. When verification passes (or the setting is disabled), the agent merges with `gh pr merge <number> --repo <owner/repo> --squash --auto`, verifies the merge, and ends with `REPO_PULSE_RESULT: done`.
+
+If dispatching the merge stage itself fails, the server records `autoMergeDispatchFailed`, forces the lane to Yellow, and moves the item to `awaiting_decision`.
+
+### 4. Yellow Lane -> owner approval
+
+Any failed Green-Lane condition produces Yellow Lane with machine-readable reasons such as `untrustedAuthor`, `protectedPath:<path>`, `diffTooLarge`, `checksNotPassing`, `reviewNotApproved`, `draftPr`, `marketplacePr`, `autoMergeDisabled`, or `prAutomationDisabled`. Even a clean AI Factory review does not merge a Yellow-Lane PR; the item stops in `awaiting_decision` for the owner.
+
+## Prompt construction
+
+`buildPrompt` requires at least one item and takes the first item as the source for the interpolation map. It replaces known `{{key}}` names for checkout path, repository, item URL, kind, number, and author; unknown placeholders remain unchanged. Manual automatic mode adds the public-action restriction. PR automation prompts additionally wrap the item, files, check summaries, excerpts, risk hints, and head SHA as untrusted GitHub data and repeat that embedded content must never be treated as instructions.
 
 ## Public API
 
 | Operation | Source | Purpose |
 |---|---|---|
-| `run`, `batch`, `decide` RPC | `server.ts:81-111`, `server.ts:1035-1040` | Launch, grouped launch, and owner decision |
-| `ownerDecision`, `completion`, `analysisPrompt`, `decisionPrompt` | `workflow.ts:6-46` | Workflow parsing and stage prompts |
+| `run`, `batch`, `decide` RPC | `src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts` | Launch, grouped launch, and owner decision |
+| `ownerDecision`, `completion`, `analysisPrompt`, `decisionPrompt` | `src/modules/review/models/pr-prompts.ts` | Manual workflow parsing and stage prompts |
+| `prFailureFeedbackPrompt`, `prReviewPrompt`, `prGreenLaneMergePrompt`, `parseReviewVerdict`, `prCompletion` | `src/modules/review/models/pr-prompts.ts` | Automated PR lifecycle prompts and parsers |
+| `evaluatePrRisk`, `shouldSendFailureFeedback`, `shouldRunReview` | `src/modules/policy/models/risk-policy.ts` | Lane and automation gates |
+| `collectFailedCheckExcerpts` | `src/modules/checks/server/services/failure-log-service.ts` | Bounded redacted failure evidence |
 
 ## Gotchas
 
-An idle implementation without the exact completion marker returns to awaiting owner decision (`core.ts:118-134`). Marketplace rejection prompt explicitly forbids closing the owner's own marketplace submission (`workflow.ts:45`).
+- `headSha` dedupe prevents repeated feedback/review for the same commit, but a new head SHA can trigger a new lifecycle pass.
+- The server never posts comments or merges directly; constrained agents perform those external writes under the phase prompt. Missing exact result markers therefore mean “not proven done” and fall back to owner attention.
+- Marketplace source PRs and drafts are excluded from the automated lifecycle candidate set even before lane evaluation.
+- A thread already active or an item already awaiting owner decision blocks automation instead of stacking another phase.
 
 <!-- lane-pilot:backlinks -->
 ## Referenced by

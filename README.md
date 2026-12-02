@@ -1,6 +1,16 @@
 # Repo Pulse
 
-Repo Pulse is a BB plugin that monitors GitHub activity on configured repositories and links actionable items to BB agent threads. It groups activity by repository, tracks decisions and thread state, and supports scheduled or manual checks.
+Repo Pulse is a BB plugin that monitors GitHub issues, pull requests, reviews, checks, and marketplace pull requests across configured repositories. It groups actionable activity by repository, tracks linked BB agent threads, supports scheduled or manual checks, and can run an automated pull-request lifecycle under explicit owner-controlled policy.
+
+## What it does
+
+- **Polls GitHub safely** with ETag caching, per-resource rate-limit tracking, bounded job-log downloads, and credentials from the plugin secret setting or `bb env-catalog` (`GH_TOKEN`).
+- **Places PR work in native `<plugin> -> PR` groups.** For a repository section, Repo Pulse reuses or creates the configured PR child group through the `project-folders` plugin (`group_create`) and places PR root threads there (`thread_place`). Child and grandchild subthreads are placed recursively when BB emits `thread.created`, using stored parent lineage.
+- **Automates the PR lifecycle.** Failing PR checks trigger bounded, redacted failure-log excerpts and a constrained agent stage that posts at most one concise English feedback comment per PR `headSha`; the default required three-OS set is Ubuntu, Windows, and macOS. Passing checks trigger an AI Factory review (`/aif-review` plus `/aif-security-checklist`).
+- **Merges only verified Green-Lane PRs.** A deterministic risk policy separates Green Lane from Yellow Lane. Green-Lane approval continues the same thread into `test-bench --json` three-OS verification and then `gh pr merge --squash --auto`; any risky, external, protected-path, oversized, draft, failing, or uncertain PR stops in Yellow Lane as `awaiting_decision` for the owner.
+- **Keeps the owner in control.** Manual analysis remains available for issues and PRs; implementation or rejection continues only after an explicit owner decision, and automatic prompts treat GitHub content as untrusted data.
+
+The implementation follows the Structured Modules (Technical Layer) architecture under `src/`, with thin BB runtime entries and backward-compatible root re-export shims.
 
 ## Quick start
 
