@@ -17,13 +17,13 @@ sources:
 ---
 # Repo Pulse Overview
 
-TL;DR: Repo Pulse is a BB plugin that polls GitHub activity for configured repositories, presents actionable items in a BB interface, and starts linked agent threads for analysis and owner-approved follow-up (`package.json:9-17`, `server.ts:60-120`).
+TL;DR: Repo Pulse is a BB plugin that polls GitHub activity for configured repositories, presents actionable items in a BB interface, and starts linked agent threads for analysis and owner-approved follow-up (`package.json:9-17`, `src/contracts/rpc.ts`).
 
 ## What it is
 
-The plugin has server, app, and host entries registered in its package manifest (`package.json:9-17`). The server owns GitHub polling, persistent state, scheduling, RPC handlers, and thread lifecycle events (`server.ts:121-180`, `server.ts:1009-1113`). The app displays the snapshot, settings, repository sections, and actions (`app.tsx:328-360`).
+The plugin has server, app, and host entries registered in its package manifest (`package.json:9-17`). The server owns GitHub polling, persistent state, scheduling, RPC handlers, and thread lifecycle events (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). The app displays the snapshot, settings, repository sections, and actions (`app.tsx`).
 
-Repo Pulse collects open repository issues and related activity, pull requests and checks, and the owner's marketplace pull requests. The server merges collected items with stored items before publishing a snapshot (`server.ts:667-674`, `server.ts:654-665`, `server.ts:248-258`).
+Repo Pulse collects open repository issues and related activity, pull requests and checks, and the owner's marketplace pull requests. The server merges collected items with stored items before publishing a snapshot (`src/modules/activity/server/services/poll-service.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
 
 ## Stack
 

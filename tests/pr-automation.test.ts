@@ -507,7 +507,7 @@ describe("PR automation lifecycle", () => {
       expect(current.riskReasons).toContain("headShaChanged");
       expect(
         [...warnSpy.mock.calls, ...reloadWarnSpy.mock.calls].some((args) =>
-          String(args[0]).includes("[FIX]"),
+          String(args[0]).includes("Blocked green-lane merge"),
         ),
       ).toBe(true);
     } finally {

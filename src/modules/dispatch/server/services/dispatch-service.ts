@@ -319,7 +319,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         const config = deps.getConfig();
         if (!item.headSha || item.headSha !== prRun.headSha) {
           deps.logger?.warn?.(
-            `[FIX] [dispatch] Blocked green-lane merge because PR head SHA changed during review: ${item.repo} #${item.number} reviewed=${shortSha(prRun.headSha)} current=${shortSha(item.headSha ?? "unknown")}`,
+            `[dispatch] Blocked green-lane merge because PR head SHA changed during review: ${item.repo} #${item.number} reviewed=${shortSha(prRun.headSha)} current=${shortSha(item.headSha ?? "unknown")}`,
           );
           await put({
             ...item,
@@ -355,7 +355,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
 
         if (verdict === "approve_auto" && risk.eligibleForAutoMerge) {
           deps.logger?.info?.(
-            `[FIX] [dispatch] Verified PR head SHA pin before green-lane merge: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            `[dispatch] Verified PR head SHA pin before green-lane merge: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
           );
           try {
             const rows = await deps.projectFolders.list();
@@ -1071,7 +1071,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
               checkRuns = await api.checkRuns(item.repo, item.headSha!);
             } catch (error) {
               deps.logger?.warn?.(
-                `[FIX] [dispatch] Failed to fetch check-runs for failure excerpts: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+                `[dispatch] Failed to fetch check-runs for failure excerpts: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
               );
               checkRuns = null;
             }
@@ -1081,7 +1081,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
                 commitStatus = await api.commitStatus(item.repo, item.headSha!);
               } catch (error) {
                 deps.logger?.warn?.(
-                  `[FIX] [dispatch] Failed to fetch commit status for failure excerpts: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+                  `[dispatch] Failed to fetch commit status for failure excerpts: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
                 );
               }
               summaryChecks = summarizePrChecks(

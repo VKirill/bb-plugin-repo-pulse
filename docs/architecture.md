@@ -157,11 +157,11 @@ flowchart TD
   C -- passing --> G[review stage: /aif-review + /aif-security-checklist]
   G --> H{Verdict + risk policy}
   H -- request_changes --> I[waiting]
-  H -- needs_owner/unparsed/yellow --> J[awaiting_decision]
-  H -- approve_auto + green --> K[green_lane_merge stage]
+  H -- needs_owner/unparsed/yellow/headShaChanged --> J[awaiting_decision]
+  H -- approve_auto + green + same headSha --> K[green_lane_merge stage]
   K --> L[test-bench --json on 3 OS]
   L -- failure --> F
-  L -- pass or disabled --> M[gh pr merge --squash --auto]
+  L -- pass or disabled --> M[gh pr merge --squash --auto --match-head-commit]
 ```
 
 The server does not merge or post directly. It dispatches constrained agent prompts, records `pr-run:<threadId>` while a phase is active, parses exact result/verdict markers when the thread becomes idle, and updates item state. `lastFeedbackSha` prevents duplicate feedback for the same head SHA; `lastReviewedSha` prevents repeated review of the same head SHA.

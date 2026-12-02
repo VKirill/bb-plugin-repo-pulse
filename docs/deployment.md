@@ -25,7 +25,7 @@ TL;DR: Install Node dependencies, run the package's typecheck and test scripts, 
 3. Run `npm test` to invoke `vitest run` (`package.json:64-68`).
 4. Run `npm run build` to invoke `bb plugin build` (`package.json:64-68`).
 5. Install the built plugin through the BB plugin manager; the package manifest identifies its `server.ts`, `app.tsx`, and `host.ts` entries (`package.json:9-17`).
-6. In plugin settings, configure GitHub token, project, host, scan root, repository checkouts, and schedule (`server.ts:121-133`, `core.ts:5-32`).
+6. In plugin settings, configure GitHub token, project, host, scan root, repository checkouts, and schedule (`src/contracts/rpc.ts`, `src/modules/settings/models/config.ts`).
 
 ## Verify
 
@@ -40,7 +40,7 @@ Use BB's plugin manager to restore the previous installed plugin version. The re
 - If `bb plugin build` is unavailable, install or configure BB CLI; the build script delegates to that command (`package.json:67`).
 - If typecheck fails, inspect `tsconfig.json`; the script performs no emit (`package.json:66`).
 - If tests fail, run `npm test`; Vitest config is in `vitest.config.ts`.
-- If the plugin cannot access GitHub, configure the secret `githubToken` or an Env Catalog `GH_TOKEN` value (`server.ts:122-128`, `server.ts:263-276`).
+- If the plugin cannot access GitHub, configure the secret `githubToken` or an Env Catalog `GH_TOKEN` value (`src/contracts/rpc.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
 
 <!-- lane-pilot:backlinks -->
 ## Referenced by

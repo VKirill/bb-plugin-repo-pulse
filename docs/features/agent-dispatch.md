@@ -95,13 +95,13 @@ The server stores `lastReviewedSha`, the parsed verdict, the evaluated lane, and
 - Required checks are passing.
 - The review verdict is exactly `approve_auto`.
 
-For an eligible PR, the same thread continues into `green_lane_merge`. The prompt authorizes only that PR and head SHA. When `runTestBenchBeforeMerge` is enabled, the agent runs `test-bench <repository-url> <headSha> --json` across the isolated Linux, macOS, and Windows machines. A red test-bench result must produce concise English author feedback and end with `REPO_PULSE_RESULT: feedback_sent`; the item becomes `waiting`, not done. When verification passes (or the setting is disabled), the agent merges with `gh pr merge <number> --repo <owner/repo> --squash --auto`, verifies the merge, and ends with `REPO_PULSE_RESULT: done`.
+For an eligible PR whose `item.headSha` still matches the reviewed `prRun.headSha`, the same thread continues into `green_lane_merge`. If a new commit was pushed during review (or `item.headSha` is missing), the server blocks auto-merge, marks Yellow Lane with reason `headShaChanged`, keeps `lastReviewedSha` on the reviewed commit, and moves the item to `awaiting_decision`. When eligible, the prompt authorizes only that PR and head SHA. When `runTestBenchBeforeMerge` is enabled, the agent runs `test-bench <repository-url> <headSha> --json` across the isolated Linux, macOS, and Windows machines. A red test-bench result must produce concise English author feedback and end with `REPO_PULSE_RESULT: feedback_sent`; the item becomes `waiting`, not done. When verification passes (or the setting is disabled), the agent merges with `gh pr merge <number> --repo <owner/repo> --squash --auto --match-head-commit <headSha>`, verifies the merge, and ends with `REPO_PULSE_RESULT: done`.
 
 If dispatching the merge stage itself fails, the server records `autoMergeDispatchFailed`, forces the lane to Yellow, and moves the item to `awaiting_decision`.
 
 ### 4. Yellow Lane -> owner approval
 
-Any failed Green-Lane condition produces Yellow Lane with machine-readable reasons such as `untrustedAuthor`, `protectedPath:<path>`, `diffTooLarge`, `checksNotPassing`, `reviewNotApproved`, `draftPr`, `marketplacePr`, `autoMergeDisabled`, or `prAutomationDisabled`. Even a clean AI Factory review does not merge a Yellow-Lane PR; the item stops in `awaiting_decision` for the owner.
+Any failed Green-Lane condition produces Yellow Lane with machine-readable reasons such as `untrustedAuthor`, `protectedPath:<path>`, `diffTooLarge`, `checksNotPassing`, `reviewNotApproved`, `headShaChanged`, `draftPr`, `marketplacePr`, `autoMergeDisabled`, or `prAutomationDisabled`. Even a clean AI Factory review does not merge a Yellow-Lane PR; the item stops in `awaiting_decision` for the owner.
 
 ## Prompt construction
 

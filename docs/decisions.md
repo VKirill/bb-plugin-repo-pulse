@@ -10,40 +10,40 @@ sources: [workflow.ts, core.ts, schedule.ts, server.ts]
 ---
 # Architectural decisions
 
-TL;DR: The code and repository history record an analysis-first owner approval workflow and zoned scheduling with resource-specific rate limits (`workflow.ts:27-46`, `schedule.ts:24-47`, `core.ts:217-227`).
+TL;DR: The code and repository history record an analysis-first owner approval workflow and zoned scheduling with resource-specific rate limits (`src/modules/review/models/pr-prompts.ts`, `src/modules/schedule/models/schedule.ts`, `src/modules/activity/server/repositories/github-client.ts`).
 
 ## 001. Require owner approval after analysis
 
 **Context:** Earlier workflow allowed full autonomous completion; the repository history records a later change to analysis-first work with owner decisions in the same thread (`c78981d`).
 
-**Decision:** Stage 1 is read-only analysis. Stage 2 requires an explicit owner decision in the same linked thread (`workflow.ts:27-46`, `server.ts:539-584`).
+**Decision:** Stage 1 is read-only analysis. Stage 2 requires an explicit owner decision in the same linked thread (`src/modules/review/models/pr-prompts.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
 
 **Status:** Active.
 
-**Consequences:** Analysis prompts prohibit file and public changes; continuation is restricted to selected URLs and owner decision; idle analysis moves to awaiting-decision status (`workflow.ts:27-46`, `core.ts:118-134`).
+**Consequences:** Analysis prompts prohibit file and public changes; continuation is restricted to selected URLs and owner decision; idle analysis moves to awaiting-decision status (`src/modules/review/models/pr-prompts.ts`, `src/modules/activity/models/item.ts`).
 
-**Sources:** `c78981d`; `workflow.ts:27-46`; `server.ts:539-584`.
+**Sources:** `c78981d`; `src/modules/review/models/pr-prompts.ts`; `src/modules/dispatch/server/services/dispatch-service.ts`.
 
 ## 002. Compute polling against a named timezone
 
-**Context:** Scheduling needs local clock semantics while BB's cron callback is server-local (`server.ts:1102-1112`).
+**Context:** Scheduling needs local clock semantics while BB's cron callback is server-local (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).
 
-**Decision:** Store schedule mode, local times, and IANA timezone; compute next due UTC instant by matching formatted local clock time (`schedule.ts:4-20`, `schedule.ts:24-47`).
+**Decision:** Store schedule mode, local times, and IANA timezone; compute next due UTC instant by matching formatted local clock time (`src/modules/schedule/models/schedule.ts`).
 
 **Status:** Active.
 
-**Consequences:** The minute callback checks the due instant before calling GitHub; `off` yields no due instant and frequent mode uses the configured interval (`server.ts:1102-1125`, `schedule.ts:24-31`).
+**Consequences:** The minute callback checks the due instant before calling GitHub; `off` yields no due instant and frequent mode uses the configured interval (`src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/modules/schedule/models/schedule.ts`).
 
-**Sources:** `8653fa8`; `schedule.ts:4-47`; `server.ts:1102-1125`.
+**Sources:** `8653fa8`; `src/modules/schedule/models/schedule.ts`; `src/modules/dispatch/server/handlers/rpc-handlers.ts`.
 
 ## 003. Keep API quotas separated by resource
 
 **Context:** GitHub exposes separate resource limits; the history describes separating API quotas (`8653fa8`).
 
-**Decision:** Track `core`, `search`, and `graphql` limits independently and block only the exhausted request resource until reset (`core.ts:217-227`, `core.ts:242-250`).
+**Decision:** Track `core`, `search`, and `graphql` limits independently and block only the exhausted request resource until reset (`src/modules/activity/server/repositories/github-client.ts`).
 
 **Status:** Active.
 
-**Consequences:** The displayed `remaining` field represents core remaining requests; saved legacy scalar metadata is not relabeled as core (`core.ts:182-185`, `server.ts:159-168`).
+**Consequences:** The displayed `remaining` field represents core remaining requests; saved legacy scalar metadata is not relabeled as core (`src/modules/activity/server/repositories/github-client.ts`, `src/modules/activity/server/repositories/item-repository.ts`).
 
-**Sources:** `8653fa8`; `core.ts:171-180`; `core.ts:217-250`; `server.ts:159-168`.
+**Sources:** `8653fa8`; `src/modules/activity/models/item.ts`; `src/modules/activity/server/repositories/github-client.ts`; `src/modules/activity/server/repositories/item-repository.ts`.
