@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 — 2026-12-03
+
+- Fix the issue autopilot and other pre-authorized stages stopping after analysis: the owner's standing contract (`prompt`) defaults to "stage 1 analysis only, wait for an explicit owner decision", and agents obeyed it over the stage instructions. Issue autopilot, maintainer takeover, Green-Lane merge, post-merge release and main-branch fix prompts now state that the message is the owner's explicit stage 2 decision for their scope and lift that default, while each stage's own limits still apply.
+
 ## 0.6.0 — 2026-12-03
 
 - Add `prAutomation.autoIssues` (default `true`), the issue autopilot: after each poll, new issues and their comments are dispatched once per repository to an `issue_autopilot` thread pre-authorized to finish them. The agent closes already-fixed issues and answers usage questions; for bugs and small safe improvements it fixes the root cause on a `repo-pulse/issue-<number>` PR with `Fixes #<number>`, waits for checks on three systems and `test-bench`, merges the verified head, releases, updates the live hub and closes the issue. Product, scope, breaking or security decisions stay open and become `awaiting_decision` without public replies.
