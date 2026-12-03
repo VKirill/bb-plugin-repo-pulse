@@ -4,6 +4,7 @@
 
 - Add `prAutomation.autoIssues` (default `true`), the issue autopilot: after each poll, new issues and their comments are dispatched once per repository to an `issue_autopilot` thread pre-authorized to finish them. The agent closes already-fixed issues and answers usage questions; for bugs and small safe improvements it fixes the root cause on a `repo-pulse/issue-<number>` PR with `Fixes #<number>`, waits for checks on three systems and `test-bench`, merges the verified head, releases, updates the live hub and closes the issue. Product, scope, breaking or security decisions stay open and become `awaiting_decision` without public replies.
 - Resume PRs that a review parked for the author before takeover existed (or while it was off): a reviewed `request_changes` PR in `waiting`, or a clean review stuck in `awaiting_decision`, now enters `maintainer_takeover` once per head SHA (`lastTakeoverSha`). Blocked takeovers, owner decisions and `needs_owner` verdicts are not resumed.
+- Every release stage (takeover, Green-Lane merge, post-merge release) now also closes the open issues the PR resolves, with a thank-you comment linking the PR and release, even when the release already existed.
 - The takeover agent merges the current base branch into a PR that is behind or conflicts with it instead of stopping.
 - Close comment and review cards of a PR once the PR is merged, closed or finished, and when a takeover starts.
 - Rename the `waiting` status label to "Waiting for a reply" / «Ждёт ответа»: it means the other side has to answer, not the owner.

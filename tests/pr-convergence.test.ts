@@ -389,6 +389,7 @@ describe("Maintainer takeover", () => {
     expect(takeover).toContain("--match-head-commit");
     expect(takeover).toContain("test-bench https://github.com/owner/repo.git");
     expect(takeover).toContain("never merge changes from an external author to .github/workflows/");
+    expect(takeover).toContain("close every open issue in owner/repo that PR #7 resolves");
     expect(await pr(h)).toMatchObject({ status: "implementing" });
 
     await idle("thr_1", "Слито и выпущено v1.2.0\nREPO_PULSE_RESULT: done");
