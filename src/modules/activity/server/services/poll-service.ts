@@ -166,9 +166,18 @@ export function createPollService(deps: PollServiceDependencies) {
         deps.logger?.warn?.(`[poll] GitHub rate limit during ${context}`);
     };
 
-    async function accept(incoming: Item) {
+    async function accept(incoming: Item, handledAt?: string) {
       const old = deps.items.get(incoming.id);
-      const next = mergeItem(old, incoming);
+      let next = mergeItem(old, incoming);
+      // Discussion already covered by a later automated PR phase is not new.
+      if (
+        handledAt &&
+        (next.kind === "comment" || next.kind === "review") &&
+        next.status === "new" &&
+        !!next.updated &&
+        next.updated <= handledAt
+      )
+        next = { ...next, status: "done" };
       if (
         actionable(displayItem(next)) &&
         next.status === "new" &&
@@ -217,6 +226,21 @@ export function createPollService(deps: PollServiceDependencies) {
         warnRateLimit(error, "PR checks");
         recordPartialError(error);
       }
+      // Fork / first-time contributor runs wait for maintainer approval and
+      // create no check-runs; GitHub reports them only as workflow runs.
+      if (checksState === "none" || checksState === "pending") {
+        try {
+          const runs = await api.get(
+            `/repos/${repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=20`,
+          );
+          parent.checksAwaitingApproval = (runs?.workflow_runs ?? []).some(
+            (run: any) => run?.conclusion === "action_required",
+          );
+        } catch (error) {
+          warnRateLimit(error, "PR workflow runs");
+          recordPartialError(error);
+        }
+      } else if (checksState) parent.checksAwaitingApproval = false;
       try {
         const files = await api.pullFiles(repo, row.number);
         parent.prFiles = files
@@ -239,6 +263,7 @@ export function createPollService(deps: PollServiceDependencies) {
           parent.fingerprint,
           headSha,
           checksState,
+          ...(parent.checksAwaitingApproval ? ["approval"] : []),
         ]);
     }
 
@@ -377,6 +402,19 @@ export function createPollService(deps: PollServiceDependencies) {
           } else if (row.pull_request && row.state === "open") {
             await enrichOpenPr(repo, row, parent);
           }
+          const reviewRows =
+            row.pull_request || marketplace
+              ? await api.pages(`/repos/${repo}/pulls/${row.number}/reviews`)
+              : [];
+          if (!marketplace && row.pull_request)
+            // Change requests the owner (or Repo Pulse acting as the owner)
+            // already posted: the floor for the automated review round count.
+            parent.reviewRounds = reviewRows.filter(
+              (review: any) =>
+                review?.user?.login?.toLowerCase() ===
+                  config.owner.toLowerCase() &&
+                review?.state === "CHANGES_REQUESTED",
+            ).length;
           const ownerAuthored =
             row.user?.login?.toLowerCase() === config.owner.toLowerCase();
           const ownerAutomationPr =
@@ -391,6 +429,7 @@ export function createPollService(deps: PollServiceDependencies) {
             ownerAutomationPr
           )
             await accept(parent);
+          const handledAt = deps.items.get(parent.id)?.handledAt;
           const feedback = async (kind: "comment" | "review", rows: any[]) => {
             for (const entry of rows)
               if (
@@ -407,6 +446,7 @@ export function createPollService(deps: PollServiceDependencies) {
                     title: row.title,
                     closed: row.state === "closed",
                   }),
+                  handledAt,
                 );
           };
           await feedback(
@@ -414,10 +454,7 @@ export function createPollService(deps: PollServiceDependencies) {
             await api.pages(`/repos/${repo}/issues/${row.number}/comments`),
           );
           if (row.pull_request || marketplace) {
-            await feedback(
-              "review",
-              await api.pages(`/repos/${repo}/pulls/${row.number}/reviews`),
-            );
+            await feedback("review", reviewRows);
             await feedback(
               "comment",
               await api.pages(`/repos/${repo}/pulls/${row.number}/comments`),
@@ -510,8 +547,20 @@ export function createPollService(deps: PollServiceDependencies) {
           `/repos/${repo}/actions/runs?branch=${encodeURIComponent(details.default_branch)}&per_page=1`,
         );
         const latest = runs.workflow_runs?.[0];
-        if (latest?.conclusion === "failure")
-          await accept({ ...githubItem(repo, "ci", latest), bot: false });
+        if (latest?.conclusion === "failure") {
+          const current = { ...githubItem(repo, "ci", latest), bot: false };
+          await accept(current);
+          // Only the latest failing default-branch run stays actionable.
+          for (const item of [...deps.items.values()])
+            if (
+              item.repo === repo &&
+              item.kind === "ci" &&
+              !item.closed &&
+              item.id !== current.id &&
+              !["running", "analysis", "implementing"].includes(item.status)
+            )
+              await put({ ...item, status: "done", closed: true });
+        }
         if (latest?.conclusion === "success")
           for (const item of deps.items.values())
             if (item.repo === repo && item.kind === "ci" && !item.closed)

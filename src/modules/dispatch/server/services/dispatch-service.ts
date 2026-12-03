@@ -18,6 +18,8 @@ import { collectFailedCheckExcerpts } from "../../../checks/server/index";
 import { summarizePrChecks } from "../../../checks/index";
 import {
   evaluatePrRisk,
+  reviewRoundLimitReached,
+  shouldFixMainFailure,
   shouldRunPostMergeRelease,
   shouldRunReview,
   shouldSendFailureFeedback,
@@ -43,6 +45,7 @@ import {
   prCompletion,
   prFailureFeedbackPrompt,
   prGreenLaneMergePrompt,
+  prMainFixPrompt,
   prPostMergeReleasePrompt,
   prReviewPrompt,
   type Decision,
@@ -59,6 +62,7 @@ const prRunSchema = z.object({
     "review",
     "green_lane_merge",
     "post_merge_release",
+    "main_fix",
   ]),
   itemId: z.string(),
   headSha: z.string(),
@@ -136,6 +140,7 @@ type DispatchPrPhaseInput = {
   checkoutPath: string;
   nextStatus: Item["status"];
   extraPatch?: Partial<Item>;
+  title?: string;
 };
 
 const errorMessage = (error: unknown, fallback = "dispatchFailed") =>
@@ -331,6 +336,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           await put({
             ...item,
             lastReviewedSha: prRun.headSha,
+            ...(verdict && verdict !== "approve_auto"
+              ? { reviewRounds: (item.reviewRounds ?? 0) + 1 }
+              : {}),
             ...(verdict ? { reviewVerdict: verdict } : {}),
             riskLane: "yellow_lane",
             riskReasons: ["headShaChanged"],
@@ -345,6 +353,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           changedFiles: item.prFiles ?? [],
           changedLines: item.prChangedLines ?? 0,
           checksState: item.prChecksState ?? "pending",
+          checksAwaitingApproval: item.checksAwaitingApproval,
           reviewVerdict: verdict,
           isDraft: item.isDraft,
           isMarketplace: false,
@@ -355,6 +364,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         );
         const baseFields: Partial<Item> = {
           lastReviewedSha: prRun.headSha,
+          ...(verdict && verdict !== "approve_auto"
+            ? { reviewRounds: (item.reviewRounds ?? 0) + 1 }
+            : {}),
           ...(verdict ? { reviewVerdict: verdict } : {}),
           riskLane: risk.lane,
           riskReasons: risk.reasons,
@@ -435,6 +447,29 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             );
           await put({ ...item, ...baseFields, status: "awaiting_decision" });
         }
+        publish();
+        return;
+      }
+
+      if (prRun.phase === "main_fix") {
+        const result = prCompletion(assistantText);
+        await put({
+          ...item,
+          lastFixSha: prRun.headSha,
+          status: item.closed
+            ? "done"
+            : result === "done"
+              ? "waiting"
+              : "awaiting_decision",
+        });
+        if (result === "done")
+          deps.logger?.info?.(
+            `[dispatch] Main branch fix PR prepared: ${item.repo} run=${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
+        else
+          deps.logger?.warn?.(
+            `[dispatch] Main branch fix unfinished: ${item.repo} run=${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
         publish();
         return;
       }
@@ -886,9 +921,31 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     await deps.kv.set(prThreadKey(threadId), input);
   }
 
+  // Every automated PR phase reads the whole discussion, so comments and
+  // reviews posted up to now are covered and no longer need attention.
+  async function markDiscussionHandled(item: Item, handledAt: string) {
+    if (item.kind !== "pr") return;
+    for (const entry of [...deps.items.values()])
+      if (
+        (entry.kind === "comment" || entry.kind === "review") &&
+        entry.repo === item.repo &&
+        (entry.sourceRepo ?? entry.repo) === (item.sourceRepo ?? item.repo) &&
+        entry.number === item.number &&
+        !entry.closed &&
+        ["new", "waiting"].includes(entry.status) &&
+        entry.updated <= handledAt
+      )
+        await put({ ...entry, status: "done" });
+  }
+
   async function dispatchPrPhase(input: DispatchPrPhaseInput) {
     const config = deps.getConfig();
-    const { item, prGroupId } = input;
+    const { prGroupId } = input;
+    const handledAt = new Date().toISOString();
+    const item: Item = {
+      ...input.item,
+      ...(input.item.kind === "pr" ? { handledAt } : {}),
+    };
     let continueExisting = false;
     if (item.threadId) {
       try {
@@ -940,10 +997,11 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           },
         });
       } catch (error) {
-        await put(item);
+        await put(input.item);
         await clearPrRun(threadId);
         throw error;
       }
+      await markDiscussionHandled(item, handledAt);
       publish();
       return { threadId };
     }
@@ -960,7 +1018,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       reasoningLevel: config.reasoning,
       permissionMode: config.permission,
       prompt: input.prompt,
-      title: `Repo Pulse PR: ${item.repo} #${item.number}`,
+      title: input.title ?? `Repo Pulse PR: ${item.repo} #${item.number}`,
       pluginMetadata: {
         repo: item.repo,
         itemIds: [item.id],
@@ -1003,6 +1061,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       }
       throw error;
     }
+    await markDiscussionHandled(item, handledAt);
     publish();
     return { threadId: thread.id };
   }
@@ -1030,16 +1089,82 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       const repos = new Set<string>();
       const candidates = [...deps.items.values()].filter(
         (item) =>
-          item.kind === "pr" &&
-          item.sourceRepo !== "get-bb/marketplace" &&
-          !item.isDraft &&
-          !["muted", "done", "rejected"].includes(item.status) &&
-          (!item.closed || (!!item.mergedAt && !!item.mergeCommitSha)),
+          (item.kind === "pr" &&
+            item.sourceRepo !== "get-bb/marketplace" &&
+            !item.isDraft &&
+            !["muted", "done", "rejected"].includes(item.status) &&
+            (!item.closed || (!!item.mergedAt && !!item.mergeCommitSha))) ||
+          (item.kind === "ci" && !item.closed),
       );
       for (const item of candidates) {
         if (repos.has(item.repo)) continue;
         const display = displayItem(item);
         if (display.ignored) continue;
+        if (item.kind === "ci") {
+          if (
+            !shouldFixMainFailure(
+              {
+                kind: item.kind,
+                headSha: item.headSha,
+                lastFixSha: item.lastFixSha,
+                status: item.status,
+                closed: item.closed,
+                ignored: display.ignored,
+              },
+              config.prAutomation,
+            )
+          )
+            continue;
+          const ciRoute = resolveRoute(item.repo, config, rows);
+          if (ciRoute.status !== "ready" || !ciRoute.folderId) {
+            deps.logger?.warn?.(
+              `[dispatch] Main fix route unavailable: ${item.repo} status=${ciRoute.status}`,
+            );
+            continue;
+          }
+          repos.add(item.repo);
+          try {
+            if (await repositoryBusy(item.repo)) continue;
+            const checked = await deps.host.call(
+              "inspect",
+              { path: ciRoute.checkoutPath, repo: item.repo },
+              { hostId: ciRoute.hostId, signal: deps.lifecycle.signal },
+            );
+            const prGroup = await deps.placementService.ensurePrGroup(
+              {
+                projectId: ciRoute.projectId,
+                folderId: ciRoute.folderId,
+                hostId: ciRoute.hostId,
+              },
+              rows,
+              config.prAutomation.prGroupName,
+            );
+            await dispatchPrPhase({
+              item,
+              headSha: item.headSha!,
+              phase: "main_fix",
+              prompt: prMainFixPrompt({
+                config,
+                item,
+                checkout: checked.path,
+                headSha: item.headSha!,
+              }),
+              route: { ...ciRoute, folderId: ciRoute.folderId },
+              prGroupId: prGroup.id,
+              checkoutPath: checked.path,
+              nextStatus: "implementing",
+              title: `Repo Pulse CI fix: ${item.repo} ${shortSha(item.headSha!)}`,
+            });
+            deps.logger?.info?.(
+              `[dispatch] Dispatched main branch fix: ${item.repo} run=${item.number} sha=${shortSha(item.headSha!)}`,
+            );
+          } catch (error) {
+            deps.logger?.error?.(
+              `[dispatch] Main branch fix failed: ${item.repo} run=${item.number} reason=${errorMessage(error)}`,
+            );
+          }
+          continue;
+        }
         const route = resolveRoute(item.repo, config, rows);
         if (route.status !== "ready" || !route.folderId) {
           deps.logger?.warn?.(
@@ -1091,6 +1216,29 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             config.prAutomation,
           );
         if (!postMergeRelease && !failure && !review) continue;
+        if (
+          review &&
+          reviewRoundLimitReached(item.reviewRounds, config.prAutomation)
+        ) {
+          // Stop the reviewer/author ping-pong: the owner decides whether the
+          // maintainer finishes the PR or it is declined.
+          await put({
+            ...item,
+            status: "awaiting_decision",
+            riskLane: "yellow_lane",
+            riskReasons: [
+              ...(item.riskReasons ?? []).filter(
+                (reason) => reason !== "reviewRoundLimit",
+              ),
+              "reviewRoundLimit",
+            ],
+          });
+          publish();
+          deps.logger?.warn?.(
+            `[dispatch] PR review round limit reached: ${item.repo} #${item.number} rounds=${item.reviewRounds ?? 0} max=${config.prAutomation.maxReviewRounds} sha=${shortSha(item.headSha ?? "unknown")}`,
+          );
+          continue;
+        }
         repos.add(item.repo);
 
         try {
@@ -1211,6 +1359,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             changedFiles: item.prFiles ?? [],
             changedLines: item.prChangedLines ?? 0,
             checksState: item.prChecksState ?? "pending",
+            checksAwaitingApproval: item.checksAwaitingApproval,
             reviewVerdict: "approve_auto",
             isDraft: item.isDraft,
             isMarketplace: false,
@@ -1225,6 +1374,11 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             changedLines: item.prChangedLines ?? 0,
             riskLaneHint: riskHint.lane,
             riskReasons: riskHint.reasons,
+            previousReviewedSha: item.lastReviewedSha,
+            round: (item.reviewRounds ?? 0) + 1,
+            maxRounds: config.prAutomation.maxReviewRounds,
+            checksAwaitingApproval: item.checksAwaitingApproval,
+            checksState: item.prChecksState,
           });
           await dispatchPrPhase({
             item,

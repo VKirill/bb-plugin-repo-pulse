@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 — 2026-12-03
+
+- Make automated PR review converge instead of ping-ponging with fast-responding contributors: a severity policy limits `request_changes` to blocking defects introduced by the PR (everything else becomes non-blocking follow-ups), re-reviews start from `git diff <lastReviewedSha>..<headSha>` and verify earlier blockers instead of moving the goalposts, the final round cannot request changes publicly, and after `prAutomation.maxReviewRounds` (default 3, floored by the owner's existing `CHANGES_REQUESTED` reviews) a new commit moves the PR to `awaiting_decision` with reason `reviewRoundLimit`.
+- Recognize fork / first-time-contributor workflow runs waiting for maintainer approval (`action_required`): store `checksAwaitingApproval`, show a localized pill, add the `checksAwaitingApproval` lane reason, and stop the reviewer from asking the author for check results. Repo Pulse never approves such runs itself.
+- Add `prAutomation.autoFixMainFailures` (default `true`): a failing latest default-branch run of an active plugin dispatches one `main_fix` agent per failing commit that fixes the root cause in a temporary worktree on `repo-pulse/fix-main-<sha7>` and opens a separate PR; it never pushes to the default branch, merges or releases.
+- Keep only the latest failing default-branch run open per repository, mark PR comments and reviews covered by an automated PR phase as handled, and move PR cards already reviewed with `request_changes` (or already given failure feedback) at their current head to `waiting`.
+- Persist workflow-run `head_sha` in the GitHub response cache.
+
 ## 0.3.1 — 2026-12-03
 
 - Preserve `waiting` status for reviewed PRs when GitHub updates `updated_at` (for example after the review comment is posted) without changing `headSha` or `prChecksState`, and allow owner `Implement` / `Reject` actions on reviewed `request_changes` PRs even if already marked `new` or `waiting`.

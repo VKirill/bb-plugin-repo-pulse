@@ -52,6 +52,8 @@ The `prAutomation` object is validated by `prAutomationSchema`. The UI exposes t
 | `autoMergeGreenLane` | `true` | Switch | Allows a fully clean Green-Lane evaluation to continue to the merge stage. When off, even approved PRs become Yellow Lane. |
 | `runTestBenchBeforeMerge` | `true` | Switch | Requires the Green-Lane merge prompt to run `test-bench <repository-url> <headSha> --json` across Linux, macOS, and Windows before merging. |
 | `trustedAuthors` | `[]` | One GitHub login per line/whitespace | Additional authors trusted for Green Lane. The configured owner is always trusted; comparisons are case-insensitive. |
+| `autoFixMainFailures` | `true` | Switch | When the latest default-branch run of an active plugin fails, dispatch one agent per failing commit that fixes the root cause on a `repo-pulse/fix-main-<sha7>` branch and opens a separate PR (never pushes to the default branch). |
+| `maxReviewRounds` | `3` | Number input, 1-20 | Automated review rounds per PR; the last round cannot request changes publicly, and after the limit a new commit waits for the owner (`reviewRoundLimit`). |
 | `maxAutoMergeChangedLines` | `300` | Number input, 1-10000 | Maximum added plus deleted lines eligible for auto-merge. Empty diffs and larger diffs are Yellow Lane. |
 | `protectedPaths` | `.github/workflows/`, `package.json`, `package-lock.json`, `.npmrc`, `.env` | One path per line | Exact files or directory prefixes that require owner approval. Built-in sensitive names (`.env*`, `secret`, `credential`, `.pem`, `.key`) are protected even when not listed. |
 

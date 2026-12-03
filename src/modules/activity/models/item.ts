@@ -36,11 +36,15 @@ export const itemSchema = z.object({
   headSha: z.string().optional(),
   isDraft: z.boolean().optional(),
   prChecksState: z.enum(["pending", "passing", "failing", "none"]).optional(),
+  checksAwaitingApproval: z.boolean().optional(),
   failedCheckNames: z.array(z.string()).optional(),
   prFiles: z.array(z.string()).optional(),
   prChangedLines: z.number().int().nonnegative().optional(),
   lastFeedbackSha: z.string().optional(),
   lastReviewedSha: z.string().optional(),
+  reviewRounds: z.number().int().nonnegative().optional(),
+  handledAt: z.string().optional(),
+  lastFixSha: z.string().optional(),
   riskLane: z.enum(["green_lane", "yellow_lane"]).optional(),
   riskReasons: z.array(z.string()).optional(),
   reviewVerdict: z
@@ -67,6 +71,20 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     previous.status === "waiting" &&
     sameHeadSha &&
     previous.prChecksState === incoming.prChecksState;
+  // A head already reviewed with requested changes (or already given failure
+  // feedback while still failing) waits for the author, whatever the checks do.
+  const prHandledUnchanged =
+    previous.kind === "pr" &&
+    sameHeadSha &&
+    !!incoming.headSha &&
+    ((previous.lastReviewedSha === incoming.headSha &&
+      previous.reviewVerdict === "request_changes") ||
+      (previous.lastFeedbackSha === incoming.headSha &&
+        incoming.prChecksState === "failing"));
+  const reviewRounds =
+    previous.reviewRounds !== undefined || incoming.reviewRounds !== undefined
+      ? Math.max(previous.reviewRounds ?? 0, incoming.reviewRounds ?? 0)
+      : undefined;
   const mergedAt = incoming.mergedAt ?? previous.mergedAt;
   const mergeCommitSha = incoming.mergeCommitSha ?? previous.mergeCommitSha;
   const releasedMergeSha =
@@ -96,6 +114,13 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     ...(previous.prGroupId !== undefined
       ? { prGroupId: previous.prGroupId }
       : {}),
+    ...(reviewRounds !== undefined ? { reviewRounds } : {}),
+    ...(previous.handledAt !== undefined
+      ? { handledAt: previous.handledAt }
+      : {}),
+    ...(previous.lastFixSha !== undefined
+      ? { lastFixSha: previous.lastFixSha }
+      : {}),
     ...(mergedAt !== undefined ? { mergedAt } : {}),
     ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
     ...(releasedMergeSha !== undefined ? { releasedMergeSha } : {}),
@@ -122,7 +147,7 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
             ? prHeadUpdated
               ? "new"
               : "awaiting_decision"
-            : prWaitingUnchanged
+            : prWaitingUnchanged || prHandledUnchanged
               ? "waiting"
               : ["marketplace_waiting", "maintainer_waiting"].includes(
                     incoming.status,
@@ -235,6 +260,9 @@ export function githubItem(
   const number = parentNumber ?? row.number ?? row.id;
   const updated = row.updated_at ?? row.submitted_at ?? row.created_at ?? "";
   return {
+    ...(kind === "ci" && typeof row.head_sha === "string" && row.head_sha
+      ? { headSha: row.head_sha }
+      : {}),
     id: `${repo}:${kind}:${row.id}`,
     repo,
     kind,

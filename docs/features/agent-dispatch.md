@@ -83,6 +83,17 @@ The `review` prompt is read-only for repository and GitHub state except for perm
 
 The server stores `lastReviewedSha`, the parsed verdict, the evaluated lane, and the lane reasons on the item.
 
+#### Review convergence
+
+Two AI agents (the Repo Pulse reviewer and a fast-responding contributor) can otherwise ping-pong forever: every fix adds code, and each full re-review finds a new edge case in it. The review stage therefore converges by design:
+
+- **Severity policy.** `request_changes` is reserved for blocking defects the PR itself introduces (incorrect behavior, data loss, security, broken build/tests, documented architecture violations). Pre-existing issues, extra hardening, hypothetical edge cases beyond the PR's purpose, refactors, performance and style are listed once as non-blocking follow-ups and never become merge conditions.
+- **Incremental re-review.** When `lastReviewedSha` differs from the new head, the prompt names round `N of maxReviewRounds`, requires `git diff <lastReviewedSha>..<headSha>` first, a resolved/unresolved status for every earlier blocker, and new blockers only for regressions in the new commits or critical security/data-loss defects. A PR that keeps growing beyond its purpose should get `needs_owner` with a split recommendation.
+- **Final round.** At round `maxReviewRounds` (default 3) the prompt forbids another public `request_changes`; remaining blockers go to the owner with `needs_owner`.
+- **Round limit.** `reviewRounds` counts completed non-approving reviews and is floored by the owner's `CHANGES_REQUESTED` reviews already on GitHub. Once it reaches `maxReviewRounds`, a new commit no longer triggers another automated review: the PR moves to `awaiting_decision` with reason `reviewRoundLimit`, and the owner decides (Implement lets the maintainer finish the PR, Reject declines it).
+- **Checks awaiting approval.** Fork or first-time-contributor workflow runs that wait for maintainer approval (`conclusion: action_required`) create no check-runs. The poller detects them through `actions/runs?head_sha=…`, stores `checksAwaitingApproval`, shows a pill, adds the `checksAwaitingApproval` lane reason, and tells the reviewer not to ask the author for check results. Repo Pulse never approves such runs itself: running untrusted fork code on CI is the owner's decision.
+- **Handled discussion.** Every automated PR phase reads the whole discussion, so dispatching it stamps `handledAt` and marks comment and review items posted up to that moment as handled (`done`). A PR already reviewed with `request_changes` (or already given failure feedback) at its current head stays `waiting` even if its card was left `new` by an older version.
+
 ### 3. Green Lane -> verification and squash auto-merge
 
 `evaluatePrRisk` returns Green Lane only when all conditions are clean:
@@ -101,7 +112,11 @@ If dispatching the merge stage itself fails, the server records `autoMergeDispat
 
 ### 4. Yellow Lane -> owner approval
 
-Any failed Green-Lane condition produces Yellow Lane with machine-readable reasons such as `untrustedAuthor`, `protectedPath:<path>`, `diffTooLarge`, `checksNotPassing`, `reviewNotApproved`, `headShaChanged`, `draftPr`, `marketplacePr`, `autoMergeDisabled`, or `prAutomationDisabled`. Even a clean AI Factory review does not merge a Yellow-Lane PR; the item stops in `awaiting_decision` for the owner.
+Any failed Green-Lane condition produces Yellow Lane with machine-readable reasons such as `untrustedAuthor`, `protectedPath:<path>`, `diffTooLarge`, `checksNotPassing`, `checksAwaitingApproval`, `reviewNotApproved`, `reviewRoundLimit`, `headShaChanged`, `draftPr`, `marketplacePr`, `autoMergeDisabled`, or `prAutomationDisabled`. Even a clean AI Factory review does not merge a Yellow-Lane PR; the item stops in `awaiting_decision` for the owner.
+
+### 5. Failing default branch -> fix PR
+
+When `autoFixMainFailures` is enabled (default) and the latest default-branch workflow run of an active plugin fails, Repo Pulse keeps only that run's card open (older failing-run cards are closed) and dispatches one `main_fix` thread per failing commit (`lastFixSha`). The prompt allows exactly one new branch `repo-pulse/fix-main-<sha7>` created in a temporary `git worktree` (the shared checkout is not touched), a root-cause fix with typecheck/test/build, a push of that branch and one `gh pr create` against the default branch. It forbids pushing to the default branch, merging, tagging, releasing, force-pushing, skipping tests or weakening assertions, and stops early when the branch is already green again or an open `repo-pulse/fix-main-*` PR exists. `REPO_PULSE_RESULT: done` moves the card to `waiting`; the fix PR then goes through the normal review, Green-Lane merge and release pipeline, and the next green run closes the card. Anything else moves the card to `awaiting_decision`.
 
 ## Prompt construction
 
@@ -113,8 +128,8 @@ Any failed Green-Lane condition produces Yellow Lane with machine-readable reaso
 |---|---|---|
 | `run`, `batch`, `decide` RPC | `src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts` | Launch, grouped launch, and owner decision |
 | `ownerDecision`, `completion`, `analysisPrompt`, `decisionPrompt` | `src/modules/review/models/pr-prompts.ts` | Manual workflow parsing and stage prompts |
-| `prFailureFeedbackPrompt`, `prReviewPrompt`, `prGreenLaneMergePrompt`, `parseReviewVerdict`, `prCompletion` | `src/modules/review/models/pr-prompts.ts` | Automated PR lifecycle prompts and parsers |
-| `evaluatePrRisk`, `shouldSendFailureFeedback`, `shouldRunReview` | `src/modules/policy/models/risk-policy.ts` | Lane and automation gates |
+| `prFailureFeedbackPrompt`, `prReviewPrompt`, `prGreenLaneMergePrompt`, `prMainFixPrompt`, `parseReviewVerdict`, `prCompletion` | `src/modules/review/models/pr-prompts.ts` | Automated PR lifecycle prompts and parsers |
+| `evaluatePrRisk`, `shouldSendFailureFeedback`, `shouldRunReview`, `reviewRoundLimitReached`, `shouldFixMainFailure` | `src/modules/policy/models/risk-policy.ts` | Lane and automation gates |
 | `collectFailedCheckExcerpts` | `src/modules/checks/server/services/failure-log-service.ts` | Bounded redacted failure evidence |
 
 ## Gotchas

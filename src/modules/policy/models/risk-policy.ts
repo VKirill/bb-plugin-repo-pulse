@@ -17,6 +17,7 @@ export type PrRiskInput = {
   changedFiles: string[];
   changedLines: number;
   checksState: "pending" | "passing" | "failing" | "none";
+  checksAwaitingApproval?: boolean;
   missingRequiredChecks?: string[];
   reviewVerdict?: ReviewVerdict;
   isDraft?: boolean;
@@ -101,6 +102,7 @@ export function evaluatePrRisk(input: PrRiskInput): PrRiskEvaluation {
     (input.missingRequiredChecks?.length ?? 0) > 0
   )
     reasons.push("checksNotPassing");
+  if (input.checksAwaitingApproval) reasons.push("checksAwaitingApproval");
   if (input.reviewVerdict !== "approve_auto") reasons.push("reviewNotApproved");
   const eligibleForAutoMerge = reasons.length === 0;
   return {
@@ -160,6 +162,36 @@ export function shouldRunReview(
     checksReady &&
     !!state.headSha &&
     state.lastReviewedSha !== state.headSha
+  );
+}
+
+export function reviewRoundLimitReached(
+  reviewRounds: number | undefined,
+  policy: PrAutomation,
+): boolean {
+  return (reviewRounds ?? 0) >= policy.maxReviewRounds;
+}
+
+export function shouldFixMainFailure(
+  state: {
+    kind: string;
+    headSha?: string;
+    lastFixSha?: string;
+    status?: string;
+    closed?: boolean;
+    ignored?: boolean;
+  },
+  policy: PrAutomation,
+): boolean {
+  return (
+    policy.enabled &&
+    policy.autoFixMainFailures &&
+    state.kind === "ci" &&
+    !state.closed &&
+    !state.ignored &&
+    (state.status === "new" || state.status === "waiting") &&
+    !!state.headSha &&
+    state.lastFixSha !== state.headSha
   );
 }
 

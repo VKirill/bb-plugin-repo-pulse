@@ -1,0 +1,502 @@
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createFakePluginHost,
+  makeThreadResponse,
+  type FakePluginHost,
+} from "@get-bb/plugin-sdk/testing";
+import plugin from "../server";
+import { mergeItem, type Item } from "../src/modules/activity/index";
+import type { Section } from "../src/modules/placement/index";
+import {
+  evaluatePrRisk,
+  reviewRoundLimitReached,
+  shouldFixMainFailure,
+} from "../src/modules/policy/index";
+import { prReviewPrompt } from "../src/modules/review/index";
+import { configSchema } from "../src/modules/settings/index";
+
+const sections: Section[] = [
+  {
+    id: "parent",
+    projectId: "project",
+    parentId: null,
+    name: "Plugins",
+    path: "/work",
+    hostId: "host",
+    kind: "folder",
+  },
+  {
+    id: "folder",
+    projectId: "project",
+    parentId: "parent",
+    name: "repo",
+    path: "/work/repo",
+    hostId: "host",
+    kind: "folder",
+  },
+];
+
+type Fixture = {
+  author: string;
+  headSha: string;
+  open: boolean;
+  checks: Array<{ name: string; status: string; conclusion: string | null }>;
+  prRuns: Array<{ id: number; conclusion: string | null; status: string }>;
+  reviews: Array<{
+    id: number;
+    user: { login: string; type: string };
+    state: string;
+    submitted_at: string;
+    html_url: string;
+  }>;
+  comments: Array<{
+    id: number;
+    user: { login: string; type: string };
+    created_at: string;
+    updated_at: string;
+    html_url: string;
+  }>;
+  mainRuns: Array<{
+    id: number;
+    name: string;
+    conclusion: string;
+    status: string;
+    head_sha: string;
+    updated_at: string;
+    html_url: string;
+  }>;
+};
+
+const fixture = (overrides: Partial<Fixture> = {}): Fixture => ({
+  author: "external-contributor",
+  headSha: "sha_a",
+  open: true,
+  checks: [
+    { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+    { name: "test (windows)", status: "completed", conclusion: "success" },
+    { name: "test (macos)", status: "completed", conclusion: "success" },
+  ],
+  prRuns: [],
+  reviews: [],
+  comments: [],
+  mainRuns: [],
+  ...overrides,
+});
+
+function installFetch(f: Fixture) {
+  const json = (data: unknown) =>
+    new Response(JSON.stringify(data), {
+      status: 200,
+      headers: { "x-ratelimit-remaining": "4990" },
+    });
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+    const user = { login: f.author, type: "User" };
+    const pr = {
+      id: 101,
+      number: 7,
+      title: "Contribution",
+      state: "open",
+      user,
+      html_url: "https://github.com/owner/repo/pull/7",
+      updated_at: "2026-10-16T00:00:00Z",
+      pull_request: {},
+    };
+    if (path === "/repos/owner/repo")
+      return json({ default_branch: "main", archived: false });
+    if (path === "/repos/owner/repo/issues") return json(f.open ? [pr] : []);
+    if (path === "/repos/owner/repo/pulls/7")
+      return json({
+        ...pr,
+        draft: false,
+        merged: false,
+        head: { sha: f.headSha, repo: { full_name: "fork/repo" } },
+      });
+    if (path === `/repos/owner/repo/commits/${f.headSha}/check-runs`)
+      return json({ check_runs: f.checks });
+    if (path === `/repos/owner/repo/commits/${f.headSha}/status`)
+      return json({
+        state: f.checks.length ? "success" : "pending",
+        total_count: 0,
+      });
+    if (path === "/repos/owner/repo/pulls/7/files")
+      return json([{ filename: "src/a.ts", additions: 5, deletions: 1 }]);
+    if (path === "/repos/owner/repo/pulls/7/reviews") return json(f.reviews);
+    if (path === "/repos/owner/repo/issues/7/comments") return json(f.comments);
+    if (path === "/repos/owner/repo/actions/runs") {
+      if (url.searchParams.get("head_sha"))
+        return json({ total_count: f.prRuns.length, workflow_runs: f.prRuns });
+      return json({ workflow_runs: f.mainRuns.slice(0, 1) });
+    }
+    return json([]);
+  };
+}
+
+async function setupHost(options: { activePlugin?: boolean } = {}) {
+  const rows = sections.map((section) => ({ ...section }));
+  let spawned = 0;
+  const statuses = new Map<string, string>();
+  const h = createFakePluginHost({
+    settings: { githubToken: "test-only" },
+    pluginId: "repo-pulse",
+    experimental_callHostRpc: async (call: any) =>
+      call.method === "scan"
+        ? { "owner/repo": "/work/repo" }
+        : { path: call.input.path },
+    sdk: {
+      plugins: {
+        list: async () => ({
+          plugins: options.activePlugin
+            ? [
+                {
+                  id: "repo",
+                  name: "Repo",
+                  enabled: true,
+                  source: "git:https://github.com/owner/repo.git@v1.0.0",
+                },
+              ]
+            : [],
+        }),
+        callRpc: async (args: any) => {
+          if (args.method === "sections_list") return { sections: rows };
+          if (args.method === "group_create") {
+            const created: Section = {
+              id: "grp_pr",
+              projectId: args.input.projectId,
+              parentId: args.input.folderId,
+              name: args.input.name,
+              path: "",
+              hostId: args.input.hostId,
+              kind: "group",
+            };
+            rows.push(created);
+            return created;
+          }
+          if (args.method === "thread_place") return { ok: true };
+          throw new Error(`unexpected RPC ${args.method}`);
+        },
+      },
+      threads: {
+        spawn: async () => {
+          const id = `thr_${++spawned}`;
+          statuses.set(id, "active");
+          return { id } as any;
+        },
+        get: async (input: any) =>
+          makeThreadResponse({
+            id: input.threadId,
+            status: statuses.get(input.threadId) ?? "idle",
+          }),
+        send: async (input: any) => {
+          statuses.set(input.threadId, "active");
+          return {} as any;
+        },
+        stop: async () => ({}) as any,
+      },
+    },
+  } as any);
+  await plugin(h.bb);
+  await h.harness.behavior.callRpc(
+    "save_config",
+    configSchema.parse({
+      owner: "owner",
+      projectId: "project",
+      hostId: "host",
+      repositories: ["owner/repo"],
+      checkouts: { "owner/repo": "/work/repo" },
+      marketplace: false,
+    }),
+  );
+  const idle = async (threadId: string, text: string) => {
+    statuses.set(threadId, "idle");
+    await h.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: threadId, status: "idle" }),
+      lastAssistantText: text,
+    });
+  };
+  return { h, idle };
+}
+
+const calls = (h: FakePluginHost, path: string) =>
+  h.harness.inspection.sdk.callsTo(path).map(([args]) => args as any);
+const prompts = (h: FakePluginHost) => [
+  ...calls(h, "threads.spawn").map((args) => String(args.prompt)),
+  ...calls(h, "threads.send").map((args) => String(args.input[0].text)),
+];
+const items = async (h: FakePluginHost) =>
+  ((await h.harness.behavior.callRpc("list", null)) as any).items as Item[];
+const pr = async (h: FakePluginHost) =>
+  (await items(h)).find((entry) => entry.kind === "pr" && entry.number === 7)!;
+
+let original: typeof fetch;
+let host: FakePluginHost | undefined;
+afterEach(async () => {
+  if (original) globalThis.fetch = original;
+  if (host) await host.harness.lifecycle.dispose();
+  host = undefined;
+});
+const begin = () => {
+  original = globalThis.fetch;
+};
+
+describe("PR review convergence", () => {
+  it("re-reviews only against the previous SHA, then hands the PR to the owner at the round limit", async () => {
+    begin();
+    const f = fixture();
+    installFetch(f);
+    const { h, idle } = await setupHost();
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    expect(prompts(h)[0]).toContain("REVIEW ROUND 1 OF 3");
+    expect(prompts(h)[0]).toContain("SEVERITY POLICY");
+    await idle("thr_1", "Нужны правки\nREPO_PULSE_VERDICT: request_changes");
+    expect(await pr(h)).toMatchObject({ status: "waiting", reviewRounds: 1 });
+
+    f.headSha = "sha_b";
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(2);
+    expect(prompts(h)[1]).toContain("RE-REVIEW ROUND 2 OF 3");
+    expect(prompts(h)[1]).toContain("git diff sha_a..sha_b");
+    expect(prompts(h)[1]).toContain("do not move the goalposts");
+    await idle("thr_1", "Ещё правки\nREPO_PULSE_VERDICT: request_changes");
+
+    f.headSha = "sha_c";
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(3);
+    expect(prompts(h)[2]).toContain("FINAL AUTOMATED ROUND");
+    expect(prompts(h)[2]).not.toContain("REPO_PULSE_VERDICT: request_changes when");
+    await idle("thr_1", "Остались блокеры\nREPO_PULSE_VERDICT: needs_owner");
+    expect(await pr(h)).toMatchObject({
+      status: "awaiting_decision",
+      reviewRounds: 3,
+    });
+
+    f.headSha = "sha_d";
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(3);
+    const current = await pr(h);
+    expect(current.status).toBe("awaiting_decision");
+    expect(current.riskReasons).toContain("reviewRoundLimit");
+  });
+
+  it("seeds the round count from change requests the owner already posted", async () => {
+    begin();
+    const ownerReview = (id: number) => ({
+      id,
+      user: { login: "owner", type: "User" },
+      state: "CHANGES_REQUESTED",
+      submitted_at: "2026-10-15T00:00:00Z",
+      html_url: `https://github.com/owner/repo/pull/7#pullrequestreview-${id}`,
+    });
+    installFetch(
+      fixture({ reviews: [ownerReview(1), ownerReview(2), ownerReview(3)] }),
+    );
+    const { h } = await setupHost();
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(0);
+    expect(await pr(h)).toMatchObject({
+      status: "awaiting_decision",
+      reviewRounds: 3,
+    });
+  });
+
+  it("recognizes workflow runs waiting for maintainer approval", async () => {
+    begin();
+    installFetch(
+      fixture({
+        checks: [],
+        prRuns: [{ id: 9, status: "completed", conclusion: "action_required" }],
+      }),
+    );
+    const { h } = await setupHost();
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    expect(prompts(h)[0]).toContain("waiting for maintainer approval");
+    expect(prompts(h)[0]).toContain("checksAwaitingApproval");
+    expect(await pr(h)).toMatchObject({
+      prChecksState: "none",
+      checksAwaitingApproval: true,
+    });
+  });
+
+  it("marks discussion covered by a review dispatch as handled", async () => {
+    begin();
+    const f = fixture({
+      comments: [
+        {
+          id: 55,
+          user: { login: "external-contributor", type: "User" },
+          created_at: "2026-10-15T00:00:00Z",
+          updated_at: "2026-10-15T00:00:00Z",
+          html_url: "https://github.com/owner/repo/pull/7#issuecomment-55",
+        },
+      ],
+    });
+    installFetch(f);
+    const { h, idle } = await setupHost();
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    const comment = () =>
+      items(h).then((all) => all.find((entry) => entry.kind === "comment")!);
+    expect((await comment()).status).toBe("done");
+
+    await idle("thr_1", "Нужны правки\nREPO_PULSE_VERDICT: request_changes");
+    await h.harness.behavior.callRpc("refresh", null);
+    expect((await comment()).status).toBe("done");
+  });
+});
+
+describe("Default-branch failures", () => {
+  const run = (id: number, sha: string, conclusion = "failure") => ({
+    id,
+    name: "CI",
+    conclusion,
+    status: "completed",
+    head_sha: sha,
+    updated_at: `2026-10-16T0${id % 10}:00:00Z`,
+    html_url: `https://github.com/owner/repo/actions/runs/${id}`,
+  });
+
+  it("keeps only the latest failing run and fixes it once through a separate PR", async () => {
+    begin();
+    const f = fixture({ open: false, mainRuns: [run(1, "main_a")] });
+    installFetch(f);
+    const { h, idle } = await setupHost({ activePlugin: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    expect(prompts(h)[0]).toContain("REPO PULSE — MAIN BRANCH FIX STAGE");
+    expect(prompts(h)[0]).toContain("repo-pulse/fix-main-main_a");
+    expect(prompts(h)[0]).toContain("never push to the default branch");
+    expect(calls(h, "threads.spawn")[0].title).toBe(
+      "Repo Pulse CI fix: owner/repo main_a",
+    );
+    await idle("thr_1", "Открыл PR #8\nREPO_PULSE_RESULT: done");
+    const ci = (all: Item[]) => all.filter((entry) => entry.kind === "ci");
+    expect(ci(await items(h))[0]).toMatchObject({
+      status: "waiting",
+      lastFixSha: "main_a",
+    });
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+
+    f.mainRuns = [run(2, "main_b")];
+    await h.harness.behavior.callRpc("refresh", null);
+    const open = ci(await items(h)).filter((entry) => !entry.closed);
+    expect(open.map((entry) => entry.number)).toEqual([2]);
+    expect(prompts(h)).toHaveLength(2);
+    expect(prompts(h)[1]).toContain("repo-pulse/fix-main-main_b");
+
+    await idle("thr_1", "Открыл PR #9\nREPO_PULSE_RESULT: done");
+    f.mainRuns = [run(3, "main_c", "success")];
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(ci(await items(h)).every((entry) => entry.closed)).toBe(true);
+  });
+});
+
+describe("Convergence helpers", () => {
+  const base: Item = {
+    id: "owner/repo:pr:1",
+    repo: "owner/repo",
+    kind: "pr",
+    number: 1,
+    author: "someone",
+    title: "PR",
+    url: "https://github.com/owner/repo/pull/1",
+    updated: "2026-10-16",
+    fingerprint: "a",
+    status: "new",
+    closed: false,
+    headSha: "sha_1",
+    prChecksState: "none",
+    lastReviewedSha: "sha_1",
+    reviewVerdict: "request_changes",
+    threadId: "thr_1",
+  };
+
+  it("moves a stale new PR that was already reviewed at its head to waiting", () => {
+    expect(
+      mergeItem(base, { ...base, fingerprint: "b", status: "new" }).status,
+    ).toBe("waiting");
+    expect(
+      mergeItem(base, {
+        ...base,
+        fingerprint: "b",
+        headSha: "sha_2",
+        status: "new",
+      }).status,
+    ).toBe("new");
+  });
+
+  it("keeps the larger of the stored and GitHub-derived round counts", () => {
+    expect(
+      mergeItem(
+        { ...base, reviewRounds: 4 },
+        { ...base, reviewRounds: 2, fingerprint: "b" },
+      ).reviewRounds,
+    ).toBe(4);
+    expect(
+      mergeItem(
+        { ...base, reviewRounds: 1 },
+        { ...base, reviewRounds: 3, fingerprint: "b" },
+      ).reviewRounds,
+    ).toBe(3);
+  });
+
+  it("flags awaiting-approval checks and the round limit in policy", () => {
+    const policy = configSchema.parse({}).prAutomation;
+    expect(
+      evaluatePrRisk({
+        author: "owner",
+        owner: "owner",
+        changedFiles: ["src/a.ts"],
+        changedLines: 2,
+        checksState: "none",
+        checksAwaitingApproval: true,
+        reviewVerdict: "approve_auto",
+        policy,
+      }).reasons,
+    ).toContain("checksAwaitingApproval");
+    expect(reviewRoundLimitReached(2, policy)).toBe(false);
+    expect(reviewRoundLimitReached(3, policy)).toBe(true);
+    expect(
+      shouldFixMainFailure(
+        { kind: "ci", headSha: "s", lastFixSha: "s", status: "new" },
+        policy,
+      ),
+    ).toBe(false);
+    expect(
+      shouldFixMainFailure(
+        { kind: "ci", headSha: "s", status: "new" },
+        { ...policy, autoFixMainFailures: false },
+      ),
+    ).toBe(false);
+  });
+
+  it("renders a first-round review without an incremental diff", () => {
+    const prompt = prReviewPrompt({
+      config: configSchema.parse({}),
+      item: base,
+      checkout: "/work/repo",
+      headSha: "sha_1",
+      changedFiles: [],
+      changedLines: 0,
+      riskLaneHint: "yellow_lane",
+      riskReasons: [],
+      previousReviewedSha: "sha_1",
+    });
+    expect(prompt).toContain("REVIEW ROUND 1 OF 3");
+    expect(prompt).not.toContain("git diff sha_1..");
+  });
+});

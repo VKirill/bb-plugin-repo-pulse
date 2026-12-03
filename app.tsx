@@ -357,6 +357,7 @@ function Settings({
             ["autoReleaseOnMergedPr", t.autoReleaseOnMergedPr],
             ["allowUntrustedGreenLane", t.allowUntrustedGreenLane],
             ["runTestBenchBeforeMerge", t.runTestBenchBeforeMerge],
+            ["autoFixMainFailures", t.autoFixMainFailures],
           ] as const
         ).map(([key, label]) => (
           <div key={key} className="flex items-center gap-3">
@@ -393,6 +394,19 @@ function Settings({
                 "maxAutoMergeChangedLines",
                 Number(e.target.value),
               )
+            }
+          />
+        </div>
+        <div>
+          <Label htmlFor="rp-max-review-rounds">{t.maxReviewRounds}</Label>
+          <Input
+            id="rp-max-review-rounds"
+            type="number"
+            min={1}
+            max={20}
+            value={config.prAutomation.maxReviewRounds}
+            onChange={(e) =>
+              changePrAutomation("maxReviewRounds", Number(e.target.value))
             }
           />
         </div>
@@ -653,6 +667,12 @@ function Page() {
                                   {t[prCheckPills[item.prChecksState].key]}
                                 </span>
                               )}
+                              {item.kind === "pr" &&
+                                item.checksAwaitingApproval && (
+                                  <span className="rp-pill rp-pill-warning">
+                                    {t.prChecksAwaitingApproval}
+                                  </span>
+                                )}
                               {item.kind === "pr" && item.riskLane && (
                                 <span
                                   className={`rp-pill ${riskLanePills[item.riskLane].className}`}

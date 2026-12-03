@@ -157,6 +157,10 @@ export const en = {
   allowUntrustedGreenLane:
     "Allow clean external PRs in Green lane (requires 3-OS CI, AI review and no protected paths)",
   runTestBenchBeforeMerge: "Run 3-OS test-bench before merge",
+  autoFixMainFailures:
+    "Auto-fix a failing default branch through a separate PR",
+  maxReviewRounds:
+    "Max automated review rounds per PR before the owner decides",
   trustedAuthors:
     "Trusted authors (one GitHub login per line; owner is always trusted)",
   maxAutoMergeChangedLines: "Max changed lines for auto-merge",
@@ -165,6 +169,7 @@ export const en = {
   prChecksFailing: "Checks failing",
   prChecksPending: "Checks pending",
   prChecksNone: "No CI checks",
+  prChecksAwaitingApproval: "Checks await approval",
   laneGreen: "Green lane",
   laneYellow: "Owner approval",
   verdictApproveAuto: "Review: approved",
@@ -329,6 +334,10 @@ export const ru: Record<keyof typeof en, string> = {
   allowUntrustedGreenLane:
     "Допускать чистые внешние PR в зелёный коридор (нужны проверки 3 систем, ревью и без защищённых путей)",
   runTestBenchBeforeMerge: "Запускать test-bench на 3 системах перед слиянием",
+  autoFixMainFailures:
+    "Автоматически чинить сломанную главную ветку через отдельный запрос на слияние",
+  maxReviewRounds:
+    "Максимум автоматических раундов ревью на один запрос, дальше решает владелец",
   trustedAuthors:
     "Доверенные авторы (по одному логину GitHub в строке; владелец всегда доверенный)",
   maxAutoMergeChangedLines: "Максимум изменённых строк для автослияния",
@@ -338,6 +347,7 @@ export const ru: Record<keyof typeof en, string> = {
   prChecksFailing: "Проверки красные",
   prChecksPending: "Проверки идут",
   prChecksNone: "Без проверок CI",
+  prChecksAwaitingApproval: "Проверки ждут одобрения",
   laneGreen: "Зелёный коридор",
   laneYellow: "Нужно одобрение",
   verdictApproveAuto: "Ревью: одобрено",

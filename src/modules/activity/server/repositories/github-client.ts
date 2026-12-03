@@ -148,6 +148,7 @@ export class Github {
                     "base",
                     "conclusion",
                     "workflow_runs",
+                    "head_sha",
                     "status",
                     "total_count",
                     "additions",
