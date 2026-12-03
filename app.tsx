@@ -358,6 +358,7 @@ function Settings({
             ["allowUntrustedGreenLane", t.allowUntrustedGreenLane],
             ["runTestBenchBeforeMerge", t.runTestBenchBeforeMerge],
             ["autoFixMainFailures", t.autoFixMainFailures],
+            ["maintainerTakeover", t.maintainerTakeover],
           ] as const
         ).map(([key, label]) => (
           <div key={key} className="flex items-center gap-3">

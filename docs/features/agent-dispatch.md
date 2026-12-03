@@ -114,7 +114,20 @@ If dispatching the merge stage itself fails, the server records `autoMergeDispat
 
 Any failed Green-Lane condition produces Yellow Lane with machine-readable reasons such as `untrustedAuthor`, `protectedPath:<path>`, `diffTooLarge`, `checksNotPassing`, `checksAwaitingApproval`, `reviewNotApproved`, `reviewRoundLimit`, `headShaChanged`, `draftPr`, `marketplacePr`, `autoMergeDisabled`, or `prAutomationDisabled`. Even a clean AI Factory review does not merge a Yellow-Lane PR; the item stops in `awaiting_decision` for the owner.
 
-### 5. Failing default branch -> fix PR
+### 5. Maintainer takeover -> finish, verify, merge, release
+
+With `maintainerTakeover` enabled (default), Repo Pulse no longer ping-pongs work with the author or parks finishable PRs for the owner. The review stage posts nothing on GitHub and only reports blockers in the thread; then `maintainerTakeoverReason` continues the same thread into the `maintainer_takeover` phase when:
+
+| Trigger | Reason |
+|---|---|
+| Review `approve_auto`, but Green Lane is blocked (external author, large diff, protected paths, checks never ran) | `cleanReviewBlockedByPolicy` |
+| Review `request_changes` | `blockingFindings` |
+| GitHub checks fail on the PR head (replaces author failure feedback) | `checksFailing` |
+| The author already used up `maxReviewRounds` | `reviewRoundLimit` |
+
+Vetoes keep the owner in control: `prAutomationDisabled`, `autoMergeDisabled`, `draftPr`, `marketplacePr`, `headShaChanged`, and a `needs_owner` verdict (unwanted change, unfixable security risk, product decision) never trigger a takeover. The takeover prompt works in a temporary worktree, fixes blockers with commits on top of the author's commits (pushing to the PR branch when `maintainerCanModify`, otherwise through a superseding `repo-pulse/takeover-<n>` PR that credits the author), never merges external changes to `.github/workflows/`, CI or install scripts or secret-like files, audits dependency changes, narrows the PR when a part cannot be made safe, runs typecheck/test/build plus `test-bench` on three systems, approves waiting workflow runs only when the diff does not touch CI, dismisses its own stale change requests, approves and merges the verified head with `--match-head-commit`, then runs the release pipeline. `REPO_PULSE_RESULT: done` marks the PR `done`; anything else stops it in `awaiting_decision` with `takeoverBlocked`.
+
+### 6. Failing default branch -> fix PR
 
 When `autoFixMainFailures` is enabled (default) and the latest default-branch workflow run of an active plugin fails, Repo Pulse keeps only that run's card open (older failing-run cards are closed) and dispatches one `main_fix` thread per failing commit (`lastFixSha`). The prompt allows exactly one new branch `repo-pulse/fix-main-<sha7>` created in a temporary `git worktree` (the shared checkout is not touched), a root-cause fix with typecheck/test/build, a push of that branch and one `gh pr create` against the default branch. It forbids pushing to the default branch, merging, tagging, releasing, force-pushing, skipping tests or weakening assertions, and stops early when the branch is already green again or an open `repo-pulse/fix-main-*` PR exists. `REPO_PULSE_RESULT: done` moves the card to `waiting`; the fix PR then goes through the normal review, Green-Lane merge and release pipeline, and the next green run closes the card. Anything else moves the card to `awaiting_decision`.
 

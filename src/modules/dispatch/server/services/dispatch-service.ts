@@ -18,6 +18,7 @@ import { collectFailedCheckExcerpts } from "../../../checks/server/index";
 import { summarizePrChecks } from "../../../checks/index";
 import {
   evaluatePrRisk,
+  maintainerTakeoverReason,
   reviewRoundLimitReached,
   shouldFixMainFailure,
   shouldRunPostMergeRelease,
@@ -46,6 +47,7 @@ import {
   prFailureFeedbackPrompt,
   prGreenLaneMergePrompt,
   prMainFixPrompt,
+  prMaintainerTakeoverPrompt,
   prPostMergeReleasePrompt,
   prReviewPrompt,
   type Decision,
@@ -63,6 +65,7 @@ const prRunSchema = z.object({
     "green_lane_merge",
     "post_merge_release",
     "main_fix",
+    "maintainer_takeover",
   ]),
   itemId: z.string(),
   headSha: z.string(),
@@ -372,72 +375,57 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           riskReasons: risk.reasons,
         };
 
+        const takeover = verdict
+          ? maintainerTakeoverReason(
+              {
+                verdict,
+                riskReasons: risk.reasons,
+                reviewRounds: baseFields.reviewRounds ?? item.reviewRounds,
+              },
+              config.prAutomation,
+            )
+          : undefined;
+
         if (verdict === "approve_auto" && risk.eligibleForAutoMerge) {
           deps.logger?.info?.(
             `[dispatch] Verified PR head SHA pin before green-lane merge: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
           );
-          try {
-            const rows = await deps.projectFolders.list();
-            const route = resolveRoute(item.repo, config, rows);
-            if (route.status !== "ready" || !route.folderId)
-              throw Error(route.status);
-            const checked = await deps.host.call(
-              "inspect",
-              { path: route.checkoutPath, repo: item.repo },
-              { hostId: route.hostId, signal: deps.lifecycle.signal },
-            );
-            const prGroupId =
-              item.prGroupId ??
-              (
-                await deps.placementService.ensurePrGroup(
-                  {
-                    projectId: route.projectId,
-                    folderId: route.folderId,
-                    hostId: route.hostId,
-                  },
-                  rows,
-                  config.prAutomation.prGroupName,
-                )
-              ).id;
-            const prompt = prGreenLaneMergePrompt({
-              config,
-              item,
-              checkout: checked.path,
-              headSha: prRun.headSha,
-              runTestBench: config.prAutomation.runTestBenchBeforeMerge,
-              autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
-            });
-            await dispatchPrPhase({
-              item: { ...item, ...baseFields },
-              headSha: prRun.headSha,
-              phase: "green_lane_merge",
-              prompt,
-              route: { ...route, folderId: route.folderId },
-              prGroupId,
-              checkoutPath: checked.path,
-              nextStatus: "implementing",
-            });
-            deps.logger?.info?.(
-              `[dispatch] Dispatched green-lane merge: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
-            );
-          } catch (error) {
-            const riskReasons = [
-              ...risk.reasons,
-              ...(risk.reasons.includes("autoMergeDispatchFailed")
-                ? []
-                : ["autoMergeDispatchFailed"]),
-            ];
-            deps.logger?.warn?.(
-              `[dispatch] Green-lane merge dispatch blocked: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
-            );
-            await put({
-              ...item,
-              ...baseFields,
-              status: "awaiting_decision",
-              riskLane: "yellow_lane",
-              riskReasons,
-            });
-          }
+          await continueWithPhase({
+            item,
+            patch: baseFields,
+            headSha: prRun.headSha,
+            phase: "green_lane_merge",
+            riskReasons: risk.reasons,
+            failureReason: "autoMergeDispatchFailed",
+            buildPrompt: (checkout) =>
+              prGreenLaneMergePrompt({
+                config,
+                item,
+                checkout,
+                headSha: prRun.headSha,
+                runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+                autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
+              }),
+          });
+        } else if (takeover) {
+          await continueWithPhase({
+            item,
+            patch: baseFields,
+            headSha: prRun.headSha,
+            phase: "maintainer_takeover",
+            riskReasons: risk.reasons,
+            failureReason: "takeoverDispatchFailed",
+            buildPrompt: (checkout) =>
+              prMaintainerTakeoverPrompt({
+                config,
+                item,
+                checkout,
+                headSha: prRun.headSha,
+                reason: takeover,
+                runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+                protectedPaths: config.prAutomation.protectedPaths,
+              }),
+          });
         } else if (verdict === "request_changes") {
           await put({ ...item, ...baseFields, status: "waiting" });
         } else {
@@ -446,6 +434,39 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
               `[dispatch] PR auto-merge skipped: ${item.repo} #${item.number} reasons=${risk.reasons.join(",") || "unparsedVerdict"}`,
             );
           await put({ ...item, ...baseFields, status: "awaiting_decision" });
+        }
+        publish();
+        return;
+      }
+
+      if (prRun.phase === "maintainer_takeover") {
+        const result = prCompletion(assistantText);
+        if (result === "done") {
+          await put({
+            ...item,
+            status: "done",
+            ...(item.mergeCommitSha
+              ? { releasedMergeSha: item.mergeCommitSha }
+              : {}),
+          });
+          deps.logger?.info?.(
+            `[dispatch] Maintainer takeover merged and released: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
+        } else {
+          await put({
+            ...item,
+            status: "awaiting_decision",
+            riskLane: "yellow_lane",
+            riskReasons: [
+              ...(item.riskReasons ?? []).filter(
+                (reason) => reason !== "takeoverBlocked",
+              ),
+              "takeoverBlocked",
+            ],
+          });
+          deps.logger?.warn?.(
+            `[dispatch] Maintainer takeover unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
         }
         publish();
         return;
@@ -921,6 +942,71 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     await deps.kv.set(prThreadKey(threadId), input);
   }
 
+  // Continue a reviewed PR into its next phase (merge or takeover) in the same
+  // thread; if the route or checkout is unavailable, stop for the owner.
+  async function continueWithPhase(input: {
+    item: Item;
+    patch: Partial<Item>;
+    headSha: string;
+    phase: PrPhase;
+    riskReasons: string[];
+    failureReason: string;
+    buildPrompt: (checkout: string) => string;
+  }) {
+    const config = deps.getConfig();
+    const { item } = input;
+    try {
+      const rows = await deps.projectFolders.list();
+      const route = resolveRoute(item.repo, config, rows);
+      if (route.status !== "ready" || !route.folderId) throw Error(route.status);
+      const checked = await deps.host.call(
+        "inspect",
+        { path: route.checkoutPath, repo: item.repo },
+        { hostId: route.hostId, signal: deps.lifecycle.signal },
+      );
+      const prGroupId =
+        item.prGroupId ??
+        (
+          await deps.placementService.ensurePrGroup(
+            {
+              projectId: route.projectId,
+              folderId: route.folderId,
+              hostId: route.hostId,
+            },
+            rows,
+            config.prAutomation.prGroupName,
+          )
+        ).id;
+      await dispatchPrPhase({
+        item: { ...item, ...input.patch },
+        headSha: input.headSha,
+        phase: input.phase,
+        prompt: input.buildPrompt(checked.path),
+        route: { ...route, folderId: route.folderId },
+        prGroupId,
+        checkoutPath: checked.path,
+        nextStatus: "implementing",
+      });
+      deps.logger?.info?.(
+        `[dispatch] Dispatched ${input.phase}: ${item.repo} #${item.number} sha=${shortSha(input.headSha)}`,
+      );
+    } catch (error) {
+      deps.logger?.warn?.(
+        `[dispatch] ${input.phase} dispatch blocked: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+      );
+      await put({
+        ...item,
+        ...input.patch,
+        status: "awaiting_decision",
+        riskLane: "yellow_lane",
+        riskReasons: [
+          ...input.riskReasons.filter((reason) => reason !== input.failureReason),
+          input.failureReason,
+        ],
+      });
+    }
+  }
+
   // Every automated PR phase reads the whole discussion, so comments and
   // reviews posted up to now are covered and no longer need attention.
   async function markDiscussionHandled(item: Item, handledAt: string) {
@@ -1216,7 +1302,30 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             config.prAutomation,
           );
         if (!postMergeRelease && !failure && !review) continue;
+        const policyRisk = evaluatePrRisk({
+          author: item.author,
+          owner: config.owner,
+          changedFiles: item.prFiles ?? [],
+          changedLines: item.prChangedLines ?? 0,
+          checksState: item.prChecksState ?? "pending",
+          checksAwaitingApproval: item.checksAwaitingApproval,
+          reviewVerdict: "approve_auto",
+          isDraft: item.isDraft,
+          isMarketplace: false,
+          policy: config.prAutomation,
+        });
+        const takeover = postMergeRelease
+          ? undefined
+          : maintainerTakeoverReason(
+              {
+                riskReasons: policyRisk.reasons,
+                reviewRounds: item.reviewRounds,
+                checksFailing: failure,
+              },
+              config.prAutomation,
+            );
         if (
+          !takeover &&
           review &&
           reviewRoundLimitReached(item.reviewRounds, config.prAutomation)
         ) {
@@ -1279,6 +1388,34 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             });
             deps.logger?.info?.(
               `[dispatch] Dispatched PR post-merge release: ${item.repo} #${item.number} mergeSha=${shortSha(item.mergeCommitSha!)}`,
+            );
+            continue;
+          }
+
+          if (takeover) {
+            await dispatchPrPhase({
+              item,
+              headSha: item.headSha!,
+              phase: "maintainer_takeover",
+              prompt: prMaintainerTakeoverPrompt({
+                config,
+                item,
+                checkout: checked.path,
+                headSha: item.headSha!,
+                reason: takeover,
+                runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+                protectedPaths: config.prAutomation.protectedPaths,
+              }),
+              route: readyRoute,
+              prGroupId: prGroup.id,
+              checkoutPath: checked.path,
+              nextStatus: "implementing",
+              extraPatch: failure
+                ? { lastFeedbackSha: item.headSha! }
+                : { lastReviewedSha: item.headSha! },
+            });
+            deps.logger?.info?.(
+              `[dispatch] Dispatched maintainer takeover: ${item.repo} #${item.number} reason=${takeover} sha=${shortSha(item.headSha!)}`,
             );
             continue;
           }
@@ -1379,6 +1516,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             maxRounds: config.prAutomation.maxReviewRounds,
             checksAwaitingApproval: item.checksAwaitingApproval,
             checksState: item.prChecksState,
+            maintainerTakeover:
+              config.prAutomation.enabled &&
+              config.prAutomation.maintainerTakeover,
           });
           await dispatchPrPhase({
             item,

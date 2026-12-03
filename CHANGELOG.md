@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 — 2026-12-03
+
+- Add `prAutomation.maintainerTakeover` (default `true`): Repo Pulse now drives PRs to the end itself. A clean review that Green Lane cannot merge (external author, large diff, protected paths, checks never ran), blocking review findings, failing PR checks and PRs past `maxReviewRounds` continue in the same thread as a `maintainer_takeover` phase that fixes blockers on top of the author's commits, verifies with typecheck/test/build and `test-bench` on three systems, approves safe waiting workflow runs, dismisses stale change requests, merges the verified head with `--match-head-commit` and releases.
+- With takeover enabled, the review stage posts nothing on GitHub and failing checks no longer trigger author feedback; `needs_owner` verdicts, drafts, marketplace PRs, disabled auto-merge and moved heads still stop for the owner, and an unfinished takeover stops as `awaiting_decision` with `takeoverBlocked`.
+- External changes to `.github/workflows/`, CI or install scripts and secret-like files are never merged by a takeover; dependency changes require an audit.
+
 ## 0.4.0 — 2026-12-03
 
 - Make automated PR review converge instead of ping-ponging with fast-responding contributors: a severity policy limits `request_changes` to blocking defects introduced by the PR (everything else becomes non-blocking follow-ups), re-reviews start from `git diff <lastReviewedSha>..<headSha>` and verify earlier blockers instead of moving the goalposts, the final round cannot request changes publicly, and after `prAutomation.maxReviewRounds` (default 3, floored by the owner's existing `CHANGES_REQUESTED` reviews) a new commit moves the PR to `awaiting_decision` with reason `reviewRoundLimit`.

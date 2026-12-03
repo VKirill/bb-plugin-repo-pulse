@@ -172,6 +172,53 @@ export function reviewRoundLimitReached(
   return (reviewRounds ?? 0) >= policy.maxReviewRounds;
 }
 
+// Reasons that must never be overridden by a maintainer takeover: the owner
+// disabled automation/merging, the PR is a draft or a marketplace entry, or the
+// reviewed commit is no longer the PR head.
+const takeoverVetoReasons = new Set([
+  "prAutomationDisabled",
+  "autoMergeDisabled",
+  "draftPr",
+  "marketplacePr",
+  "headShaChanged",
+]);
+
+export type TakeoverReason =
+  | "cleanReviewBlockedByPolicy"
+  | "blockingFindings"
+  | "checksFailing"
+  | "reviewRoundLimit";
+
+/**
+ * Decide whether Repo Pulse stops sending work back to the author or the owner
+ * and lets a maintainer agent finish, verify, merge and release the PR itself.
+ * `needs_owner` (product/scope/security decisions) and unparsed verdicts stay
+ * with the owner.
+ */
+export function maintainerTakeoverReason(
+  input: {
+    verdict?: ReviewVerdict;
+    riskReasons: string[];
+    reviewRounds?: number;
+    checksFailing?: boolean;
+  },
+  policy: PrAutomation,
+): TakeoverReason | undefined {
+  if (!policy.enabled || !policy.maintainerTakeover) return undefined;
+  if (input.riskReasons.some((reason) => takeoverVetoReasons.has(reason)))
+    return undefined;
+  if (input.checksFailing) return "checksFailing";
+  if (input.verdict === "approve_auto") return "cleanReviewBlockedByPolicy";
+  if (input.verdict === "request_changes") return "blockingFindings";
+  // Called before a review (no verdict yet) when the author keeps pushing.
+  if (
+    input.verdict === undefined &&
+    reviewRoundLimitReached(input.reviewRounds, policy)
+  )
+    return "reviewRoundLimit";
+  return undefined;
+}
+
 export function shouldFixMainFailure(
   state: {
     kind: string;

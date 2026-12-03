@@ -214,6 +214,8 @@ async function setupAutomationHost() {
       repositories: ["owner/repo"],
       checkouts: { "owner/repo": "/work/repo" },
       marketplace: false,
+      // These suites cover the owner-decision path with takeover disabled.
+      prAutomation: { maintainerTakeover: false },
     }),
   );
   (h as any).markThreadIdle = (threadId: string) =>

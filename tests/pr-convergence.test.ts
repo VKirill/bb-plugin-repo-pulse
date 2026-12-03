@@ -9,6 +9,7 @@ import { mergeItem, type Item } from "../src/modules/activity/index";
 import type { Section } from "../src/modules/placement/index";
 import {
   evaluatePrRisk,
+  maintainerTakeoverReason,
   reviewRoundLimitReached,
   shouldFixMainFailure,
 } from "../src/modules/policy/index";
@@ -133,7 +134,9 @@ function installFetch(f: Fixture) {
   };
 }
 
-async function setupHost(options: { activePlugin?: boolean } = {}) {
+async function setupHost(
+  options: { activePlugin?: boolean; takeover?: boolean } = {},
+) {
   const rows = sections.map((section) => ({ ...section }));
   let spawned = 0;
   const statuses = new Map<string, string>();
@@ -206,6 +209,7 @@ async function setupHost(options: { activePlugin?: boolean } = {}) {
       repositories: ["owner/repo"],
       checkouts: { "owner/repo": "/work/repo" },
       marketplace: false,
+      prAutomation: { maintainerTakeover: options.takeover ?? false },
     }),
   );
   const idle = async (threadId: string, text: string) => {
@@ -355,6 +359,114 @@ describe("PR review convergence", () => {
   });
 });
 
+describe("Maintainer takeover", () => {
+  it("finishes a clean external PR itself instead of waiting for the owner", async () => {
+    begin();
+    installFetch(fixture());
+    const { h, idle } = await setupHost({ takeover: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)[0]).toContain("MAINTAINER TAKEOVER IS ENABLED");
+    expect(prompts(h)[0]).toContain("No external writes are permitted");
+    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+
+    expect(prompts(h)).toHaveLength(2);
+    expect(calls(h, "threads.send")[0].threadId).toBe("thr_1");
+    const takeover = prompts(h)[1];
+    expect(takeover).toContain("REPO PULSE — MAINTAINER TAKEOVER STAGE");
+    expect(takeover).toContain("--match-head-commit");
+    expect(takeover).toContain("test-bench https://github.com/owner/repo.git");
+    expect(takeover).toContain("never merge changes from an external author to .github/workflows/");
+    expect(await pr(h)).toMatchObject({ status: "implementing" });
+
+    await idle("thr_1", "Слито и выпущено v1.2.0\nREPO_PULSE_RESULT: done");
+    expect(await pr(h)).toMatchObject({ status: "done" });
+  });
+
+  it("fixes blocking findings itself and never sends them back to the author", async () => {
+    begin();
+    installFetch(fixture());
+    const { h, idle } = await setupHost({ takeover: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Есть блокеры\nREPO_PULSE_VERDICT: request_changes");
+    expect(prompts(h)).toHaveLength(2);
+    expect(prompts(h)[1]).toContain("the review in this thread found blocking defects");
+    expect(await pr(h)).toMatchObject({ status: "implementing" });
+
+    await idle("thr_1", "Не смог безопасно исправить удаление");
+    const current = await pr(h);
+    expect(current.status).toBe("awaiting_decision");
+    expect(current.riskReasons).toContain("takeoverBlocked");
+  });
+
+  it("keeps product and scope decisions with the owner", async () => {
+    begin();
+    installFetch(fixture());
+    const { h, idle } = await setupHost({ takeover: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Нужно решение\nREPO_PULSE_VERDICT: needs_owner");
+    expect(prompts(h)).toHaveLength(1);
+    expect((await pr(h)).status).toBe("awaiting_decision");
+  });
+
+  it("fixes failing checks itself instead of asking the author", async () => {
+    begin();
+    installFetch(
+      fixture({
+        checks: [
+          { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+          { name: "test (windows)", status: "completed", conclusion: "failure" },
+          { name: "test (macos)", status: "completed", conclusion: "success" },
+        ],
+      }),
+    );
+    const { h } = await setupHost({ takeover: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    expect(prompts(h)[0]).toContain("REPO PULSE — MAINTAINER TAKEOVER STAGE");
+    expect(prompts(h)[0]).toContain("GitHub checks fail on the PR head");
+    expect(prompts(h)[0]).not.toContain("PR FAILURE FEEDBACK STAGE");
+    expect(await pr(h)).toMatchObject({
+      status: "implementing",
+      lastFeedbackSha: "sha_a",
+    });
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+  });
+
+  it("takes over a PR that already used up its review rounds", async () => {
+    begin();
+    const ownerReview = (id: number) => ({
+      id,
+      user: { login: "owner", type: "User" },
+      state: "CHANGES_REQUESTED",
+      submitted_at: "2026-10-15T00:00:00Z",
+      html_url: `https://github.com/owner/repo/pull/7#pullrequestreview-${id}`,
+    });
+    installFetch(
+      fixture({ reviews: [ownerReview(1), ownerReview(2), ownerReview(3)] }),
+    );
+    const { h } = await setupHost({ takeover: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    expect(prompts(h)[0]).toContain("maximum number of review rounds");
+    expect(await pr(h)).toMatchObject({
+      status: "implementing",
+      lastReviewedSha: "sha_a",
+    });
+  });
+});
+
 describe("Default-branch failures", () => {
   const run = (id: number, sha: string, conclusion = "failure") => ({
     id,
@@ -482,6 +594,35 @@ describe("Convergence helpers", () => {
         { ...policy, autoFixMainFailures: false },
       ),
     ).toBe(false);
+  });
+
+  it("vetoes takeover for drafts, marketplace, disabled merging and moved heads", () => {
+    const policy = configSchema.parse({}).prAutomation;
+    expect(
+      maintainerTakeoverReason(
+        { verdict: "approve_auto", riskReasons: ["untrustedAuthor"] },
+        policy,
+      ),
+    ).toBe("cleanReviewBlockedByPolicy");
+    for (const veto of ["draftPr", "marketplacePr", "autoMergeDisabled", "headShaChanged"])
+      expect(
+        maintainerTakeoverReason(
+          { verdict: "request_changes", riskReasons: [veto] },
+          policy,
+        ),
+      ).toBeUndefined();
+    expect(
+      maintainerTakeoverReason(
+        { verdict: "needs_owner", riskReasons: [], reviewRounds: 9 },
+        policy,
+      ),
+    ).toBeUndefined();
+    expect(
+      maintainerTakeoverReason(
+        { verdict: "approve_auto", riskReasons: [] },
+        { ...policy, maintainerTakeover: false },
+      ),
+    ).toBeUndefined();
   });
 
   it("renders a first-round review without an incremental diff", () => {

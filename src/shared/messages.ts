@@ -159,6 +159,8 @@ export const en = {
   runTestBenchBeforeMerge: "Run 3-OS test-bench before merge",
   autoFixMainFailures:
     "Auto-fix a failing default branch through a separate PR",
+  maintainerTakeover:
+    "Finish PRs as maintainer: fix blockers and failing checks, verify on 3 OS, merge and release without sending work back to the author",
   maxReviewRounds:
     "Max automated review rounds per PR before the owner decides",
   trustedAuthors:
@@ -336,6 +338,8 @@ export const ru: Record<keyof typeof en, string> = {
   runTestBenchBeforeMerge: "Запускать test-bench на 3 системах перед слиянием",
   autoFixMainFailures:
     "Автоматически чинить сломанную главную ветку через отдельный запрос на слияние",
+  maintainerTakeover:
+    "Доводить запросы самим: исправлять замечания и упавшие проверки, проверять на 3 системах, сливать и выпускать версию, не возвращая работу автору",
   maxReviewRounds:
     "Максимум автоматических раундов ревью на один запрос, дальше решает владелец",
   trustedAuthors:
