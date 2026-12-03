@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2 — 2026-12-03
+
+- Fix takeovers stopping on PRs opened by the automation itself: the takeover merge step required `gh pr review --approve`, which GitHub rejects for the PR author, and agents treated that as a blocker even though no review is required. Approval is now requested only for PRs from other authors; self-authored PRs get a summary comment and are merged.
+- Issue autopilot reuses an existing open PR for the same issue instead of opening a duplicate, and every release stage closes open PRs fully superseded by the merged one.
+
 ## 0.6.1 — 2026-12-03
 
 - Fix the issue autopilot and other pre-authorized stages stopping after analysis: the owner's standing contract (`prompt`) defaults to "stage 1 analysis only, wait for an explicit owner decision", and agents obeyed it over the stage instructions. Issue autopilot, maintainer takeover, Green-Lane merge, post-merge release and main-branch fix prompts now state that the message is the owner's explicit stage 2 decision for their scope and lift that default, while each stage's own limits still apply.
