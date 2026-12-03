@@ -7,6 +7,7 @@ export const prAutomationSchema = z.object({
   enabled: z.boolean().default(true),
   prGroupName: z.string().trim().min(1).max(120).default("PR"),
   autoReviewOnGreen: z.boolean().default(true),
+  reviewWhenNoChecks: z.boolean().default(true),
   autoFeedbackOnFailure: z.boolean().default(true),
   autoMergeGreenLane: z.boolean().default(true),
   runTestBenchBeforeMerge: z.boolean().default(true),

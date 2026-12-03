@@ -35,7 +35,7 @@ export const itemSchema = z.object({
   seen: z.string().optional(),
   headSha: z.string().optional(),
   isDraft: z.boolean().optional(),
-  prChecksState: z.enum(["pending", "passing", "failing"]).optional(),
+  prChecksState: z.enum(["pending", "passing", "failing", "none"]).optional(),
   failedCheckNames: z.array(z.string()).optional(),
   prFiles: z.array(z.string()).optional(),
   prChangedLines: z.number().int().nonnegative().optional(),

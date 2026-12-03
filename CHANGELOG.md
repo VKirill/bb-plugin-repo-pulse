@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 — 2026-12-03
+
+- Add reusable 3-OS GitHub Actions workflow `.github/workflows/plugin-ci.yml` (and caller `.github/workflows/ci.yml`) inside `bb-plugin-repo-pulse` so BB plugins can run Ubuntu/Windows/macOS `typecheck`, `test`, and pinned `bb plugin build .` with a 6-line caller.
+- Distinguish repos with zero configured CI checks (`prChecksState: "none"`) from pending checks, add `prAutomation.reviewWhenNoChecks` (default `true`) with localized EN/RU UI controls and pill, and run AI Factory review in `<plugin> -> PR` while keeping no-CI PRs strictly in Yellow Lane (`awaiting_decision`, never auto-merged).
+
 ## 0.2.0 — 2026-12-03
 
 - Refactor the plugin to the Structured Modules (Technical Layer) architecture: `src/contracts/`, `src/shared/`, and `src/modules/{settings,placement,checks,policy,review,activity,dispatch,schedule}/` now carry the implementation; `server.ts`, `host.ts`, and `app.tsx` are thin BB runtime entries, while legacy root files remain backward-compatible re-export shims.

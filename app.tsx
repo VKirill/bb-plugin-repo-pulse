@@ -107,6 +107,7 @@ const prCheckPills: Record<
   passing: { key: "prChecksPassing", className: "rp-pill-success" },
   failing: { key: "prChecksFailing", className: "rp-pill-danger" },
   pending: { key: "prChecksPending", className: "rp-pill-neutral" },
+  none: { key: "prChecksNone", className: "rp-pill-neutral" },
 };
 const riskLanePills: Record<
   NonNullable<Item["riskLane"]>,
@@ -349,6 +350,7 @@ function Settings({
           [
             ["enabled", t.prAutomationEnabled],
             ["autoReviewOnGreen", t.autoReviewOnGreen],
+            ["reviewWhenNoChecks", t.reviewWhenNoChecks],
             ["autoFeedbackOnFailure", t.autoFeedbackOnFailure],
             ["autoMergeGreenLane", t.autoMergeGreenLane],
             ["runTestBenchBeforeMerge", t.runTestBenchBeforeMerge],

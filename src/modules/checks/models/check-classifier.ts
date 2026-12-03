@@ -58,7 +58,12 @@ export function maintainerGateOnly(
   return evidence && (errors.length > 0 || gateStep(check.name ?? ""));
 }
 
-export const prChecksStateSchema = z.enum(["pending", "passing", "failing"]);
+export const prChecksStateSchema = z.enum([
+  "pending",
+  "passing",
+  "failing",
+  "none",
+]);
 export type PrChecksState = z.infer<typeof prChecksStateSchema>;
 
 export const prCheckRunSchema = z.object({
@@ -136,7 +141,7 @@ const isPassingCheck = (run: PrCheckRun) =>
 export function summarizePrChecks(
   headSha: string,
   checkRuns: PrCheckRun[],
-  commitStatus: { state?: string } | null | undefined,
+  commitStatus: { state?: string; total_count?: number } | null | undefined,
   requiredChecks: string[] = ["ubuntu", "windows", "macos"],
 ): PrCheckSummary {
   const deduped = dedupeCheckRuns(checkRuns);
@@ -158,13 +163,20 @@ export function summarizePrChecks(
   const commitFailed = ["failure", "error"].includes(
     commitStatus?.state ?? "",
   );
+  const noChecksReported =
+    deduped.length === 0 &&
+    !commitFailed &&
+    (commitStatus?.total_count ?? 0) === 0 &&
+    commitStatus?.state !== "success";
   const state: PrChecksState =
     failedChecks.length > 0 || commitFailed
       ? "failing"
-      : hasPending ||
-          (requiredChecks.length > 0 && missingRequired.length > 0)
-        ? "pending"
-        : "passing";
+      : noChecksReported
+        ? "none"
+        : hasPending ||
+            (requiredChecks.length > 0 && missingRequired.length > 0)
+          ? "pending"
+          : "passing";
   return {
     state,
     headSha,

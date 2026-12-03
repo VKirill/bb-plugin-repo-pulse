@@ -1130,7 +1130,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             owner: config.owner,
             changedFiles: item.prFiles ?? [],
             changedLines: item.prChangedLines ?? 0,
-            checksState: "passing",
+            checksState: item.prChecksState ?? "pending",
             reviewVerdict: "approve_auto",
             isDraft: item.isDraft,
             isMarketplace: false,

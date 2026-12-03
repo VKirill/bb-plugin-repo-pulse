@@ -289,6 +289,43 @@ describe("PR check summary", () => {
     expect(summary.state).toBe("pending");
     expect(summary.missingRequired).toEqual(["macos"]);
   });
+
+  it("reports none when neither check-runs nor commit statuses are reported", () => {
+    const defaultPolicy = prAutomationSchema.parse({});
+    const summary = summarizePrChecks("sha", [], {
+      state: "pending",
+      total_count: 0,
+    });
+    expect(summary.state).toBe("none");
+    expect(summary.totalChecks).toBe(0);
+    expect(
+      shouldRunReview(
+        { headSha: "sha", prChecksState: "none" },
+        defaultPolicy,
+      ),
+    ).toBe(true);
+    expect(
+      shouldRunReview(
+        { headSha: "sha", prChecksState: "none" },
+        { ...defaultPolicy, reviewWhenNoChecks: false },
+      ),
+    ).toBe(false);
+    expect(
+      evaluatePrRisk({
+        author: "VKirill",
+        owner: "VKirill",
+        changedFiles: ["src/a.ts"],
+        changedLines: 10,
+        checksState: "none",
+        reviewVerdict: "approve_auto",
+        policy: defaultPolicy,
+      }),
+    ).toMatchObject({
+      lane: "yellow_lane",
+      eligibleForAutoMerge: false,
+      reasons: ["checksNotPassing"],
+    });
+  });
 });
 
 describe("test-bench output parsing", () => {

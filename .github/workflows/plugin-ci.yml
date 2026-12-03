@@ -1,0 +1,77 @@
+name: Reusable BB Plugin CI
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version to run checks on
+        required: false
+        type: string
+        default: '24'
+      bb_app_version:
+        description: Pinned bb-app CLI version used for bb plugin build
+        required: false
+        type: string
+        default: '0.50.1'
+      run_typecheck:
+        description: Run npm run typecheck if defined
+        required: false
+        type: boolean
+        default: true
+      run_test:
+        description: Run npm test if defined
+        required: false
+        type: boolean
+        default: true
+      run_build:
+        description: Run pinned bb plugin build .
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      BB_TELEMETRY: 'false'
+      NO_COLOR: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: ${{ inputs.node_version }}
+      - name: Install dependencies
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --include=dev --no-audit --no-fund
+          else
+            npm install --include=dev --no-audit --no-fund
+          fi
+      # Real user machines have temp paths with spaces and non-Latin characters.
+      - name: Use a temp folder with a space and Cyrillic
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/bb temp ё"
+          mkdir -p "$dir"
+          { echo "TMPDIR=$dir"; echo "TMP=$dir"; echo "TEMP=$dir"; } >> "$GITHUB_ENV"
+      - name: Typecheck
+        if: ${{ inputs.run_typecheck }}
+        run: npm run typecheck --if-present
+      - name: Test
+        if: ${{ inputs.run_test }}
+        run: npm test --if-present
+      - name: Build plugin bundle
+        if: ${{ inputs.run_build }}
+        run: npm exec --yes --package=bb-app@${{ inputs.bb_app_version }} -- bb plugin build .

@@ -568,4 +568,45 @@ describe("PR automation lifecycle", () => {
       if (h) await h.harness.lifecycle.dispose();
     }
   });
+
+  it("reviews a PR in a repo without GitHub Actions checks and stops in Yellow Lane", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(
+        greenFixture({
+          headSha: "sha_no_ci",
+          checks: [],
+          commitState: "pending",
+        }),
+      );
+      h = await setupAutomationHost();
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      const reviewPrompt = JSON.stringify(spawnInputs(h)[0]);
+      expect(reviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+      expect(reviewPrompt).toContain("checksNotPassing");
+      expect(rpcInputs(h, "thread_place")).toContainEqual({
+        threadId: "thr_root",
+        projectId: "project",
+        folderId: "grp_pr",
+      });
+
+      await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
+      expect(sendInputs(h)).toHaveLength(0);
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "awaiting_decision",
+        prChecksState: "none",
+        riskLane: "yellow_lane",
+        reviewVerdict: "approve_auto",
+        lastReviewedSha: "sha_no_ci",
+      });
+      expect(current.riskReasons).toContain("checksNotPassing");
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
 });

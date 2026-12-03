@@ -16,7 +16,7 @@ export type PrRiskInput = {
   owner: string;
   changedFiles: string[];
   changedLines: number;
-  checksState: "pending" | "passing" | "failing";
+  checksState: "pending" | "passing" | "failing" | "none";
   missingRequiredChecks?: string[];
   reviewVerdict?: ReviewVerdict;
   isDraft?: boolean;
@@ -111,7 +111,7 @@ export function shouldSendFailureFeedback(
   state: {
     headSha?: string;
     lastFeedbackSha?: string;
-    prChecksState?: "pending" | "passing" | "failing";
+    prChecksState?: "pending" | "passing" | "failing" | "none";
     closed?: boolean;
     ignored?: boolean;
     active?: boolean;
@@ -136,7 +136,7 @@ export function shouldRunReview(
   state: {
     headSha?: string;
     lastReviewedSha?: string;
-    prChecksState?: "pending" | "passing" | "failing";
+    prChecksState?: "pending" | "passing" | "failing" | "none";
     closed?: boolean;
     ignored?: boolean;
     active?: boolean;
@@ -144,6 +144,9 @@ export function shouldRunReview(
   },
   policy: PrAutomation,
 ): boolean {
+  const checksReady =
+    state.prChecksState === "passing" ||
+    (policy.reviewWhenNoChecks && state.prChecksState === "none");
   return (
     policy.enabled &&
     policy.autoReviewOnGreen &&
@@ -151,7 +154,7 @@ export function shouldRunReview(
     !state.ignored &&
     !state.active &&
     !state.awaitingDecision &&
-    state.prChecksState === "passing" &&
+    checksReady &&
     !!state.headSha &&
     state.lastReviewedSha !== state.headSha
   );
