@@ -393,6 +393,9 @@ describe("Maintainer takeover", () => {
     expect(takeover).toContain("OWNER AUTHORIZATION:");
     expect(takeover).toContain("for a self-authored PR skip the approval");
     expect(takeover).toContain("fully supersedes");
+    expect(takeover).toContain("MARKETPLACE IS OFF-LIMITS");
+    expect(takeover).toContain("never open a replacement PR for a same-repository branch");
+    expect(takeover).not.toContain("sync get-bb/marketplace");
     expect(await pr(h)).toMatchObject({ status: "implementing" });
 
     await idle("thr_1", "Слито и выпущено v1.2.0\nREPO_PULSE_RESULT: done");

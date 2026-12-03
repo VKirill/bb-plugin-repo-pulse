@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.3 — 2026-12-03
+
+- Keep agents away from the plugin marketplace: release stages no longer sync `get-bb/marketplace`, the owner-decision stage no longer updates it, and every pre-authorized stage forbids opening, updating, commenting on or closing marketplace PRs or pushing to the marketplace fork, overriding the standing contract. Agents only mention a needed marketplace update in their summary.
+- Stop takeovers from chaining replacement PRs on the owner's own PRs: `maintainerCanModify` is always false for same-repository branches, so takeovers opened `repo-pulse/takeover-<n>` PRs one after another. A PR whose head branch lives in the repository itself now gets the fixes pushed to its own branch.
+
 ## 0.6.2 — 2026-12-03
 
 - Fix takeovers stopping on PRs opened by the automation itself: the takeover merge step required `gh pr review --approve`, which GitHub rejects for the PR author, and agents treated that as a blocker even though no review is required. Approval is now requested only for PRs from other authors; self-authored PRs get a summary comment and are merged.
