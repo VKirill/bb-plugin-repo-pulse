@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 — 2026-12-03
+
+- Add autonomous post-merge release pipeline (`autoReleaseAfterMerge` and `autoReleaseOnMergedPr`, both enabled by default): Green-Lane merges and any tracked PR merged on GitHub now verify the merged commit, check `git tag --contains <mergeCommitSha>` for idempotency, bump SemVer + `CHANGELOG.md`, run checks, tag and create a GitHub Release thanking `@author`, run `test-bench`, update the live BB hub in-place via `bb plugin update`, sync `get-bb/marketplace`, and thank the contributor on the PR.
+- Fix PR re-entry after `awaiting_decision`: pushing a new commit (`headSha`) on an open PR now resets `awaiting_decision` back to `new` so checks and AI Factory review automatically rerun in the same `<plugin> -> PR` thread.
+- Allow owner `Implement` / `Reject` decisions directly on PRs waiting after `request_changes`, both in the UI and by replying in the linked PR thread.
+- Add optional `allowUntrustedGreenLane` toggle (default `false`) in PR automation settings so owners can opt into Green-Lane auto-merge for clean, small external PRs that pass 3-OS CI, AI Factory review, zero protected paths, and `test-bench`.
+- Run `npm run test:artifacts --if-present` after `bb plugin build .` in reusable `.github/workflows/plugin-ci.yml`.
+
 ## 0.2.1 — 2026-12-03
 
 - Add reusable 3-OS GitHub Actions workflow `.github/workflows/plugin-ci.yml` (and caller `.github/workflows/ci.yml`) inside `bb-plugin-repo-pulse` so BB plugins can run Ubuntu/Windows/macOS `typecheck`, `test`, and pinned `bb plugin build .` with a 6-line caller.

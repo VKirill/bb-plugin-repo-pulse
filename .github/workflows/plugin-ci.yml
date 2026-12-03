@@ -75,3 +75,6 @@ jobs:
       - name: Build plugin bundle
         if: ${{ inputs.run_build }}
         run: npm exec --yes --package=bb-app@${{ inputs.bb_app_version }} -- bb plugin build .
+      - name: Verify built artifacts
+        if: ${{ inputs.run_build }}
+        run: npm run test:artifacts --if-present

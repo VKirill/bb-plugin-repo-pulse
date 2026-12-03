@@ -83,7 +83,10 @@ export function evaluatePrRisk(input: PrRiskInput): PrRiskEvaluation {
   if (!policy.autoMergeGreenLane) reasons.push("autoMergeDisabled");
   if (input.isMarketplace) reasons.push("marketplacePr");
   if (input.isDraft) reasons.push("draftPr");
-  if (!isTrustedAuthor(input.author, input.owner, policy.trustedAuthors))
+  if (
+    !policy.allowUntrustedGreenLane &&
+    !isTrustedAuthor(input.author, input.owner, policy.trustedAuthors)
+  )
     reasons.push("untrustedAuthor");
   for (const file of input.changedFiles)
     if (isProtectedPath(file, policy.protectedPaths))
@@ -157,5 +160,33 @@ export function shouldRunReview(
     checksReady &&
     !!state.headSha &&
     state.lastReviewedSha !== state.headSha
+  );
+}
+
+export function shouldRunPostMergeRelease(
+  state: {
+    closed?: boolean;
+    ignored?: boolean;
+    active?: boolean;
+    mergedAt?: string;
+    mergeCommitSha?: string;
+    releasedMergeSha?: string;
+    status?: string;
+  },
+  policy: PrAutomation,
+): boolean {
+  return (
+    policy.enabled &&
+    policy.autoReleaseOnMergedPr &&
+    !!state.closed &&
+    !state.ignored &&
+    !state.active &&
+    state.status !== "done" &&
+    state.status !== "muted" &&
+    state.status !== "rejected" &&
+    state.status !== "awaiting_decision" &&
+    !!state.mergedAt &&
+    !!state.mergeCommitSha &&
+    state.releasedMergeSha !== state.mergeCommitSha
   );
 }

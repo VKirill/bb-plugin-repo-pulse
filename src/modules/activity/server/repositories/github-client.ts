@@ -154,6 +154,9 @@ export class Github {
                     "deletions",
                     "changes",
                     "draft",
+                    "merged",
+                    "merged_at",
+                    "merge_commit_sha",
                   ].includes(k),
                 )
                 .map(([k, v]) => [k, compact(v)]),

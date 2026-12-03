@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   evaluatePrRisk,
+  shouldRunPostMergeRelease,
   shouldRunReview,
   shouldSendFailureFeedback,
   type PrRiskInput,
@@ -153,6 +154,79 @@ describe("evaluatePrRisk", () => {
     });
     expect(result.lane).toBe("yellow_lane");
     expect(result.reasons).toContain("autoMergeDisabled");
+  });
+
+  it("allows clean external PRs in green lane only when allowUntrustedGreenLane is opted in", () => {
+    const cleanExternal = evaluatePrRisk({
+      ...greenInput(),
+      author: "external-dev",
+      policy: automation({ allowUntrustedGreenLane: true }),
+    });
+    expect(cleanExternal).toEqual({
+      lane: "green_lane",
+      eligibleForAutoMerge: true,
+      reasons: [],
+    });
+
+    const protectedExternal = evaluatePrRisk({
+      ...greenInput(),
+      author: "external-dev",
+      changedFiles: ["package.json"],
+      policy: automation({ allowUntrustedGreenLane: true }),
+    });
+    expect(protectedExternal.lane).toBe("yellow_lane");
+    expect(protectedExternal.reasons).toContain("protectedPath:package.json");
+  });
+});
+
+describe("post-merge release guard", () => {
+  it("runs once per mergeCommitSha and stops on done or awaiting_decision", () => {
+    const policy = automation();
+    expect(
+      shouldRunPostMergeRelease(
+        {
+          closed: true,
+          status: "waiting",
+          mergedAt: "2026-12-03T00:00:00Z",
+          mergeCommitSha: "merge_1",
+        },
+        policy,
+      ),
+    ).toBe(true);
+    expect(
+      shouldRunPostMergeRelease(
+        {
+          closed: true,
+          status: "waiting",
+          mergedAt: "2026-12-03T00:00:00Z",
+          mergeCommitSha: "merge_1",
+          releasedMergeSha: "merge_1",
+        },
+        policy,
+      ),
+    ).toBe(false);
+    expect(
+      shouldRunPostMergeRelease(
+        {
+          closed: true,
+          status: "awaiting_decision",
+          mergedAt: "2026-12-03T00:00:00Z",
+          mergeCommitSha: "merge_1",
+        },
+        policy,
+      ),
+    ).toBe(false);
+    expect(
+      shouldRunPostMergeRelease(
+        {
+          closed: true,
+          status: "waiting",
+          mergedAt: "2026-12-03T00:00:00Z",
+          mergeCommitSha: "merge_1",
+        },
+        automation({ autoReleaseOnMergedPr: false }),
+      ),
+    ).toBe(false);
   });
 });
 

@@ -43,6 +43,10 @@ type PrFixture = {
   checks: CheckFixture[];
   commitState?: string;
   log?: string;
+  state?: "open" | "closed";
+  merged?: boolean;
+  mergedAt?: string;
+  mergeCommitSha?: string;
 };
 
 const passingChecks = (): CheckFixture[] => [
@@ -76,24 +80,42 @@ function installGithubFetch(fixture: PrFixture) {
     if (path === "/repos/owner/repo")
       return json({ default_branch: "main", archived: false });
     if (path === "/repos/owner/repo/issues")
-      return json([
-        {
-          id: 101,
-          number: 7,
-          title: "Safe improvement",
-          state: "open",
-          user,
-          html_url: htmlUrl,
-          updated_at: "2026-10-16",
-          pull_request: {},
-        },
-      ]);
+      return json(
+        fixture.state === "closed"
+          ? []
+          : [
+              {
+                id: 101,
+                number: 7,
+                title: "Safe improvement",
+                state: "open",
+                user,
+                html_url: htmlUrl,
+                updated_at: "2026-10-16",
+                pull_request: {},
+              },
+            ],
+      );
+    if (path === "/repos/owner/repo/issues/7")
+      return json({
+        id: 101,
+        number: 7,
+        title: "Safe improvement",
+        state: fixture.state ?? "open",
+        user,
+        html_url: htmlUrl,
+        updated_at: "2026-10-16",
+        pull_request: {},
+      });
     if (path === "/repos/owner/repo/pulls/7")
       return json({
         id: 201,
         number: 7,
-        state: "open",
+        state: fixture.state ?? "open",
         draft: false,
+        merged: fixture.merged ?? false,
+        merged_at: fixture.mergedAt ?? null,
+        merge_commit_sha: fixture.mergeCommitSha ?? null,
         user,
         html_url: htmlUrl,
         updated_at: "2026-10-16",
@@ -604,6 +626,110 @@ describe("PR automation lifecycle", () => {
         lastReviewedSha: "sha_no_ci",
       });
       expect(current.riskReasons).toContain("checksNotPassing");
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("re-enters PR review when a new commit is pushed after awaiting_decision", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const fixture = greenFixture({
+        headSha: "sha_old_1",
+        author: "external-contributor",
+      });
+      installGithubFetch(fixture);
+      h = await setupAutomationHost();
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      await emitIdle(h, "Нужен владелец\nREPO_PULSE_VERDICT: needs_owner");
+      expect((await item(h)).status).toBe("awaiting_decision");
+
+      fixture.headSha = "sha_new_2";
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      expect(sendInputs(h)).toHaveLength(1);
+      const retryPrompt = JSON.stringify(sendInputs(h)[0]);
+      expect(retryPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+      expect(retryPrompt).toContain("sha_new_2");
+      expect((await item(h)).status).toBe("analysis");
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("allows owner implement decision on a PR waiting after request_changes", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(
+        greenFixture({ headSha: "sha_rc_1", author: "external-contributor" }),
+      );
+      h = await setupAutomationHost();
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Нужны правки\nREPO_PULSE_VERDICT: request_changes");
+      expect((await item(h)).status).toBe("waiting");
+
+      await h.harness.behavior.callRpc("decide", {
+        id: "owner/repo:pr:101",
+        decision: "implement",
+        note: "Доработай сам и выпусти релиз",
+      });
+      expect(sendInputs(h)).toHaveLength(1);
+      const prompt = JSON.stringify(sendInputs(h)[0]);
+      expect(prompt).toContain("OWNER DECISION — STAGE 2: IMPLEMENT");
+      expect(prompt).toContain("bb plugin update");
+      expect((await item(h)).status).toBe("implementing");
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("automatically dispatches post-merge release when a tracked PR is merged externally and dedupes by mergeCommitSha", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const fixture = greenFixture({
+        headSha: "sha_ext_1",
+        author: "external-contributor",
+      });
+      installGithubFetch(fixture);
+      h = await setupAutomationHost();
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Ревью готово\nREPO_PULSE_VERDICT: approve_auto");
+      expect((await item(h)).status).toBe("awaiting_decision");
+
+      fixture.state = "closed";
+      fixture.merged = true;
+      fixture.mergedAt = "2026-12-03T01:00:00Z";
+      fixture.mergeCommitSha = "merge_commit_abc1234";
+      await h.harness.behavior.callRpc("refresh", null);
+
+      expect(sendInputs(h)).toHaveLength(1);
+      const releasePrompt = JSON.stringify(sendInputs(h)[0]);
+      expect(releasePrompt).toContain("REPO PULSE — POST-MERGE RELEASE STAGE");
+      expect(releasePrompt).toContain("merge_commit_abc1234");
+      expect(releasePrompt).toContain("chore(release): vX.Y.Z");
+      expect(releasePrompt).toContain("bb plugin update");
+      expect((await item(h)).status).toBe("implementing");
+
+      await emitIdle(h, "Выпущен релиз v0.2.2\nREPO_PULSE_RESULT: done");
+      expect(await item(h)).toMatchObject({
+        status: "done",
+        closed: true,
+        mergeCommitSha: "merge_commit_abc1234",
+        releasedMergeSha: "merge_commit_abc1234",
+      });
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(sendInputs(h)).toHaveLength(1);
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();

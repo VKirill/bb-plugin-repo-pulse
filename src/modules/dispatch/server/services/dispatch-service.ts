@@ -18,6 +18,7 @@ import { collectFailedCheckExcerpts } from "../../../checks/server/index";
 import { summarizePrChecks } from "../../../checks/index";
 import {
   evaluatePrRisk,
+  shouldRunPostMergeRelease,
   shouldRunReview,
   shouldSendFailureFeedback,
 } from "../../../policy/index";
@@ -42,6 +43,7 @@ import {
   prCompletion,
   prFailureFeedbackPrompt,
   prGreenLaneMergePrompt,
+  prPostMergeReleasePrompt,
   prReviewPrompt,
   type Decision,
 } from "../../../review/index";
@@ -52,7 +54,12 @@ const activeThreadStatuses = ["active", "starting", "pending", "stopping"];
 const isActiveThread = (status: string) => activeThreadStatuses.includes(status);
 
 const prRunSchema = z.object({
-  phase: z.enum(["failure_feedback", "review", "green_lane_merge"]),
+  phase: z.enum([
+    "failure_feedback",
+    "review",
+    "green_lane_merge",
+    "post_merge_release",
+  ]),
   itemId: z.string(),
   headSha: z.string(),
 });
@@ -386,6 +393,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
               checkout: checked.path,
               headSha: prRun.headSha,
               runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+              autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
             });
             await dispatchPrPhase({
               item: { ...item, ...baseFields },
@@ -431,9 +439,36 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         return;
       }
 
+      if (prRun.phase === "post_merge_release") {
+        const result = prCompletion(assistantText);
+        if (result === "done") {
+          await put({
+            ...item,
+            status: "done",
+            releasedMergeSha: prRun.headSha,
+          });
+          deps.logger?.info?.(
+            `[dispatch] Post-merge release finished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)}`,
+          );
+        } else {
+          await put({ ...item, status: "awaiting_decision" });
+          deps.logger?.warn?.(
+            `[dispatch] Post-merge release unfinished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)}`,
+          );
+        }
+        publish();
+        return;
+      }
+
       const result = prCompletion(assistantText);
       if (result === "done") {
-        await put({ ...item, status: "done" });
+        await put({
+          ...item,
+          status: "done",
+          ...(item.mergeCommitSha
+            ? { releasedMergeSha: item.mergeCommitSha }
+            : {}),
+        });
         deps.logger?.info?.(
           `[dispatch] Green-lane merge finished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
         );
@@ -757,8 +792,12 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     await loadInstalled();
     if (item && displayItem(item).ignored) throw Error("notWatching");
     if (!item?.threadId) throw Error("itemMissing");
-    if (item.status !== "awaiting_decision" || item.closed)
-      throw Error("decisionRequired");
+    const canDecide =
+      item.status === "awaiting_decision" ||
+      (item.kind === "pr" &&
+        item.status === "waiting" &&
+        item.reviewVerdict === "request_changes");
+    if (!canDecide || item.closed) throw Error("decisionRequired");
     const thread = await deps.threads.get({ threadId: item.threadId });
     if (isActiveThread(thread.status)) throw Error("repoBusy");
     const config = deps.getConfig();
@@ -992,10 +1031,10 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       const candidates = [...deps.items.values()].filter(
         (item) =>
           item.kind === "pr" &&
-          !item.closed &&
           item.sourceRepo !== "get-bb/marketplace" &&
           !item.isDraft &&
-          !["muted", "done", "rejected"].includes(item.status),
+          !["muted", "done", "rejected"].includes(item.status) &&
+          (!item.closed || (!!item.mergedAt && !!item.mergeCommitSha)),
       );
       for (const item of candidates) {
         if (repos.has(item.repo)) continue;
@@ -1010,31 +1049,48 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         }
 
         const active = activePhase(item.status);
-        const failure = shouldSendFailureFeedback(
+        const postMergeRelease = shouldRunPostMergeRelease(
           {
-            headSha: item.headSha,
-            lastFeedbackSha: item.lastFeedbackSha,
-            prChecksState: item.prChecksState,
             closed: item.closed,
             ignored: display.ignored,
             active,
-            awaitingDecision: item.status === "awaiting_decision",
+            mergedAt: item.mergedAt,
+            mergeCommitSha: item.mergeCommitSha,
+            releasedMergeSha: item.releasedMergeSha,
+            status: item.status,
           },
           config.prAutomation,
         );
-        const review = shouldRunReview(
-          {
-            headSha: item.headSha,
-            lastReviewedSha: item.lastReviewedSha,
-            prChecksState: item.prChecksState,
-            closed: item.closed,
-            ignored: display.ignored,
-            active,
-            awaitingDecision: item.status === "awaiting_decision",
-          },
-          config.prAutomation,
-        );
-        if (!failure && !review) continue;
+        const failure =
+          !postMergeRelease &&
+          shouldSendFailureFeedback(
+            {
+              headSha: item.headSha,
+              lastFeedbackSha: item.lastFeedbackSha,
+              prChecksState: item.prChecksState,
+              closed: item.closed,
+              ignored: display.ignored,
+              active,
+              awaitingDecision: item.status === "awaiting_decision",
+            },
+            config.prAutomation,
+          );
+        const review =
+          !postMergeRelease &&
+          !failure &&
+          shouldRunReview(
+            {
+              headSha: item.headSha,
+              lastReviewedSha: item.lastReviewedSha,
+              prChecksState: item.prChecksState,
+              closed: item.closed,
+              ignored: display.ignored,
+              active,
+              awaitingDecision: item.status === "awaiting_decision",
+            },
+            config.prAutomation,
+          );
+        if (!postMergeRelease && !failure && !review) continue;
         repos.add(item.repo);
 
         try {
@@ -1054,6 +1110,30 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             config.prAutomation.prGroupName,
           );
           const readyRoute: ReadyRoute = { ...route, folderId: route.folderId };
+
+          if (postMergeRelease) {
+            const prompt = prPostMergeReleasePrompt({
+              config,
+              item,
+              checkout: checked.path,
+              mergeCommitSha: item.mergeCommitSha!,
+              runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+            });
+            await dispatchPrPhase({
+              item,
+              headSha: item.mergeCommitSha!,
+              phase: "post_merge_release",
+              prompt,
+              route: readyRoute,
+              prGroupId: prGroup.id,
+              checkoutPath: checked.path,
+              nextStatus: "implementing",
+            });
+            deps.logger?.info?.(
+              `[dispatch] Dispatched PR post-merge release: ${item.repo} #${item.number} mergeSha=${shortSha(item.mergeCommitSha!)}`,
+            );
+            continue;
+          }
 
           if (failure) {
             const { api } = await github();
@@ -1264,8 +1344,11 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     for (const item of deps.items.values())
       if (
         item.threadId === threadId &&
-        item.status === "awaiting_decision" &&
-        !item.closed
+        !item.closed &&
+        (item.status === "awaiting_decision" ||
+          (item.kind === "pr" &&
+            item.status === "waiting" &&
+            item.reviewVerdict === "request_changes"))
       )
         await put({ ...item, status: "implementing", decision });
     publish();

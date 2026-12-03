@@ -353,6 +353,9 @@ function Settings({
             ["reviewWhenNoChecks", t.reviewWhenNoChecks],
             ["autoFeedbackOnFailure", t.autoFeedbackOnFailure],
             ["autoMergeGreenLane", t.autoMergeGreenLane],
+            ["autoReleaseAfterMerge", t.autoReleaseAfterMerge],
+            ["autoReleaseOnMergedPr", t.autoReleaseOnMergedPr],
+            ["allowUntrustedGreenLane", t.allowUntrustedGreenLane],
             ["runTestBenchBeforeMerge", t.runTestBenchBeforeMerge],
           ] as const
         ).map(([key, label]) => (
@@ -686,7 +689,10 @@ function Page() {
                           </TableCell>
                           <TableCell>
                             <div className="rp-actions">
-                              {item.status === "awaiting_decision" &&
+                              {(item.status === "awaiting_decision" ||
+                                (item.kind === "pr" &&
+                                  item.status === "waiting" &&
+                                  item.reviewVerdict === "request_changes")) &&
                               item.threadId ? (
                                 <>
                                   {(["implement", "reject"] as const).map(

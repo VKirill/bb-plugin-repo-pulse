@@ -152,6 +152,10 @@ export const en = {
   reviewWhenNoChecks: "Auto-review PRs when repo has no CI checks",
   autoFeedbackOnFailure: "Auto-reply when checks fail",
   autoMergeGreenLane: "Auto-merge low-risk PRs (Green lane)",
+  autoReleaseAfterMerge: "Auto-release new version after Green-lane merge",
+  autoReleaseOnMergedPr: "Auto-release when any tracked PR is merged",
+  allowUntrustedGreenLane:
+    "Allow clean external PRs in Green lane (requires 3-OS CI, AI review and no protected paths)",
   runTestBenchBeforeMerge: "Run 3-OS test-bench before merge",
   trustedAuthors:
     "Trusted authors (one GitHub login per line; owner is always trusted)",
@@ -320,6 +324,10 @@ export const ru: Record<keyof typeof en, string> = {
   reviewWhenNoChecks: "Авторевью, если в репозитории нет проверок CI",
   autoFeedbackOnFailure: "Автоответ при падении проверок",
   autoMergeGreenLane: "Автослияние безопасных изменений (зелёный коридор)",
+  autoReleaseAfterMerge: "Автовыпуск новой версии после автослияния",
+  autoReleaseOnMergedPr: "Автовыпуск новой версии после слияния любого отслеживаемого PR",
+  allowUntrustedGreenLane:
+    "Допускать чистые внешние PR в зелёный коридор (нужны проверки 3 систем, ревью и без защищённых путей)",
   runTestBenchBeforeMerge: "Запускать test-bench на 3 системах перед слиянием",
   trustedAuthors:
     "Доверенные авторы (по одному логину GitHub в строке; владелец всегда доверенный)",

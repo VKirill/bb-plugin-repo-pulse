@@ -439,13 +439,66 @@ export function createPollService(deps: PollServiceDependencies) {
       );
       for (const number of new Set(tracked.map((i) => i.number))) {
         const row = await api.get(`/repos/${repo}/issues/${number}`);
-        if (row.state === "closed")
-          for (const item of tracked.filter((i) => i.number === number))
+        if (row.state === "closed") {
+          const matching = tracked.filter((i) => i.number === number);
+          let mergedMeta:
+            | { mergedAt: string; mergeCommitSha: string }
+            | undefined;
+          const prNeedsReleaseCheck =
+            !marketplace &&
+            config.prAutomation.enabled &&
+            config.prAutomation.autoReleaseOnMergedPr &&
+            matching.some(
+              (item) =>
+                item.kind === "pr" &&
+                item.status !== "done" &&
+                item.decision !== "reject",
+            );
+          if (prNeedsReleaseCheck) {
+            try {
+              const pull = await api.get(`/repos/${repo}/pulls/${number}`);
+              if (
+                pull?.merged === true &&
+                typeof pull.merge_commit_sha === "string" &&
+                pull.merge_commit_sha
+              ) {
+                mergedMeta = {
+                  mergedAt:
+                    typeof pull.merged_at === "string" && pull.merged_at
+                      ? pull.merged_at
+                      : new Date().toISOString(),
+                  mergeCommitSha: pull.merge_commit_sha,
+                };
+              }
+            } catch (error) {
+              warnRateLimit(error, "closed PR metadata");
+            }
+          }
+          for (const item of matching) {
+            const pendingRelease =
+              item.kind === "pr" &&
+              !!mergedMeta &&
+              item.status !== "done" &&
+              item.decision !== "reject" &&
+              item.releasedMergeSha !== mergedMeta.mergeCommitSha;
             await put({
               ...item,
               closed: true,
-              status: item.decision === "reject" ? "rejected" : "done",
+              ...(item.kind === "pr" && mergedMeta
+                ? {
+                    mergedAt: mergedMeta.mergedAt,
+                    mergeCommitSha: mergedMeta.mergeCommitSha,
+                  }
+                : {}),
+              status:
+                item.decision === "reject"
+                  ? "rejected"
+                  : pendingRelease
+                    ? "waiting"
+                    : "done",
             });
+          }
+        }
       }
       if (!marketplace && inventory.activePlugins.has(repo.toLowerCase())) {
         const details = await api.get(`/repos/${repo}`);

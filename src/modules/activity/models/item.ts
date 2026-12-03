@@ -47,6 +47,9 @@ export const itemSchema = z.object({
     .enum(["approve_auto", "request_changes", "needs_owner"])
     .optional(),
   prGroupId: z.string().optional(),
+  mergedAt: z.string().optional(),
+  mergeCommitSha: z.string().optional(),
+  releasedMergeSha: z.string().optional(),
 });
 export type Item = z.infer<typeof itemSchema>;
 
@@ -54,10 +57,29 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
   if (!previous) return incoming;
   const changed = previous.fingerprint !== incoming.fingerprint;
   const sameHeadSha = previous.headSha === incoming.headSha;
+  const prHeadUpdated =
+    previous.kind === "pr" &&
+    !!previous.headSha &&
+    !!incoming.headSha &&
+    !sameHeadSha;
+  const mergedAt = incoming.mergedAt ?? previous.mergedAt;
+  const mergeCommitSha = incoming.mergeCommitSha ?? previous.mergeCommitSha;
+  const releasedMergeSha =
+    incoming.releasedMergeSha ?? previous.releasedMergeSha;
+  const pendingPostMergeRelease =
+    incoming.closed &&
+    previous.kind === "pr" &&
+    previous.status !== "done" &&
+    previous.decision !== "reject" &&
+    !!mergedAt &&
+    !!mergeCommitSha &&
+    releasedMergeSha !== mergeCommitSha;
   return {
     ...incoming,
     ...(previous.manual ? { manual: true } : {}),
-    ...(previous.decision ? { decision: previous.decision } : {}),
+    ...(previous.decision && !prHeadUpdated
+      ? { decision: previous.decision }
+      : {}),
     ...(previous.threadId ? { threadId: previous.threadId } : {}),
     ...(previous.seen ? { seen: previous.seen } : {}),
     ...(previous.lastFeedbackSha !== undefined
@@ -69,6 +91,9 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     ...(previous.prGroupId !== undefined
       ? { prGroupId: previous.prGroupId }
       : {}),
+    ...(mergedAt !== undefined ? { mergedAt } : {}),
+    ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
+    ...(releasedMergeSha !== undefined ? { releasedMergeSha } : {}),
     ...(sameHeadSha && previous.reviewVerdict !== undefined
       ? { reviewVerdict: previous.reviewVerdict }
       : {}),
@@ -81,13 +106,17 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     status: incoming.closed
       ? previous.decision === "reject"
         ? "rejected"
-        : "done"
+        : pendingPostMergeRelease
+          ? "waiting"
+          : "done"
       : previous.status === "muted"
         ? "muted"
         : ["running", "analysis", "implementing"].includes(previous.status)
           ? previous.status
           : previous.status === "awaiting_decision"
-            ? "awaiting_decision"
+            ? prHeadUpdated
+              ? "new"
+              : "awaiting_decision"
             : ["marketplace_waiting", "maintainer_waiting"].includes(
                   incoming.status,
                 )
