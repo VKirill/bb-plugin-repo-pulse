@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.4 — 2026-12-03
+
+- Release stages now keep README files, `bb.description` and `PLUGIN_OVERVIEW.md` consistent with the merged change before bumping the version: the marketplace crawler builds the store listing from these files, so this replaces marketplace PRs. Pre-authorized stages finish small follow-ups (docs, listing text, CHANGELOG, tests) themselves instead of asking the owner.
+- Update the default maintainer contract: point 4 now asks to keep the listing files current instead of opening marketplace PRs through `submit-a-plugin`, and point 5 forbids touching `get-bb/marketplace` PRs and the marketplace fork and asks agents to finish small follow-ups without asking. A saved contract equal to the previous default is migrated automatically.
+
 ## 0.6.3 — 2026-12-03
 
 - Keep agents away from the plugin marketplace: release stages no longer sync `get-bb/marketplace`, the owner-decision stage no longer updates it, and every pre-authorized stage forbids opening, updating, commenting on or closing marketplace PRs or pushing to the marketplace fork, overriding the standing contract. Agents only mention a needed marketplace update in their summary.

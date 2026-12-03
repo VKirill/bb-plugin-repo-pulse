@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   DEFAULT_CONTRACT,
   LEGACY_CONTRACT,
+  TWO_STAGE_CONTRACT_V1,
   PREVIOUS_CONTRACT,
 } from "../../../../contracts/agent-contract";
 import { configSchema, type Config } from "../../models/config";
@@ -52,7 +53,11 @@ export function createConfigRepository({
 }: ConfigRepositoryDependencies) {
   async function loadConfig(): Promise<Config> {
     let config = configSchema.parse((await kv.get("config")) ?? {});
-    if ([LEGACY_CONTRACT, PREVIOUS_CONTRACT].includes(config.prompt)) {
+    if (
+      [LEGACY_CONTRACT, PREVIOUS_CONTRACT, TWO_STAGE_CONTRACT_V1].includes(
+        config.prompt,
+      )
+    ) {
       config = { ...config, prompt: DEFAULT_CONTRACT };
       await kv.set("config", config);
     }

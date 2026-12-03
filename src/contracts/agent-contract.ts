@@ -16,7 +16,7 @@ export const PREVIOUS_CONTRACT = `## Поручение сопровождающ
 Связанные данные перечислены ниже. При непреодолимом внешнем блокере запиши конкретную причину и необходимое действие владельца. Не запускай агентов в других репозиториях без поручения.
 `;
 
-export const DEFAULT_CONTRACT = `## Двухэтапная работа Repo Pulse
+export const TWO_STAGE_CONTRACT_V1 = `## Двухэтапная работа Repo Pulse
 
 По умолчанию выполняй только этап 1 — Анализ. Прочитай issue/PR, обсуждение и diff целиком, проверь код и актуальный main, безопасность, правила EN/RU и Pokecut. По каждому пункту напиши владельцу в этом треде по-русски: что просят и зачем; лучший способ реализации и варианты; принять/частично/отклонить с причиной; риски, затронутые части, объём и план проверки; черновик английского ответа автору. Ни код, ни Git, ни GitHub не изменяй. После развёртки остановись и дождись решения владельца в том же треде.
 
@@ -27,3 +27,21 @@ export const DEFAULT_CONTRACT = `## Двухэтапная работа Repo Pul
 ## Контракт этапа 2 — действует ТОЛЬКО после решения владельца
 
 ${PREVIOUS_CONTRACT}`;
+
+const LISTING_RULE =
+  "Описание плагина в магазине BB обновляется само из нового выпуска: если изменение меняет возможности или требования плагина, в том же выпуске сам поправь README, bb.description в package.json и PLUGIN_OVERVIEW.md. Запросы в get-bb/marketplace не открывай.";
+const MARKETPLACE_AND_FOLLOWUPS_RULE =
+  "5. Запросы в get-bb/marketplace и копию VKirill/marketplace не трогай: ими занимаются сопровождающие магазина. Мелкие доработки, без которых результат неполон (документация, описание плагина, CHANGELOG, тесты), делай сам, не спрашивая владельца.";
+
+export const MAINTAINER_CONTRACT_V2 = PREVIOUS_CONTRACT.replace(
+  /При необходимости обнови запись маркетплейса[^\n]*/,
+  LISTING_RULE,
+).replace(
+  /^5\. Если пункт относится к нашему PR в get-bb\/marketplace[^\n]*$/m,
+  MARKETPLACE_AND_FOLLOWUPS_RULE,
+);
+
+export const DEFAULT_CONTRACT = TWO_STAGE_CONTRACT_V1.replace(
+  PREVIOUS_CONTRACT,
+  MAINTAINER_CONTRACT_V2,
+);
