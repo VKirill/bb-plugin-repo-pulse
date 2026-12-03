@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 — 2026-12-03
+
+- Add `prAutomation.autoIssues` (default `true`), the issue autopilot: after each poll, new issues and their comments are dispatched once per repository to an `issue_autopilot` thread pre-authorized to finish them. The agent closes already-fixed issues and answers usage questions; for bugs and small safe improvements it fixes the root cause on a `repo-pulse/issue-<number>` PR with `Fixes #<number>`, waits for checks on three systems and `test-bench`, merges the verified head, releases, updates the live hub and closes the issue. Product, scope, breaking or security decisions stay open and become `awaiting_decision` without public replies.
+- Resume PRs that a review parked for the author before takeover existed (or while it was off): a reviewed `request_changes` PR in `waiting`, or a clean review stuck in `awaiting_decision`, now enters `maintainer_takeover` once per head SHA (`lastTakeoverSha`). Blocked takeovers, owner decisions and `needs_owner` verdicts are not resumed.
+- The takeover agent merges the current base branch into a PR that is behind or conflicts with it instead of stopping.
+- Close comment and review cards of a PR once the PR is merged, closed or finished, and when a takeover starts.
+- Rename the `waiting` status label to "Waiting for a reply" / «Ждёт ответа»: it means the other side has to answer, not the owner.
+
 ## 0.5.0 — 2026-12-03
 
 - Add `prAutomation.maintainerTakeover` (default `true`): Repo Pulse now drives PRs to the end itself. A clean review that Green Lane cannot merge (external author, large diff, protected paths, checks never ran), blocking review findings, failing PR checks and PRs past `maxReviewRounds` continue in the same thread as a `maintainer_takeover` phase that fixes blockers on top of the author's commits, verifies with typecheck/test/build and `test-bench` on three systems, approves safe waiting workflow runs, dismisses stale change requests, merges the verified head with `--match-head-commit` and releases.

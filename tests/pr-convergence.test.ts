@@ -10,6 +10,7 @@ import type { Section } from "../src/modules/placement/index";
 import {
   evaluatePrRisk,
   maintainerTakeoverReason,
+  resumableTakeoverReason,
   reviewRoundLimitReached,
   shouldFixMainFailure,
 } from "../src/modules/policy/index";
@@ -57,6 +58,7 @@ type Fixture = {
     updated_at: string;
     html_url: string;
   }>;
+  issues: Array<Record<string, unknown>>;
   mainRuns: Array<{
     id: number;
     name: string;
@@ -80,6 +82,7 @@ const fixture = (overrides: Partial<Fixture> = {}): Fixture => ({
   prRuns: [],
   reviews: [],
   comments: [],
+  issues: [],
   mainRuns: [],
   ...overrides,
 });
@@ -106,7 +109,8 @@ function installFetch(f: Fixture) {
     };
     if (path === "/repos/owner/repo")
       return json({ default_branch: "main", archived: false });
-    if (path === "/repos/owner/repo/issues") return json(f.open ? [pr] : []);
+    if (path === "/repos/owner/repo/issues")
+      return json([...(f.open ? [pr] : []), ...f.issues]);
     if (path === "/repos/owner/repo/pulls/7")
       return json({
         ...pr,
@@ -135,7 +139,11 @@ function installFetch(f: Fixture) {
 }
 
 async function setupHost(
-  options: { activePlugin?: boolean; takeover?: boolean } = {},
+  options: {
+    activePlugin?: boolean;
+    takeover?: boolean;
+    autoIssues?: boolean;
+  } = {},
 ) {
   const rows = sections.map((section) => ({ ...section }));
   let spawned = 0;
@@ -209,7 +217,10 @@ async function setupHost(
       repositories: ["owner/repo"],
       checkouts: { "owner/repo": "/work/repo" },
       marketplace: false,
-      prAutomation: { maintainerTakeover: options.takeover ?? false },
+      prAutomation: {
+        maintainerTakeover: options.takeover ?? false,
+        autoIssues: options.autoIssues ?? false,
+      },
     }),
   );
   const idle = async (threadId: string, text: string) => {
@@ -464,6 +475,138 @@ describe("Maintainer takeover", () => {
       status: "implementing",
       lastReviewedSha: "sha_a",
     });
+  });
+});
+
+describe("Parked PRs, discussions and issue autopilot", () => {
+  const issue = {
+    id: 201,
+    number: 3,
+    title: "Viewer fails on Windows",
+    state: "open",
+    user: { login: "reporter", type: "User" },
+    html_url: "https://github.com/owner/repo/issues/3",
+    updated_at: "2026-10-16T00:00:00Z",
+  };
+
+  it("resumes a PR parked for the author before takeover existed, once per head SHA", async () => {
+    begin();
+    installFetch(
+      fixture({
+        comments: [
+          {
+            id: 9,
+            user: { login: "external-contributor", type: "User" },
+            created_at: "2026-10-17T00:00:00Z",
+            updated_at: "2026-10-17T00:00:00Z",
+            html_url: "https://github.com/owner/repo/pull/7#issuecomment-9",
+          },
+        ],
+      }),
+    );
+    const { h, idle } = await setupHost();
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Нужны правки\nREPO_PULSE_VERDICT: request_changes");
+    expect(await pr(h)).toMatchObject({ status: "waiting" });
+    const before = prompts(h).length;
+
+    const config: any = await h.harness.behavior.callRpc("config", null);
+    await h.harness.behavior.callRpc(
+      "save_config",
+      configSchema.parse({
+        ...config,
+        prAutomation: { ...config.prAutomation, maintainerTakeover: true },
+      }),
+    );
+    await h.harness.behavior.callRpc("refresh", null);
+    const after = prompts(h);
+    expect(after).toHaveLength(before + 1);
+    expect(after.at(-1)).toContain("REPO PULSE — MAINTAINER TAKEOVER STAGE");
+    expect(after.at(-1)).toContain("merge the current base branch into the PR head");
+    expect(await pr(h)).toMatchObject({
+      status: "implementing",
+      lastTakeoverSha: "sha_a",
+    });
+    const comment = (await items(h)).find((entry) => entry.kind === "comment");
+    expect(comment?.status).toBe("done");
+
+    await idle("thr_1", "Не получилось");
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(before + 1);
+  });
+
+  it("does not resume a blocked takeover or an owner decision", () => {
+    const policy = configSchema.parse({}).prAutomation;
+    const parked = {
+      headSha: "a",
+      lastReviewedSha: "a",
+      reviewVerdict: "request_changes" as const,
+      status: "waiting",
+      riskReasons: [],
+    };
+    expect(resumableTakeoverReason(parked, policy)).toBe("blockingFindings");
+    expect(
+      resumableTakeoverReason({ ...parked, lastTakeoverSha: "a" }, policy),
+    ).toBeUndefined();
+    expect(
+      resumableTakeoverReason(
+        { ...parked, riskReasons: ["takeoverBlocked"] },
+        policy,
+      ),
+    ).toBeUndefined();
+    expect(
+      resumableTakeoverReason({ ...parked, reviewVerdict: "needs_owner" }, policy),
+    ).toBeUndefined();
+    expect(
+      resumableTakeoverReason({ ...parked, lastReviewedSha: "old" }, policy),
+    ).toBeUndefined();
+  });
+
+  it("drives a new issue through the autopilot and closes it on success", async () => {
+    begin();
+    installFetch(fixture({ open: false, issues: [issue] }));
+    const { h, idle } = await setupHost({ autoIssues: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    expect(prompts(h)[0]).toContain("REPO PULSE — ISSUE AUTOPILOT STAGE");
+    expect(prompts(h)[0]).toContain("Fixes #<number>");
+    expect(prompts(h)[0]).not.toContain("AUTOMATIC MODE: Only investigate");
+    const issueItem = async () =>
+      (await items(h)).find((entry) => entry.kind === "issue")!;
+    expect(await issueItem()).toMatchObject({
+      status: "implementing",
+      decision: "implement",
+    });
+
+    await idle("thr_1", "Исправлено и выпущено\nREPO_PULSE_RESULT: done");
+    expect((await issueItem()).status).toBe("done");
+  });
+
+  it("leaves owner-level issues waiting for a decision", async () => {
+    begin();
+    installFetch(fixture({ open: false, issues: [issue] }));
+    const { h, idle } = await setupHost({ autoIssues: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Нужно продуктовое решение владельца");
+    expect(
+      (await items(h)).find((entry) => entry.kind === "issue")!.status,
+    ).toBe("awaiting_decision");
+  });
+
+  it("does not touch issues when the autopilot is off", async () => {
+    begin();
+    installFetch(fixture({ open: false, issues: [issue] }));
+    const { h } = await setupHost({ autoIssues: false });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(0);
   });
 });
 

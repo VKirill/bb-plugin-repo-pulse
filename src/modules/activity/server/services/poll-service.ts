@@ -646,7 +646,11 @@ export function createPollService(deps: PollServiceDependencies) {
     await deps.repository.saveMeta(meta);
     if (newCount) deps.publishNewItems?.(newCount);
     deps.publish?.();
-    if (config.automatic) await deps.runAutomatic?.();
+    if (
+      config.automatic ||
+      (config.prAutomation.enabled && config.prAutomation.autoIssues)
+    )
+      await deps.runAutomatic?.();
     const displayed = [...deps.items.values()].map(displayItem);
     const count = displayed.filter((item) => actionable(item)).length;
     const items = displayed

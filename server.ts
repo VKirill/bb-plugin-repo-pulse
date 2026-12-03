@@ -82,7 +82,9 @@ export default async function plugin(bb: BbPluginApi) {
     publishNewItems: (count) =>
       bb.realtime.publish("new-items", { count }),
     runAutomatic: async () => {
-      await dispatchService.batchUnlocked(true);
+      const autopilot =
+        config.prAutomation.enabled && config.prAutomation.autoIssues;
+      await dispatchService.batchUnlocked(!autopilot, autopilot);
     },
     lifecycleSignal: lifecycle.signal,
     logger: bb.log,

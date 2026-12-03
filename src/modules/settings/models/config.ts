@@ -16,6 +16,7 @@ export const prAutomationSchema = z.object({
   runTestBenchBeforeMerge: z.boolean().default(true),
   autoFixMainFailures: z.boolean().default(true),
   maintainerTakeover: z.boolean().default(true),
+  autoIssues: z.boolean().default(true),
   maxReviewRounds: z.number().int().min(1).max(20).default(3),
   trustedAuthors: z.array(z.string().trim().min(1)).max(100).default([]),
   maxAutoMergeChangedLines: z.number().int().min(1).max(10000).default(300),

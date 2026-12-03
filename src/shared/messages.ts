@@ -69,7 +69,7 @@ export const en = {
   restore: "Mark new",
   new: "New",
   running: "Agent running",
-  waiting: "Waiting for you",
+  waiting: "Waiting for a reply",
   muted: "Muted",
   resolved: "Done",
   all: "All",
@@ -161,6 +161,8 @@ export const en = {
     "Auto-fix a failing default branch through a separate PR",
   maintainerTakeover:
     "Finish PRs as maintainer: fix blockers and failing checks, verify on 3 OS, merge and release without sending work back to the author",
+  autoIssues:
+    "Issue autopilot: answer or close already-fixed issues, fix bugs through a verified PR, merge, release and close without waiting for the owner",
   maxReviewRounds:
     "Max automated review rounds per PR before the owner decides",
   trustedAuthors:
@@ -248,7 +250,7 @@ export const ru: Record<keyof typeof en, string> = {
   restore: "Отметить новым",
   new: "Новое",
   running: "Агент работает",
-  waiting: "Ждёт вас",
+  waiting: "Ждёт ответа",
   muted: "Заглушено",
   resolved: "Готово",
   all: "Все",
@@ -340,6 +342,8 @@ export const ru: Record<keyof typeof en, string> = {
     "Автоматически чинить сломанную главную ветку через отдельный запрос на слияние",
   maintainerTakeover:
     "Доводить запросы самим: исправлять замечания и упавшие проверки, проверять на 3 системах, сливать и выпускать версию, не возвращая работу автору",
+  autoIssues:
+    "Автопилот обращений: отвечать и закрывать уже решённые, чинить ошибки через проверенный запрос на слияние, сливать, выпускать и закрывать без ожидания владельца",
   maxReviewRounds:
     "Максимум автоматических раундов ревью на один запрос, дальше решает владелец",
   trustedAuthors:

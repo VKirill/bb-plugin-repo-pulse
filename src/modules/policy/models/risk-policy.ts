@@ -219,6 +219,47 @@ export function maintainerTakeoverReason(
   return undefined;
 }
 
+/**
+ * A PR reviewed before takeover existed (or while it was off) keeps waiting
+ * for an author who may never return. Resume it once per head SHA.
+ */
+export function resumableTakeoverReason(
+  state: {
+    headSha?: string;
+    lastReviewedSha?: string;
+    lastTakeoverSha?: string;
+    reviewVerdict?: ReviewVerdict;
+    riskReasons?: string[];
+    status?: string;
+    decision?: string;
+    closed?: boolean;
+    ignored?: boolean;
+    active?: boolean;
+  },
+  policy: PrAutomation,
+): TakeoverReason | undefined {
+  if (
+    state.closed ||
+    state.ignored ||
+    state.active ||
+    state.decision ||
+    !state.headSha ||
+    state.lastReviewedSha !== state.headSha ||
+    state.lastTakeoverSha === state.headSha ||
+    (state.riskReasons ?? []).includes("takeoverBlocked")
+  )
+    return undefined;
+  const parked =
+    (state.reviewVerdict === "request_changes" && state.status === "waiting") ||
+    (state.reviewVerdict === "approve_auto" &&
+      state.status === "awaiting_decision");
+  if (!parked) return undefined;
+  return maintainerTakeoverReason(
+    { verdict: state.reviewVerdict, riskReasons: state.riskReasons ?? [] },
+    policy,
+  );
+}
+
 export function shouldFixMainFailure(
   state: {
     kind: string;

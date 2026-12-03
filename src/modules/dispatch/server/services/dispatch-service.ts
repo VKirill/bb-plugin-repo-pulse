@@ -19,6 +19,7 @@ import { summarizePrChecks } from "../../../checks/index";
 import {
   evaluatePrRisk,
   maintainerTakeoverReason,
+  resumableTakeoverReason,
   reviewRoundLimitReached,
   shouldFixMainFailure,
   shouldRunPostMergeRelease,
@@ -40,6 +41,7 @@ import {
 import {
   activePhase,
   analysisPrompt,
+  issueAutopilotPrompt,
   completion,
   decisionPrompt,
   parseReviewVerdict,
@@ -410,7 +412,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         } else if (takeover) {
           await continueWithPhase({
             item,
-            patch: baseFields,
+            patch: { ...baseFields, lastTakeoverSha: prRun.headSha },
             headSha: prRun.headSha,
             phase: "maintainer_takeover",
             riskReasons: risk.reasons,
@@ -713,7 +715,12 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     );
   }
 
-  async function runUnlocked(id: string, dryRun = false, automatic = false) {
+  async function runUnlocked(
+    id: string,
+    dryRun = false,
+    automatic = false,
+    autopilot = false,
+  ) {
     const item = deps.items.get(id);
     if (!item) throw Error("itemMissing");
     await loadInstalled();
@@ -750,9 +757,18 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       (entry) =>
         entry.repo === item.repo &&
         (entry.id === id ||
-          (entry.status === "new" && actionable(displayItem(entry)))),
+          (entry.status === "new" &&
+            actionable(displayItem(entry)) &&
+            (!autopilot || issueAutopilotItem(entry)))),
     );
-    const prompt = analysisPrompt(config, group, checkoutPath);
+    const prompt = autopilot
+      ? issueAutopilotPrompt(
+          config,
+          group,
+          checkoutPath,
+          config.prAutomation.runTestBenchBeforeMerge,
+        )
+      : analysisPrompt(config, group, checkoutPath);
     const usePrGroup =
       config.prAutomation.enabled &&
       (item.kind === "pr" || item.kind === "marketplace");
@@ -802,7 +818,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         repo: item.repo,
         itemIds: group.map((entry) => entry.id),
         automatic,
-        phase: "analysis",
+        phase: autopilot ? "issue_autopilot" : "analysis",
         folderId: targetFolderId,
         checkoutPath,
       },
@@ -818,14 +834,15 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     for (const entry of group) {
       const next: Item = {
         ...entry,
-        status: "analysis",
+        status: autopilot ? "implementing" : "analysis",
         threadId: thread.id,
         seen: entry.fingerprint,
         ...(usePrGroup || entry.prGroupId !== undefined
           ? { prGroupId: usePrGroup ? targetFolderId : entry.prGroupId }
           : {}),
       };
-      delete next.decision;
+      if (autopilot) next.decision = "implement";
+      else delete next.decision;
       await put(next);
     }
     publish();
@@ -898,7 +915,18 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     return { threadId: item.threadId };
   }
 
-  async function batchUnlocked(automatic = false) {
+  function issueAutopilotItem(entry: Item): boolean {
+    if (entry.kind === "issue") return true;
+    if (entry.kind !== "comment") return false;
+    return ![...deps.items.values()].some(
+      (other) =>
+        (other.kind === "pr" || other.kind === "marketplace") &&
+        other.repo === entry.repo &&
+        other.number === entry.number,
+    );
+  }
+
+  async function batchUnlocked(automatic = false, autopilot = false) {
     await loadInstalled();
     const threads: string[] = [],
       errors: string[] = [];
@@ -909,6 +937,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       item.kind === "pr" || item.kind === "marketplace";
     for (const item of deps.items.values()) {
       if (!actionable(displayItem(item)) || item.status !== "new") continue;
+      if (autopilot && !issueAutopilotItem(item)) continue;
       if (!candidates.has(item.repo)) repoOrder.push(item.repo);
       const current = candidates.get(item.repo);
       if (!current || (prPlaced(current) && !prPlaced(item)))
@@ -919,7 +948,8 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       if (repos.has(item.repo)) continue;
       repos.add(item.repo);
       try {
-        const result = await runUnlocked(item.id, false, automatic);
+        if (autopilot && (await repositoryBusy(item.repo))) continue;
+        const result = await runUnlocked(item.id, false, automatic, autopilot);
         if (result.threadId) threads.push(result.threadId);
       } catch (error) {
         errors.push(
@@ -1009,6 +1039,16 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
 
   // Every automated PR phase reads the whole discussion, so comments and
   // reviews posted up to now are covered and no longer need attention.
+  /** Comments and reviews on a PR that is merged, closed or finished need no separate action. */
+  async function closeResolvedPrDiscussions() {
+    for (const item of [...deps.items.values()])
+      if (
+        item.kind === "pr" &&
+        (item.closed || ["done", "rejected"].includes(item.status))
+      )
+        await markDiscussionHandled(item, "9999-12-31T23:59:59Z");
+  }
+
   async function markDiscussionHandled(item: Item, handledAt: string) {
     if (item.kind !== "pr") return;
     for (const entry of [...deps.items.values()])
@@ -1182,6 +1222,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             (!item.closed || (!!item.mergedAt && !!item.mergeCommitSha))) ||
           (item.kind === "ci" && !item.closed),
       );
+      await closeResolvedPrDiscussions();
       for (const item of candidates) {
         if (repos.has(item.repo)) continue;
         const display = displayItem(item);
@@ -1301,7 +1342,25 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             },
             config.prAutomation,
           );
-        if (!postMergeRelease && !failure && !review) continue;
+        const resume =
+          postMergeRelease || failure || review
+            ? undefined
+            : resumableTakeoverReason(
+                {
+                  headSha: item.headSha,
+                  lastReviewedSha: item.lastReviewedSha,
+                  lastTakeoverSha: item.lastTakeoverSha,
+                  reviewVerdict: item.reviewVerdict,
+                  riskReasons: item.riskReasons,
+                  status: item.status,
+                  decision: item.decision,
+                  closed: item.closed,
+                  ignored: display.ignored,
+                  active,
+                },
+                config.prAutomation,
+              );
+        if (!postMergeRelease && !failure && !review && !resume) continue;
         const policyRisk = evaluatePrRisk({
           author: item.author,
           owner: config.owner,
@@ -1316,7 +1375,8 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         });
         const takeover = postMergeRelease
           ? undefined
-          : maintainerTakeoverReason(
+          : resume ??
+            maintainerTakeoverReason(
               {
                 riskReasons: policyRisk.reasons,
                 reviewRounds: item.reviewRounds,
@@ -1410,9 +1470,12 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
               prGroupId: prGroup.id,
               checkoutPath: checked.path,
               nextStatus: "implementing",
-              extraPatch: failure
-                ? { lastFeedbackSha: item.headSha! }
-                : { lastReviewedSha: item.headSha! },
+              extraPatch: {
+                lastTakeoverSha: item.headSha!,
+                ...(failure
+                  ? { lastFeedbackSha: item.headSha! }
+                  : { lastReviewedSha: item.headSha! }),
+              },
             });
             deps.logger?.info?.(
               `[dispatch] Dispatched maintainer takeover: ${item.repo} #${item.number} reason=${takeover} sha=${shortSha(item.headSha!)}`,
