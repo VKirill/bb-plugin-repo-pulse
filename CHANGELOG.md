@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — 2026-12-03
+
+- Preserve `waiting` status for reviewed PRs when GitHub updates `updated_at` (for example after the review comment is posted) without changing `headSha` or `prChecksState`, and allow owner `Implement` / `Reject` actions on reviewed `request_changes` PRs even if already marked `new` or `waiting`.
+- Update reusable `.github/workflows/plugin-ci.yml` to preserve LF line endings on Windows (`core.autocrlf=false`) and install the pinned `bb` CLI before `npm test` for plugins whose test scripts invoke `bb plugin build`.
+
 ## 0.3.0 — 2026-12-03
 
 - Add autonomous post-merge release pipeline (`autoReleaseAfterMerge` and `autoReleaseOnMergedPr`, both enabled by default): Green-Lane merges and any tracked PR merged on GitHub now verify the merged commit, check `git tag --contains <mergeCommitSha>` for idempotency, bump SemVer + `CHANGELOG.md`, run checks, tag and create a GitHub Release thanking `@author`, run `test-bench`, update the live BB hub in-place via `bb plugin update`, sync `get-bb/marketplace`, and thank the contributor on the PR.

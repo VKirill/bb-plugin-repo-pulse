@@ -662,17 +662,39 @@ describe("PR automation lifecycle", () => {
     }
   });
 
-  it("allows owner implement decision on a PR waiting after request_changes", async () => {
+  it("allows owner implement decision on a PR waiting after request_changes and keeps waiting across review updated_at bumps", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
-      installGithubFetch(
-        greenFixture({ headSha: "sha_rc_1", author: "external-contributor" }),
-      );
+      const fixture = greenFixture({
+        headSha: "sha_rc_1",
+        author: "external-contributor",
+      });
+      installGithubFetch(fixture);
+      const baseFetch = globalThis.fetch;
+      let updatedAt = "2026-10-16T00:00:00Z";
+      globalThis.fetch = async (input, init) => {
+        const res = await baseFetch(input, init);
+        const url = new URL(String(input));
+        if (url.pathname === "/repos/owner/repo/issues") {
+          const rows = await res.json();
+          return new Response(
+            JSON.stringify(
+              rows.map((row: any) => ({ ...row, updated_at: updatedAt })),
+            ),
+            { status: 200, headers: { "x-ratelimit-remaining": "4990" } },
+          );
+        }
+        return res;
+      };
       h = await setupAutomationHost();
 
       await h.harness.behavior.callRpc("refresh", null);
       await emitIdle(h, "Нужны правки\nREPO_PULSE_VERDICT: request_changes");
+      expect((await item(h)).status).toBe("waiting");
+
+      updatedAt = "2026-10-16T00:15:00Z";
+      await h.harness.behavior.callRpc("refresh", null);
       expect((await item(h)).status).toBe("waiting");
 
       await h.harness.behavior.callRpc("decide", {

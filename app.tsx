@@ -691,7 +691,8 @@ function Page() {
                             <div className="rp-actions">
                               {(item.status === "awaiting_decision" ||
                                 (item.kind === "pr" &&
-                                  item.status === "waiting" &&
+                                  (item.status === "waiting" ||
+                                    item.status === "new") &&
                                   item.reviewVerdict === "request_changes")) &&
                               item.threadId ? (
                                 <>

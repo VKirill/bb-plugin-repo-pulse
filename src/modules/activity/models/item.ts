@@ -62,6 +62,11 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     !!previous.headSha &&
     !!incoming.headSha &&
     !sameHeadSha;
+  const prWaitingUnchanged =
+    previous.kind === "pr" &&
+    previous.status === "waiting" &&
+    sameHeadSha &&
+    previous.prChecksState === incoming.prChecksState;
   const mergedAt = incoming.mergedAt ?? previous.mergedAt;
   const mergeCommitSha = incoming.mergeCommitSha ?? previous.mergeCommitSha;
   const releasedMergeSha =
@@ -117,9 +122,11 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
             ? prHeadUpdated
               ? "new"
               : "awaiting_decision"
-            : ["marketplace_waiting", "maintainer_waiting"].includes(
-                  incoming.status,
-                )
+            : prWaitingUnchanged
+              ? "waiting"
+              : ["marketplace_waiting", "maintainer_waiting"].includes(
+                    incoming.status,
+                  )
               ? incoming.status
               : changed
                 ? "new"

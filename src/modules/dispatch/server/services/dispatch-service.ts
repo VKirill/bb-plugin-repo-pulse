@@ -795,7 +795,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     const canDecide =
       item.status === "awaiting_decision" ||
       (item.kind === "pr" &&
-        item.status === "waiting" &&
+        (item.status === "waiting" || item.status === "new") &&
         item.reviewVerdict === "request_changes");
     if (!canDecide || item.closed) throw Error("decisionRequired");
     const thread = await deps.threads.get({ threadId: item.threadId });
@@ -1347,7 +1347,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         !item.closed &&
         (item.status === "awaiting_decision" ||
           (item.kind === "pr" &&
-            item.status === "waiting" &&
+            (item.status === "waiting" || item.status === "new") &&
             item.reviewVerdict === "request_changes"))
       )
         await put({ ...item, status: "implementing", decision });
