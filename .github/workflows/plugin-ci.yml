@@ -45,12 +45,18 @@ jobs:
       BB_TELEMETRY: 'false'
       NO_COLOR: '1'
     steps:
+      - name: Preserve LF line endings on Windows
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ inputs.node_version }}
+      - name: Install pinned bb CLI
+        if: ${{ inputs.run_build || inputs.run_test }}
+        run: npm install -g --no-audit --no-fund bb-app@${{ inputs.bb_app_version }}
       - name: Install dependencies
         shell: bash
         run: |
@@ -74,7 +80,7 @@ jobs:
         run: npm test --if-present
       - name: Build plugin bundle
         if: ${{ inputs.run_build }}
-        run: npm exec --yes --package=bb-app@${{ inputs.bb_app_version }} -- bb plugin build .
+        run: bb plugin build .
       - name: Verify built artifacts
         if: ${{ inputs.run_build }}
         run: npm run test:artifacts --if-present
