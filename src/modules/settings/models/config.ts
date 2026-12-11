@@ -15,7 +15,7 @@ export const prAutomationSchema = z.object({
   autoReleaseOnMergedPr: z.boolean().default(true),
   allowUntrustedGreenLane: z.boolean().default(false),
   runTestBenchBeforeMerge: z.boolean().default(true),
-  autoFixMainFailures: z.boolean().default(true),
+  autoFixMainFailures: z.boolean().default(false),
   maintainerTakeover: z.boolean().default(true),
   autoIssues: z.boolean().default(true),
   reviewStrategy: reviewStrategySchema.default("closure_first"),

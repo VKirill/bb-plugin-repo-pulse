@@ -143,6 +143,7 @@ async function setupHost(
     activePlugin?: boolean;
     takeover?: boolean;
     autoIssues?: boolean;
+    autoFixMainFailures?: boolean;
   } = {},
 ) {
   const rows = sections.map((section) => ({ ...section }));
@@ -220,6 +221,9 @@ async function setupHost(
       prAutomation: {
         maintainerTakeover: options.takeover ?? false,
         autoIssues: options.autoIssues ?? false,
+        ...(options.autoFixMainFailures !== undefined
+          ? { autoFixMainFailures: options.autoFixMainFailures }
+          : {}),
       },
     }),
   );
@@ -838,11 +842,26 @@ describe("Default-branch failures", () => {
     html_url: `https://github.com/owner/repo/actions/runs/${id}`,
   });
 
-  it("keeps only the latest failing run and fixes it once through a separate PR", async () => {
+  it("does not dispatch a fix PR by default when autoFixMainFailures is off", async () => {
+    begin();
+    const f = fixture({ open: false, mainRuns: [run(1, "main_default_off")] });
+    installFetch(f);
+    const { h } = await setupHost({ activePlugin: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(0);
+    expect(calls(h, "threads.spawn")).toHaveLength(0);
+  });
+
+  it("keeps only the latest failing run and fixes it once through a separate PR when opted in", async () => {
     begin();
     const f = fixture({ open: false, mainRuns: [run(1, "main_a")] });
     installFetch(f);
-    const { h, idle } = await setupHost({ activePlugin: true });
+    const { h, idle } = await setupHost({
+      activePlugin: true,
+      autoFixMainFailures: true,
+    });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
@@ -947,18 +966,25 @@ describe("Convergence helpers", () => {
     ).toContain("checksAwaitingApproval");
     expect(reviewRoundLimitReached(2, policy)).toBe(false);
     expect(reviewRoundLimitReached(3, policy)).toBe(true);
+    expect(policy.autoFixMainFailures).toBe(false);
     expect(
       shouldFixMainFailure(
-        { kind: "ci", headSha: "s", lastFixSha: "s", status: "new" },
+        { kind: "ci", headSha: "s", status: "new" },
         policy,
       ),
     ).toBe(false);
     expect(
       shouldFixMainFailure(
-        { kind: "ci", headSha: "s", status: "new" },
-        { ...policy, autoFixMainFailures: false },
+        { kind: "ci", headSha: "s", lastFixSha: "s", status: "new" },
+        { ...policy, autoFixMainFailures: true },
       ),
     ).toBe(false);
+    expect(
+      shouldFixMainFailure(
+        { kind: "ci", headSha: "s", status: "new" },
+        { ...policy, autoFixMainFailures: true },
+      ),
+    ).toBe(true);
   });
 
   it("vetoes takeover for drafts, marketplace, disabled merging and moved heads", () => {

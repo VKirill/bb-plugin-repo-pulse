@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 — 2026-12-12
+
+- Change `prAutomation.autoFixMainFailures` default from `true` to `false` (opt-in) so Repo Pulse never opens `repo-pulse/fix-main-*` pull requests automatically on failing default-branch CI runs unless explicitly enabled in settings.
+
 ## 0.7.0 — 2026-12-11
 
 - Embed the AI Factory structured PR review contract and deterministic closure gate (`src/contracts/review-contract.ts`, `src/modules/review/models/review-gate.ts`): Round 1 assigns deterministic 12-hex finding IDs (`[id]`) to `## Blocking Findings` (`[code]` / `[security]`) and persists `reviewFindings` on the PR item across follow-up `headSha` commits; Round 2+ injects the open `[id]` list into the review prompt, requires `## Previous Findings` verification (`resolved | still_blocking`), fails closed (`unverifiedPreviousFindings`) if any prior `[id]` is omitted, and enforces the configured `prAutomation.reviewStrategy` (`closure_first` default, `search_then_close`, or `full_re_review`) so unrelated `[code]` nitpicks cannot move the goalposts once all prior blockers are closed and no `[regression]` / `[security]` defects were introduced.
