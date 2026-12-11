@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeThreadResponse,
@@ -244,9 +244,25 @@ const items = async (h: FakePluginHost) =>
 const pr = async (h: FakePluginHost) =>
   (await items(h)).find((entry) => entry.kind === "pr" && entry.number === 7)!;
 
+const STAGE_ONE_HEADER = "## Двухэтапная работа Repo Pulse";
+const STAGE_ONE_ANALYSIS_RULE = "По умолчанию выполняй только этап 1 — Анализ";
+const STAGE_TWO_HEADER = "## Контракт этапа 2";
+const MAINTAINER_CONTRACT_HEADER = "## Поручение сопровождающему BB-плагина";
+const GATE_ORDERING_RULE =
+  "immediately before that final aif-gate-result fenced JSON block";
+const gateResultText = (text: string) =>
+  `${text}\n\`\`\`aif-gate-result\n{"status":"pass","blocking":false}\n\`\`\``;
+const spyMessages = (spy: { mock: { calls: unknown[][] } }) =>
+  spy.mock.calls.map((args) => String(args[0]));
+const expectLogsClean = (messages: string[], forbidden: string[]) => {
+  for (const message of messages)
+    for (const needle of forbidden) expect(message).not.toContain(needle);
+};
+
 let original: typeof fetch;
 let host: FakePluginHost | undefined;
 afterEach(async () => {
+  vi.restoreAllMocks();
   if (original) globalThis.fetch = original;
   if (host) await host.harness.lifecycle.dispose();
   host = undefined;
@@ -371,16 +387,21 @@ describe("PR review convergence", () => {
 });
 
 describe("Maintainer takeover", () => {
-  it("finishes a clean external PR itself instead of waiting for the owner", async () => {
+  it("finishes a clean external PR itself when verdict and result precede trailing AI Factory gate blocks", async () => {
     begin();
     installFetch(fixture());
     const { h, idle } = await setupHost({ takeover: true });
     host = h;
+    const infoSpy = vi.spyOn(h.bb.log, "info");
+    const warnSpy = vi.spyOn(h.bb.log, "warn");
 
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)[0]).toContain("MAINTAINER TAKEOVER IS ENABLED");
     expect(prompts(h)[0]).toContain("No external writes are permitted");
-    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    await idle(
+      "thr_1",
+      gateResultText("Чисто\nREPO_PULSE_VERDICT: approve_auto"),
+    );
 
     expect(prompts(h)).toHaveLength(2);
     expect(calls(h, "threads.send")[0].threadId).toBe("thr_1");
@@ -388,6 +409,16 @@ describe("Maintainer takeover", () => {
     expect(takeover).toContain("REPO PULSE — MAINTAINER TAKEOVER STAGE");
     expect(takeover).toContain("--match-head-commit");
     expect(takeover).toContain("test-bench https://github.com/owner/repo.git");
+    expect(takeover).toContain(
+      "First inspect gh pr view 7 --repo owner/repo --json isCrossRepository,headRepositoryOwner,headRepository,headRefName,headRefOid",
+    );
+    expect(takeover).toContain(
+      "Pass the actual repository URL that holds the verified <final-head-sha>",
+    );
+    expect(takeover).toContain("single-branch local mirror");
+    expect(takeover).toContain(
+      "infrastructure/transport/clone/checkout/Filename too long failures",
+    );
     expect(takeover).toContain("never merge changes from an external author to .github/workflows/");
     expect(takeover).toContain("close every open issue in owner/repo that PR #7 resolves");
     expect(takeover).toContain("OWNER AUTHORIZATION:");
@@ -398,10 +429,136 @@ describe("Maintainer takeover", () => {
     expect(takeover).not.toContain("sync get-bb/marketplace");
     expect(takeover).toContain("PLUGIN_OVERVIEW.md (the marketplace listing source)");
     expect(takeover).toContain("do them yourself instead of asking the owner");
+    expect(takeover).toContain(MAINTAINER_CONTRACT_HEADER);
+    expect(takeover).not.toContain(STAGE_ONE_HEADER);
+    expect(takeover).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+    expect(takeover).not.toContain(STAGE_TWO_HEADER);
+    expect(takeover).toContain(GATE_ORDERING_RULE);
+    expect(takeover).toContain("with nothing after the gate fence");
     expect(await pr(h)).toMatchObject({ status: "implementing" });
 
-    await idle("thr_1", "Слито и выпущено v1.2.0\nREPO_PULSE_RESULT: done");
+    const infoAfterReview = spyMessages(infoSpy);
+    expect(
+      infoAfterReview.some(
+        (message) =>
+          message.startsWith("[dispatch] PR review finished:") &&
+          message.includes("verdict=approve_auto") &&
+          message.includes("lane=yellow_lane") &&
+          message.includes("hasGateBlock=true"),
+      ),
+    ).toBe(true);
+    expect(
+      infoAfterReview.some(
+        (message) =>
+          message.includes("Phase dispatched") &&
+          message.includes("phase=maintainer_takeover") &&
+          message.includes("contract=default"),
+      ),
+    ).toBe(true);
+
+    await idle(
+      "thr_1",
+      gateResultText("Слито и выпущено v1.2.0\nREPO_PULSE_RESULT: done"),
+    );
     expect(await pr(h)).toMatchObject({ status: "done" });
+    const infoMessages = spyMessages(infoSpy);
+    expect(
+      infoMessages.some(
+        (message) =>
+          message.startsWith(
+            "[dispatch] Maintainer takeover merged and released:",
+          ) && message.includes("hasGateBlock=true"),
+      ),
+    ).toBe(true);
+    expect(
+      spyMessages(warnSpy).some((message) =>
+        message.includes("aif-gate-result without REPO_PULSE"),
+      ),
+    ).toBe(false);
+    expectLogsClean([...infoMessages, ...spyMessages(warnSpy)], [
+      "test-only",
+      "REPO PULSE — MAINTAINER TAKEOVER STAGE",
+      "REPO PULSE — PR REVIEW STAGE",
+    ]);
+  });
+
+  it("warns when a review gate block has no matching REPO_PULSE_VERDICT", async () => {
+    begin();
+    installFetch(fixture());
+    const { h, idle } = await setupHost({ takeover: true });
+    host = h;
+    const infoSpy = vi.spyOn(h.bb.log, "info");
+    const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", gateResultText("Ревью завершено без маркера"));
+
+    expect((await pr(h)).status).toBe("awaiting_decision");
+    expect(
+      spyMessages(infoSpy).some(
+        (message) =>
+          message.startsWith("[dispatch] PR review finished:") &&
+          message.includes("verdict=unparsed") &&
+          message.includes("hasGateBlock=true"),
+      ),
+    ).toBe(true);
+    expect(
+      spyMessages(warnSpy).some(
+        (message) =>
+          message.startsWith(
+            "[dispatch] PR review had aif-gate-result without REPO_PULSE_VERDICT:",
+          ) && message.includes("sha=sha_a"),
+      ),
+    ).toBe(true);
+    expectLogsClean([...spyMessages(infoSpy), ...spyMessages(warnSpy)], [
+      "test-only",
+      "REPO PULSE — PR REVIEW STAGE",
+    ]);
+  });
+
+  it("warns when a takeover gate block has no matching REPO_PULSE_RESULT", async () => {
+    begin();
+    installFetch(
+      fixture({
+        checks: [
+          { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+          { name: "test (windows)", status: "completed", conclusion: "failure" },
+          { name: "test (macos)", status: "completed", conclusion: "success" },
+        ],
+      }),
+    );
+    const { h, idle } = await setupHost({ takeover: true });
+    host = h;
+    const infoSpy = vi.spyOn(h.bb.log, "info");
+    const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)[0]).toContain("REPO PULSE — MAINTAINER TAKEOVER STAGE");
+    await idle("thr_1", gateResultText("Не удалось завершить без маркера"));
+
+    const current = await pr(h);
+    expect(current.status).toBe("awaiting_decision");
+    expect(current.riskReasons).toContain("takeoverBlocked");
+    const warnMessages = spyMessages(warnSpy);
+    expect(
+      warnMessages.some(
+        (message) =>
+          message.startsWith("[dispatch] Maintainer takeover unfinished:") &&
+          message.includes("hasGateBlock=true"),
+      ),
+    ).toBe(true);
+    expect(
+      warnMessages.some(
+        (message) =>
+          message.startsWith(
+            "[dispatch] maintainer_takeover had aif-gate-result without REPO_PULSE_RESULT:",
+          ) && message.includes("sha=sha_a"),
+      ),
+    ).toBe(true);
+    expectLogsClean([...spyMessages(infoSpy), ...warnMessages], [
+      "test-only",
+      "REPO PULSE — MAINTAINER TAKEOVER STAGE",
+    ]);
   });
 
   it("fixes blocking findings itself and never sends them back to the author", async () => {
@@ -573,19 +730,35 @@ describe("Parked PRs, discussions and issue autopilot", () => {
     ).toBeUndefined();
   });
 
-  it("drives a new issue through the autopilot and closes it on success", async () => {
+  it("drives a new issue through the autopilot and reconciles completion before a trailing gate block", async () => {
     begin();
     installFetch(fixture({ open: false, issues: [issue] }));
     const { h, idle } = await setupHost({ autoIssues: true });
     host = h;
+    const infoSpy = vi.spyOn(h.bb.log, "info");
+    const warnSpy = vi.spyOn(h.bb.log, "warn");
 
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(1);
-    expect(prompts(h)[0]).toContain("REPO PULSE — ISSUE AUTOPILOT STAGE");
-    expect(prompts(h)[0]).toContain("Fixes #<number>");
-    expect(prompts(h)[0]).not.toContain("AUTOMATIC MODE: Only investigate");
-    expect(prompts(h)[0]).toContain("this message IS the owner's explicit stage 2 decision");
-    expect(prompts(h)[0]).toContain("reuse an existing open PR for the same issue");
+    const autopilotPrompt = prompts(h)[0];
+    expect(autopilotPrompt).toContain("REPO PULSE — ISSUE AUTOPILOT STAGE");
+    expect(autopilotPrompt).toContain("Fixes #<number>");
+    expect(autopilotPrompt).not.toContain("AUTOMATIC MODE: Only investigate");
+    expect(autopilotPrompt).toContain("this message IS the owner's explicit stage 2 decision");
+    expect(autopilotPrompt).toContain("reuse an existing open PR for the same issue");
+    expect(autopilotPrompt).toContain(
+      "test-bench https://github.com/owner/repo.git <pr-head-sha> --json",
+    );
+    expect(autopilotPrompt).toContain("infrastructure-versus-defect distinction");
+    expect(autopilotPrompt).toContain(
+      "infrastructure/transport/clone/checkout/Filename too long failures",
+    );
+    expect(autopilotPrompt).toContain(MAINTAINER_CONTRACT_HEADER);
+    expect(autopilotPrompt).not.toContain(STAGE_ONE_HEADER);
+    expect(autopilotPrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+    expect(autopilotPrompt).not.toContain(STAGE_TWO_HEADER);
+    expect(autopilotPrompt).toContain(GATE_ORDERING_RULE);
+    expect(autopilotPrompt).toContain("with nothing after the gate fence");
     const issueItem = async () =>
       (await items(h)).find((entry) => entry.kind === "issue")!;
     expect(await issueItem()).toMatchObject({
@@ -593,8 +766,29 @@ describe("Parked PRs, discussions and issue autopilot", () => {
       decision: "implement",
     });
 
-    await idle("thr_1", "Исправлено и выпущено\nREPO_PULSE_RESULT: done");
+    await idle(
+      "thr_1",
+      gateResultText("Исправлено и выпущено\nREPO_PULSE_RESULT: done"),
+    );
     expect((await issueItem()).status).toBe("done");
+    expect(
+      spyMessages(infoSpy).some(
+        (message) =>
+          message.startsWith("[dispatch] Thread idle reconciled:") &&
+          message.includes("thread=thr_1") &&
+          message.includes("result=done") &&
+          message.includes("hasGateBlock=true"),
+      ),
+    ).toBe(true);
+    expect(
+      spyMessages(warnSpy).some((message) =>
+        message.includes("aif-gate-result without REPO_PULSE_RESULT"),
+      ),
+    ).toBe(false);
+    expectLogsClean([...spyMessages(infoSpy), ...spyMessages(warnSpy)], [
+      "test-only",
+      "REPO PULSE — ISSUE AUTOPILOT STAGE",
+    ]);
   });
 
   it("leaves owner-level issues waiting for a decision", async () => {
@@ -656,6 +850,11 @@ describe("Default-branch failures", () => {
     expect(prompts(h)[0]).toContain("REPO PULSE — MAIN BRANCH FIX STAGE");
     expect(prompts(h)[0]).toContain("repo-pulse/fix-main-main_a");
     expect(prompts(h)[0]).toContain("never push to the default branch");
+    expect(prompts(h)[0]).toContain(MAINTAINER_CONTRACT_HEADER);
+    expect(prompts(h)[0]).not.toContain(STAGE_ONE_HEADER);
+    expect(prompts(h)[0]).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+    expect(prompts(h)[0]).not.toContain(STAGE_TWO_HEADER);
+    expect(prompts(h)[0]).toContain(GATE_ORDERING_RULE);
     expect(calls(h, "threads.spawn")[0].title).toBe(
       "Repo Pulse CI fix: owner/repo main_a",
     );

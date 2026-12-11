@@ -45,3 +45,21 @@ export const DEFAULT_CONTRACT = TWO_STAGE_CONTRACT_V1.replace(
   PREVIOUS_CONTRACT,
   MAINTAINER_CONTRACT_V2,
 );
+
+export const STAGE2_CONTRACT_HEADER =
+  "## Контракт этапа 2 — действует ТОЛЬКО после решения владельца";
+export const TWO_STAGE_PREAMBLE_HEADER = "## Двухэтапная работа Repo Pulse";
+
+export function stripTwoStagePreamble(prompt: string): string {
+  const normalized = prompt.trimStart();
+  if (!normalized.startsWith(TWO_STAGE_PREAMBLE_HEADER)) return prompt;
+  const stage2Index = normalized.indexOf(STAGE2_CONTRACT_HEADER);
+  if (stage2Index === -1) return prompt;
+  return normalized
+    .slice(stage2Index + STAGE2_CONTRACT_HEADER.length)
+    .trimStart();
+}
+
+export function isShippedTwoStagePrompt(prompt: string): boolean {
+  return stripTwoStagePreamble(prompt) !== prompt;
+}

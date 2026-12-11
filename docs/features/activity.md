@@ -68,7 +68,6 @@ The toolbar launches `batch` unless busy or dry mode is enabled, calls `refresh`
 
 Old scalar rate metadata is not relabeled as core resource data during migration (`src/modules/activity/server/repositories/item-repository.ts`). If marketplace source mapping is ambiguous, the route cannot safely infer a target repository (`src/modules/activity/models/item.ts`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Plugin API and commands](../api.md)

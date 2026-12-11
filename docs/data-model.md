@@ -107,7 +107,6 @@ Purpose: retain repositories identified as archived so they can be excluded from
 
 The code shown loads and updates KV records but defines no scheduled deletion or retention cleanup for items, cache entries, rate records, or archived repo keys (`src/modules/activity/server/repositories/item-repository.ts`, `src/modules/activity/server/services/poll-service.ts`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Architecture](architecture.md)

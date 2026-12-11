@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { bindingSchema } from "../../placement/index";
 import { DEFAULT_CONTRACT } from "../../../contracts/agent-contract";
+import { reviewStrategySchema } from "../../../contracts/review-contract";
 import { scheduleSchema } from "../../schedule/index";
 
 export const prAutomationSchema = z.object({
@@ -17,6 +18,7 @@ export const prAutomationSchema = z.object({
   autoFixMainFailures: z.boolean().default(true),
   maintainerTakeover: z.boolean().default(true),
   autoIssues: z.boolean().default(true),
+  reviewStrategy: reviewStrategySchema.default("closure_first"),
   maxReviewRounds: z.number().int().min(1).max(20).default(3),
   trustedAuthors: z.array(z.string().trim().min(1)).max(100).default([]),
   maxAutoMergeChangedLines: z.number().int().min(1).max(10000).default(300),

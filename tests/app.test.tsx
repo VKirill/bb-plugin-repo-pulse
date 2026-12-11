@@ -452,7 +452,98 @@ it("renders PR automation settings and saves updated values", async () => {
       trustedAuthors: ["alice", "bob"],
       maxAutoMergeChangedLines: 123,
       protectedPaths: [".github/workflows/", "custom/secret.txt"],
+      reviewStrategy: "closure_first",
     });
+  } finally {
+    slot.lifecycle.unmount();
+    document.documentElement.lang = "en";
+  }
+});
+
+it("renders review strategy label and PR structured findings pills for open and resolved blockers", async () => {
+  document.documentElement.lang = "ru-RU";
+  const app = await loadPluginApp(() => import("../app"));
+  const slot = renderSlot(
+    app.navPanels[0],
+    { subPath: "" },
+    {
+      rpc: {
+        list: () => ({
+          items: [
+            {
+              id: "pr-open",
+              repo: "VKirill/plugin",
+              kind: "pr",
+              number: 11,
+              author: "alice",
+              title: "Open findings PR",
+              url: "https://github.com/VKirill/plugin/pull/11",
+              updated: "2026-12-11T10:00:00Z",
+              fingerprint: "fp-open",
+              closed: false,
+              status: "waiting",
+              reviewVerdict: "request_changes",
+              reviewFindings: [
+                {
+                  id: "aaa111bbb222",
+                  source: "code",
+                  text: "Fix null check",
+                  status: "open",
+                },
+                {
+                  id: "ccc333ddd444",
+                  source: "security",
+                  text: "Validate path",
+                  status: "resolved",
+                },
+              ],
+            },
+            {
+              id: "pr-closed",
+              repo: "VKirill/plugin",
+              kind: "pr",
+              number: 12,
+              author: "bob",
+              title: "Closed findings PR",
+              url: "https://github.com/VKirill/plugin/pull/12",
+              updated: "2026-12-11T10:05:00Z",
+              fingerprint: "fp-closed",
+              closed: false,
+              status: "new",
+              reviewVerdict: "approve_auto",
+              reviewFindings: [
+                {
+                  id: "eee555fff666",
+                  source: "code",
+                  text: "Fixed",
+                  status: "resolved",
+                },
+                {
+                  id: "777888999000",
+                  source: "security",
+                  text: "Fixed",
+                  status: "resolved",
+                },
+              ],
+            },
+          ],
+          count: 1,
+          lastCheck: null,
+          errors: [],
+          authenticated: true,
+          remaining: 100,
+        }),
+        config: () => configSchema.parse({}),
+        routes: () => ({ sections: [], routes: [] }),
+      },
+    },
+  );
+  try {
+    fireEvent.click(await slot.findByRole("button", { name: ru.all }));
+    await slot.findByText("Открыто блокеров: 1");
+    await slot.findByText("Все блокеры закрыты (2)");
+    fireEvent.click(slot.getByRole("button", { name: ru.settings }));
+    await slot.findByLabelText(ru.reviewStrategy);
   } finally {
     slot.lifecycle.unmount();
     document.documentElement.lang = "en";

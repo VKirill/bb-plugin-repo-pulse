@@ -2,7 +2,7 @@
 title: Architecture
 type: architecture
 created: 2026-10-18
-updated: 2026-12-02
+updated: 2026-12-04
 status: active
 confidence: high
 tags: [architecture, bb-plugin, runtime, structured-modules]
@@ -13,9 +13,13 @@ sources:
   - host.ts
   - src/contracts/rpc.ts
   - src/contracts/host.ts
+  - src/contracts/agent-contract.ts
   - src/modules/activity/server/services/poll-service.ts
   - src/modules/dispatch/server/services/dispatch-service.ts
   - src/modules/placement/server/services/placement-service.ts
+  - src/modules/review/models/aif-prompts.ts
+  - src/modules/review/models/marker-parser.ts
+  - src/modules/review/models/pr-prompts.ts
   - src/modules/settings/models/config.ts
 ---
 # Architecture
@@ -75,14 +79,14 @@ Dependencies point downward: `handlers -> services -> repositories -> models`. A
 
 | Path | Responsibility |
 | --- | --- |
-| `src/contracts/` | Zod RPC contract, host contract, and default agent prompt contract shared across runtimes. |
+| `src/contracts/` | Zod RPC contract, host contract, and default agent prompt contract plus pure two-stage preamble normalization (`stripTwoStagePreamble`) shared across runtimes. |
 | `src/shared/` | Cross-module helpers: EN/RU dictionaries, locale/chrome localization, serial queue. |
 | `src/modules/activity/` | Canonical item schema/state helpers, GitHub polling/enrichment, `Github` transport, item/cache/rate-limit KV repository. |
 | `src/modules/checks/` | Pure CI and PR check classifiers, maintainer-gate rules, required-check summaries, ANSI stripping, token redaction, bounded log excerpts, failed-check evidence collection. |
-| `src/modules/dispatch/` | RPC/CLI/agent-tool handlers, thread lifecycle handling, manual analysis dispatch, owner decisions, PR automation phases. |
+| `src/modules/dispatch/` | RPC/CLI/agent-tool handlers, thread lifecycle handling, manual analysis dispatch, owner decisions, PR automation phases, and structured `[dispatch]` logging. |
 | `src/modules/placement/` | Exact section matching, host checkout handlers, Project Folders RPC client, PR group creation/placement/lineage, repository-section UI. |
 | `src/modules/policy/` | Deterministic Green-Lane/Yellow-Lane risk evaluation plus review/failure-feedback automation gates. |
-| `src/modules/review/` | Analysis/decision prompts, PR review/failure/merge prompts, owner-decision/result/verdict parsers. |
+| `src/modules/review/` | Pure AI Factory stage prompt fragments (`aif-prompts.ts`), fence-aware last-match marker parsers (`marker-parser.ts`), analysis/decision and PR lifecycle prompts (`pr-prompts.ts`). |
 | `src/modules/schedule/` | Pure zoned schedule model and next-check calculation. |
 | `src/modules/settings/` | Config schema/defaults, config persistence, plugin secret and Env Catalog token resolution. |
 
@@ -164,7 +168,7 @@ flowchart TD
   L -- pass or disabled --> M[gh pr merge --squash --auto --match-head-commit]
 ```
 
-The server does not merge or post directly. It dispatches constrained agent prompts, records `pr-run:<threadId>` while a phase is active, parses exact result/verdict markers when the thread becomes idle, and updates item state. `lastFeedbackSha` prevents duplicate feedback for the same head SHA; `lastReviewedSha` prevents repeated review of the same head SHA.
+The server does not merge or post directly. It dispatches constrained agent prompts wired to the repository's AI Factory skill cycle (with the shipped Stage-1 analysis-only preamble stripped for automated stages, absolute checkout context paths for `/tmp` worktrees, tracked-only cleanliness checks, and fork-safe `test-bench` guidance), records `pr-run:<threadId>` while a phase is active, parses fence-stripped last-match result/verdict markers (compatible with trailing fenced `aif-gate-result` JSON blocks) when the thread becomes idle, logs `[dispatch]` checkpoints, and updates item state. `lastFeedbackSha` prevents duplicate feedback for the same head SHA; `lastReviewedSha` prevents repeated review of the same head SHA.
 
 ## KV State
 
@@ -197,7 +201,6 @@ Raw job logs and tokens are not persisted. Failure excerpts are generated on dem
 
 GitHub credentials are read from the plugin secret setting, with Env Catalog `GH_TOKEN` as fallback; tokens are used only server-side. The app localizes user-facing strings through the shared EN/RU dictionaries. For API operations see [API](api.md); for stored item fields see [Data model](data-model.md); for workflow details see [Agent dispatch](features/agent-dispatch.md), [Repository placement](features/repository-placement.md), and [Settings and interface](features/settings-and-interface.md).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Repo Pulse Overview](overview.md)

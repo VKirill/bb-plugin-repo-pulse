@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  reviewFindingSchema,
+  reviewStrategySchema,
+} from "../../../contracts/review-contract";
 import type { Config } from "../../settings/index";
 
 export const itemSchema = z.object({
@@ -51,6 +55,8 @@ export const itemSchema = z.object({
   reviewVerdict: z
     .enum(["approve_auto", "request_changes", "needs_owner"])
     .optional(),
+  reviewStrategy: reviewStrategySchema.optional(),
+  reviewFindings: z.array(reviewFindingSchema).optional(),
   prGroupId: z.string().optional(),
   mergedAt: z.string().optional(),
   mergeCommitSha: z.string().optional(),
@@ -124,6 +130,12 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
       : {}),
     ...(previous.lastTakeoverSha !== undefined
       ? { lastTakeoverSha: previous.lastTakeoverSha }
+      : {}),
+    ...(previous.reviewFindings !== undefined
+      ? { reviewFindings: previous.reviewFindings }
+      : {}),
+    ...(previous.reviewStrategy !== undefined
+      ? { reviewStrategy: previous.reviewStrategy }
       : {}),
     ...(mergedAt !== undefined ? { mergedAt } : {}),
     ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),

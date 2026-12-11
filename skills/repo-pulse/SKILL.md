@@ -24,7 +24,15 @@ bb repo-pulse decide '<item-id>' reject 'owner reason'
 
 Implementation follows the approved scope: code, appropriate tests/build/live checks, version/tag/GitHub Release, marketplace when needed, original delivery method to the hub, English reply thanking and @mentioning contributors, and closure. Decline posts a polite reason and thanks, then closes the selected request without code changes. Our own marketplace submissions are corrected/replied to, not automatically closed on behalf of their maintainers. Keep internal paths, machines, threads and secrets out of public replies.
 
-After stage 2 is actually complete, finish the Russian report with an exact final line `REPO_PULSE_RESULT: done` or `REPO_PULSE_RESULT: rejected`. Do not use a completion marker when blocked or still needing a decision. Analysis does not use those markers. The plugin keeps unfinished work waiting for the owner. States: New → Analysis → Waiting for your decision → Implementing → Done / Declined.
+After stage 2 is actually complete, finish the Russian report with an exact standalone line `REPO_PULSE_RESULT: done` or `REPO_PULSE_RESULT: rejected` — placed immediately **before** the final fenced `aif-gate-result` JSON block when an AI Factory gate skill ran (nothing after the gate fence), or as the final line when no gate ran. Do not use a completion marker when blocked or still needing a decision, and never emit `aif_chat_status` preview directives in Repo Pulse stages. Analysis does not use those markers. The plugin keeps unfinished work waiting for the owner. States: New → Analysis → Waiting for your decision → Implementing → Done / Declined.
+
+## AI Factory skill cycle & worktree safety
+
+Every Repo Pulse stage loads project context (`${checkout}/.ai-factory/*`, `${checkout}/.ai-factory/skill-context/*`) and AI Factory skills (`${checkout}/.claude/skills/aif-*/SKILL.md`) by absolute checkout path so isolated `/tmp` worktrees stay aligned with project rules:
+
+- **Read-only stages (`analysis`, `review`):** apply `/aif-review` and `/aif-security-checklist`. Read-only `bb plugin run aif-chat spawn-checker --role review` is allowed when configured and given the target path, pinned `headSha`, and `${checkout}` context paths.
+- **Implementation stages (`decision_implement`, `maintainer_takeover`, `main_fix`, `issue_autopilot`):** apply `/aif-fix` (regression-first) or `/aif-plan` → `/aif-implement`, run mandatory pre-push `/aif-verify` + `/aif-security-checklist` (and `/aif-review` on maintainer commits), and follow `/aif-commit`. Never run `aif-chat spawn-worker` or `bring-back` inside `/tmp` worktrees (they target `${checkout}`).
+- **Merge & release stages (`green_lane_merge`, `post_merge_release`):** check tracked cleanliness with `git status --porcelain --untracked-files=no`, resolve fork PR head repo/ref via `gh pr view` before running 3-OS `test-bench`, and classify transport/clone/path-limit errors as infrastructure blockers rather than PR code defects.
 
 ## Explicit tracking and configuration
 

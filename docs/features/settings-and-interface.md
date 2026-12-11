@@ -121,7 +121,6 @@ The check pill reflects the latest summarized head-check state. The lane and ver
 
 BB manifest name and description are not localized by the SDK; the plugin localizes its own navigation and plugin-list labels through a content script. The PR group readiness pill does not create the group by itself, and changing the group name affects future lookups rather than renaming existing groups.
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Architecture](../architecture.md)

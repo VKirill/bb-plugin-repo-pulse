@@ -49,7 +49,6 @@ Invalid timezone or time fails schema validation; if no matching instant is foun
 
 The SDK cron is server-local; the plugin applies its own timezone due-time check and does not use cron as the schedule itself (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Architecture](../architecture.md)

@@ -400,6 +400,33 @@ function Settings({
           />
         </div>
         <div>
+          <Label htmlFor="rp-review-strategy">{t.reviewStrategy}</Label>
+          <Select
+            value={config.prAutomation.reviewStrategy}
+            onValueChange={(value) =>
+              changePrAutomation(
+                "reviewStrategy",
+                value as Config["prAutomation"]["reviewStrategy"],
+              )
+            }
+          >
+            <SelectTrigger id="rp-review-strategy">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="closure_first">
+                {t.reviewStrategyClosureFirst}
+              </SelectItem>
+              <SelectItem value="search_then_close">
+                {t.reviewStrategySearchThenClose}
+              </SelectItem>
+              <SelectItem value="full_re_review">
+                {t.reviewStrategyFullReReview}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <div>
           <Label htmlFor="rp-max-review-rounds">{t.maxReviewRounds}</Label>
           <Input
             id="rp-max-review-rounds"
@@ -689,6 +716,30 @@ function Page() {
                                   {t[reviewVerdictPills[item.reviewVerdict].key]}
                                 </span>
                               )}
+                              {item.kind === "pr" &&
+                                item.reviewFindings &&
+                                item.reviewFindings.length > 0 && (() => {
+                                  const openCount = item.reviewFindings.filter(
+                                    (finding) => finding.status === "open",
+                                  ).length;
+                                  const resolvedCount =
+                                    item.reviewFindings.length - openCount;
+                                  return openCount > 0 ? (
+                                    <span className="rp-pill rp-pill-warning">
+                                      {t.openFindingsCount.replace(
+                                        "{count}",
+                                        String(openCount),
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <span className="rp-pill rp-pill-success">
+                                      {t.allFindingsResolved.replace(
+                                        "{count}",
+                                        String(resolvedCount),
+                                      )}
+                                    </span>
+                                  );
+                                })()}
                             </div>
                             {item.ignored && (
                               <span className="rp-pill rp-pill-muted">

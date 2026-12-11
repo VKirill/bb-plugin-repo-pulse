@@ -6,7 +6,7 @@ status: active
 
 # Documentation index
 
-Built by Lane Pilot from page frontmatter.
+Generated from page frontmatter.
 
 | Page | Type | Status | Updated |
 |---|---|---|---|

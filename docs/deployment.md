@@ -42,7 +42,6 @@ Use BB's plugin manager to restore the previous installed plugin version. The re
 - If tests fail, run `npm test`; Vitest config is in `vitest.config.ts`.
 - If the plugin cannot access GitHub, configure the secret `githubToken` or an Env Catalog `GH_TOKEN` value (`src/contracts/rpc.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Repo Pulse Overview](overview.md)

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeThreadResponse,
@@ -149,7 +149,12 @@ function installGithubFetch(fixture: PrFixture) {
   return requests;
 }
 
-async function setupAutomationHost() {
+async function setupAutomationHost(
+  options: {
+    prompt?: string;
+    prAutomation?: Record<string, unknown>;
+  } = {},
+) {
   const sections: Section[] = [
     { ...parent },
     { ...folder },
@@ -214,8 +219,12 @@ async function setupAutomationHost() {
       repositories: ["owner/repo"],
       checkouts: { "owner/repo": "/work/repo" },
       marketplace: false,
+      ...(options.prompt ? { prompt: options.prompt } : {}),
       // These suites cover the owner-decision path with takeover disabled.
-      prAutomation: { maintainerTakeover: false },
+      prAutomation: {
+        maintainerTakeover: false,
+        ...(options.prAutomation ?? {}),
+      },
     }),
   );
   (h as any).markThreadIdle = (threadId: string) =>
@@ -243,6 +252,25 @@ async function emitIdle(h: FakePluginHost, text: string) {
     lastAssistantText: text,
   });
 }
+
+const STAGE_ONE_HEADER = "## Двухэтапная работа Repo Pulse";
+const STAGE_ONE_ANALYSIS_RULE = "По умолчанию выполняй только этап 1 — Анализ";
+const STAGE_TWO_HEADER = "## Контракт этапа 2";
+const MAINTAINER_CONTRACT_HEADER = "## Поручение сопровождающему BB-плагина";
+const GATE_ORDERING_RULE =
+  "immediately before that final aif-gate-result fenced JSON block";
+const gateResultText = (text: string) =>
+  `${text}\n\`\`\`aif-gate-result\n{"status":"pass","blocking":false}\n\`\`\``;
+const spyMessages = (spy: { mock: { calls: unknown[][] } }) =>
+  spy.mock.calls.map((args) => String(args[0]));
+const expectLogsClean = (messages: string[], forbidden: string[]) => {
+  for (const message of messages)
+    for (const needle of forbidden) expect(message).not.toContain(needle);
+};
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("PR automation lifecycle", () => {
   it("fetches bounded failing-check logs, sends feedback, and dedupes the same head SHA", async () => {
@@ -274,6 +302,10 @@ describe("PR automation lifecycle", () => {
       expect(spawnInputs(h)).toHaveLength(1);
       const prompt = JSON.stringify(spawnInputs(h)[0]);
       expect(prompt).toContain("REPO PULSE — PR FAILURE FEEDBACK STAGE");
+      expect(prompt).toContain(MAINTAINER_CONTRACT_HEADER);
+      expect(prompt).not.toContain(STAGE_ONE_HEADER);
+      expect(prompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+      expect(prompt).not.toContain(STAGE_TWO_HEADER);
       expect(prompt).toContain("test (windows)");
       expect(prompt).toContain("windows assertion failed");
       expect(prompt).toContain("[redacted-token]");
@@ -336,13 +368,32 @@ describe("PR automation lifecycle", () => {
     try {
       installGithubFetch(greenFixture());
       h = await setupAutomationHost();
+      const infoSpy = vi.spyOn(h.bb.log, "info");
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
 
       await h.harness.behavior.callRpc("refresh", null);
       expect(spawnInputs(h)).toHaveLength(1);
-      const reviewPrompt = JSON.stringify(spawnInputs(h)[0]);
+      const reviewPrompt = String(spawnInputs(h)[0].prompt);
       expect(reviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
       expect(reviewPrompt).toContain("/aif-review");
       expect(reviewPrompt).toContain("/aif-security-checklist");
+      expect(reviewPrompt).toContain(MAINTAINER_CONTRACT_HEADER);
+      expect(reviewPrompt).not.toContain(STAGE_ONE_HEADER);
+      expect(reviewPrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+      expect(reviewPrompt).not.toContain(STAGE_TWO_HEADER);
+      expect(reviewPrompt).toContain(GATE_ORDERING_RULE);
+      expect(reviewPrompt).toContain("with nothing after the gate fence");
+      const dispatchAfterReview = spyMessages(infoSpy).filter((message) =>
+        message.includes("Phase dispatched"),
+      );
+      expect(
+        dispatchAfterReview.some(
+          (message) =>
+            message.startsWith("[dispatch]") &&
+            message.includes("phase=review") &&
+            message.includes("contract=default"),
+        ),
+      ).toBe(true);
       expect(rpcInputs(h, "thread_place")).toContainEqual({
         threadId: "thr_root",
         projectId: "project",
@@ -352,12 +403,32 @@ describe("PR automation lifecycle", () => {
       await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
       expect(spawnInputs(h)).toHaveLength(1);
       expect(sendInputs(h)).toHaveLength(1);
-      const mergePrompt = JSON.stringify(sendInputs(h)[0]);
+      const mergePrompt = String(sendInputs(h)[0].input[0].text);
       expect(mergePrompt).toContain("REPO PULSE — GREEN-LANE MERGE STAGE");
-      expect(mergePrompt).toContain("test-bench");
+      expect(mergePrompt).toContain(
+        "test-bench https://github.com/owner/repo.git sha_green_1 --json",
+      );
+      expect(mergePrompt).toContain(
+        "First inspect gh pr view 7 --repo owner/repo --json isCrossRepository,headRepositoryOwner,headRepository,headRefName,headRefOid",
+      );
+      expect(mergePrompt).toContain(
+        "Pass the actual repository URL that holds the verified <final-head-sha>",
+      );
+      expect(mergePrompt).toContain("single-branch local mirror");
+      expect(mergePrompt).toContain(
+        "post author feedback_sent ONLY for PR code/build/test/bundle/startup failures",
+      );
+      expect(mergePrompt).toContain(
+        "infrastructure/transport/clone/checkout/Filename too long failures",
+      );
       expect(mergePrompt).toContain(
         "gh pr merge 7 --repo owner/repo --squash --auto --match-head-commit sha_green_1",
       );
+      expect(mergePrompt).toContain(MAINTAINER_CONTRACT_HEADER);
+      expect(mergePrompt).not.toContain(STAGE_ONE_HEADER);
+      expect(mergePrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+      expect(mergePrompt).not.toContain(STAGE_TWO_HEADER);
+      expect(mergePrompt).toContain(GATE_ORDERING_RULE);
       expect(sendInputs(h)[0].threadId).toBe("thr_root");
 
       await emitIdle(h, "Слито\nREPO_PULSE_RESULT: done");
@@ -367,6 +438,103 @@ describe("PR automation lifecycle", () => {
         reviewVerdict: "approve_auto",
         lastReviewedSha: "sha_green_1",
       });
+      const logMessages = [
+        ...spyMessages(infoSpy),
+        ...spyMessages(warnSpy),
+      ];
+      expect(
+        logMessages.some(
+          (message) =>
+            message.startsWith("[dispatch] PR review finished:") &&
+            message.includes("verdict=approve_auto") &&
+            message.includes("lane=green_lane") &&
+            message.includes("hasGateBlock=false"),
+        ),
+      ).toBe(true);
+      expect(
+        logMessages.some(
+          (message) =>
+            message.startsWith("[dispatch] Green-lane merge finished:") &&
+            message.includes("hasGateBlock=false"),
+        ),
+      ).toBe(true);
+      expectLogsClean(logMessages, [
+        "test-only",
+        "REPO PULSE — PR REVIEW STAGE",
+        "REPO PULSE — GREEN-LANE MERGE STAGE",
+      ]);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("logs contract=custom, keeps custom owner instructions, and accepts a review verdict before the final gate block", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(greenFixture());
+      h = await setupAutomationHost({
+        prompt:
+          "CUSTOM OWNER CONTRACT for {{repo}}: preserve this exact owner instruction.",
+      });
+      const infoSpy = vi.spyOn(h.bb.log, "info");
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      const reviewPrompt = String(spawnInputs(h)[0].prompt);
+      expect(reviewPrompt).toContain(
+        "CUSTOM OWNER CONTRACT for owner/repo: preserve this exact owner instruction.",
+      );
+      expect(reviewPrompt).not.toContain(STAGE_ONE_HEADER);
+      expect(reviewPrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+      expect(reviewPrompt).not.toContain(STAGE_TWO_HEADER);
+
+      await emitIdle(
+        h,
+        gateResultText("Ревью чистое\nREPO_PULSE_VERDICT: approve_auto"),
+      );
+      expect(sendInputs(h)).toHaveLength(1);
+      const mergePrompt = String(sendInputs(h)[0].input[0].text);
+      expect(mergePrompt).toContain(
+        "CUSTOM OWNER CONTRACT for owner/repo: preserve this exact owner instruction.",
+      );
+      expect(mergePrompt).not.toContain(STAGE_ONE_HEADER);
+      expect(mergePrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+      expect(mergePrompt).not.toContain(STAGE_TWO_HEADER);
+
+      const infoMessages = spyMessages(infoSpy);
+      const phaseLogs = infoMessages.filter((message) =>
+        message.includes("Phase dispatched"),
+      );
+      for (const phase of ["review", "green_lane_merge"])
+        expect(
+          phaseLogs.some(
+            (message) =>
+              message.startsWith("[dispatch]") &&
+              message.includes(`phase=${phase}`) &&
+              message.includes("contract=custom"),
+          ),
+        ).toBe(true);
+      expect(
+        infoMessages.some(
+          (message) =>
+            message.startsWith("[dispatch] PR review finished:") &&
+            message.includes("verdict=approve_auto") &&
+            message.includes("hasGateBlock=true"),
+        ),
+      ).toBe(true);
+      expect(
+        spyMessages(warnSpy).some((message) =>
+          message.includes("aif-gate-result without REPO_PULSE_VERDICT"),
+        ),
+      ).toBe(false);
+      expectLogsClean([...infoMessages, ...spyMessages(warnSpy)], [
+        "test-only",
+        "CUSTOM OWNER CONTRACT",
+        "REPO PULSE — PR REVIEW STAGE",
+      ]);
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
@@ -576,6 +744,10 @@ describe("PR automation lifecycle", () => {
       expect(spawnInputs(h)).toHaveLength(1);
       const prompt = JSON.stringify(spawnInputs(h)[0]);
       expect(prompt).toContain("REPO PULSE — PR FAILURE FEEDBACK STAGE");
+      expect(prompt).toContain(MAINTAINER_CONTRACT_HEADER);
+      expect(prompt).not.toContain(STAGE_ONE_HEADER);
+      expect(prompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+      expect(prompt).not.toContain(STAGE_TWO_HEADER);
       expect(prompt).toContain("test (windows)");
       expect(
         warnSpy.mock.calls.some((args) =>
@@ -715,6 +887,69 @@ describe("PR automation lifecycle", () => {
     }
   });
 
+  it("reconciles a manual implementation thread and warns when its gate block lacks REPO_PULSE_RESULT", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(greenFixture({ author: "external-contributor" }));
+      h = await setupAutomationHost({
+        prAutomation: { enabled: false, maintainerTakeover: false },
+      });
+      const infoSpy = vi.spyOn(h.bb.log, "info");
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(0);
+      await h.harness.behavior.callRpc("run", { id: "owner/repo:pr:101" });
+      expect(spawnInputs(h)).toHaveLength(1);
+      expect((await item(h)).status).toBe("analysis");
+
+      await emitIdle(h, "Анализ готов, жду решения владельца");
+      expect((await item(h)).status).toBe("awaiting_decision");
+      await h.harness.behavior.callRpc("decide", {
+        id: "owner/repo:pr:101",
+        decision: "implement",
+        note: "Заверши сам",
+      });
+      expect(sendInputs(h)).toHaveLength(1);
+      expect((await item(h)).status).toBe("implementing");
+
+      await emitIdle(
+        h,
+        gateResultText("Работа остановлена перед финальным маркером"),
+      );
+      expect((await item(h)).status).toBe("awaiting_decision");
+      const infoMessages = spyMessages(infoSpy);
+      expect(
+        infoMessages.some(
+          (message) =>
+            message.startsWith("[dispatch] Thread idle reconciled:") &&
+            message.includes("thread=thr_root") &&
+            message.includes("result=none") &&
+            message.includes("hasGateBlock=true"),
+        ),
+      ).toBe(true);
+      expect(
+        spyMessages(warnSpy).some(
+          (message) =>
+            message.startsWith(
+              "[dispatch] Implementing thread had aif-gate-result without REPO_PULSE_RESULT:",
+            ) &&
+            message.includes("thread=thr_root") &&
+            message.includes("items=1"),
+        ),
+      ).toBe(true);
+      expectLogsClean([...infoMessages, ...spyMessages(warnSpy)], [
+        "test-only",
+        "OWNER DECISION — STAGE 2: IMPLEMENT",
+        "REPO PULSE — STAGE 1: ANALYSIS ONLY",
+      ]);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
   it("automatically dispatches post-merge release when a tracked PR is merged externally and dedupes by mergeCommitSha", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
@@ -737,11 +972,20 @@ describe("PR automation lifecycle", () => {
       await h.harness.behavior.callRpc("refresh", null);
 
       expect(sendInputs(h)).toHaveLength(1);
-      const releasePrompt = JSON.stringify(sendInputs(h)[0]);
+      const releasePrompt = String(sendInputs(h)[0].input[0].text);
       expect(releasePrompt).toContain("REPO PULSE — POST-MERGE RELEASE STAGE");
       expect(releasePrompt).toContain("merge_commit_abc1234");
       expect(releasePrompt).toContain("chore(release): vX.Y.Z");
       expect(releasePrompt).toContain("bb plugin update");
+      expect(releasePrompt).toContain(
+        "Run test-bench https://github.com/owner/repo.git vX.Y.Z --json",
+      );
+      expect(releasePrompt).toContain(MAINTAINER_CONTRACT_HEADER);
+      expect(releasePrompt).not.toContain(STAGE_ONE_HEADER);
+      expect(releasePrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+      expect(releasePrompt).not.toContain(STAGE_TWO_HEADER);
+      expect(releasePrompt).toContain(GATE_ORDERING_RULE);
+      expect(releasePrompt).toContain("with nothing after the gate fence");
       expect((await item(h)).status).toBe("implementing");
 
       await emitIdle(h, "Выпущен релиз v0.2.2\nREPO_PULSE_RESULT: done");

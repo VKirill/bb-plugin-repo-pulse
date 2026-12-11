@@ -44,6 +44,8 @@ import {
   issueAutopilotPrompt,
   completion,
   decisionPrompt,
+  evaluateReviewGate,
+  hasAifGateResultBlock,
   parseReviewVerdict,
   prCompletion,
   prFailureFeedbackPrompt,
@@ -54,6 +56,7 @@ import {
   prReviewPrompt,
   type Decision,
 } from "../../../review/index";
+import { isShippedTwoStagePrompt } from "../../../../contracts/agent-contract";
 import { nextCheck } from "../../../schedule/index";
 import type { Config } from "../../../settings/index";
 
@@ -305,6 +308,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       return;
     }
 
+    const hasGateBlock = hasAifGateResultBlock(assistantText);
     const prRun = await readPrRun(threadId);
     const automationItem = prRun ? deps.items.get(prRun.itemId) : undefined;
     if (prRun && automationItem?.threadId === threadId) {
@@ -319,27 +323,59 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             lastFeedbackSha: prRun.headSha,
           });
           deps.logger?.info?.(
-            `[dispatch] PR failure feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            `[dispatch] PR failure feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
           await put({ ...item, status: "awaiting_decision" });
           deps.logger?.warn?.(
-            `[dispatch] PR failure feedback unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            `[dispatch] PR failure feedback unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
+          if (!result && hasGateBlock)
+            deps.logger?.warn?.(
+              `[dispatch] ${prRun.phase} had aif-gate-result without REPO_PULSE_RESULT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            );
         }
         publish();
         return;
       }
 
       if (prRun.phase === "review") {
-        const verdict = parseReviewVerdict(assistantText);
+        const parsedVerdict = parseReviewVerdict(assistantText);
+        if (!parsedVerdict && hasGateBlock)
+          deps.logger?.warn?.(
+            `[dispatch] PR review had aif-gate-result without REPO_PULSE_VERDICT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
         const config = deps.getConfig();
+        const gate = evaluateReviewGate({
+          text: assistantText,
+          verdict: parsedVerdict,
+          strategy: config.prAutomation.reviewStrategy,
+          round: (item.reviewRounds ?? 0) + 1,
+          maxRounds: config.prAutomation.maxReviewRounds,
+          headSha: prRun.headSha,
+          previousFindings: item.reviewFindings,
+          maintainerTakeover:
+            config.prAutomation.enabled &&
+            config.prAutomation.maintainerTakeover,
+        });
+        const verdict = gate.verdict;
+        const findingFields: Partial<Item> = {
+          reviewStrategy: config.prAutomation.reviewStrategy,
+          ...(gate.findings.length > 0
+            ? { reviewFindings: gate.findings }
+            : {}),
+        };
+        if (gate.reason === "unverifiedPreviousFindings")
+          deps.logger?.warn?.(
+            `[dispatch] PR review omitted previous finding verification: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} open=${gate.openCount}`,
+          );
         if (!item.headSha || item.headSha !== prRun.headSha) {
           deps.logger?.warn?.(
             `[dispatch] Blocked green-lane merge because PR head SHA changed during review: ${item.repo} #${item.number} reviewed=${shortSha(prRun.headSha)} current=${shortSha(item.headSha ?? "unknown")}`,
           );
           await put({
             ...item,
+            ...findingFields,
             lastReviewedSha: prRun.headSha,
             ...(verdict && verdict !== "approve_auto"
               ? { reviewRounds: (item.reviewRounds ?? 0) + 1 }
@@ -364,24 +400,30 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           isMarketplace: false,
           policy: config.prAutomation,
         });
+        const effectiveReasons =
+          gate.reason === "unverifiedPreviousFindings" &&
+          !risk.reasons.includes("unverifiedPreviousFindings")
+            ? [...risk.reasons, "unverifiedPreviousFindings"]
+            : risk.reasons;
         deps.logger?.info?.(
-          `[dispatch] PR review finished: ${item.repo} #${item.number} verdict=${verdict ?? "unparsed"} lane=${risk.lane} reasons=${risk.reasons.join(",") || "none"} sha=${shortSha(prRun.headSha)}`,
+          `[dispatch] PR review finished: ${item.repo} #${item.number} verdict=${verdict ?? "unparsed"} lane=${risk.lane} reasons=${effectiveReasons.join(",") || "none"} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock} parser=${gate.parserMode} strategy=${config.prAutomation.reviewStrategy} mode=${gate.effectiveRoundMode} open=${gate.openCount} resolved=${gate.resolvedCount} new=${gate.newBlockingCount} downgraded=${gate.downgradedToAdvisories}`,
         );
         const baseFields: Partial<Item> = {
+          ...findingFields,
           lastReviewedSha: prRun.headSha,
           ...(verdict && verdict !== "approve_auto"
             ? { reviewRounds: (item.reviewRounds ?? 0) + 1 }
             : {}),
           ...(verdict ? { reviewVerdict: verdict } : {}),
           riskLane: risk.lane,
-          riskReasons: risk.reasons,
+          riskReasons: effectiveReasons,
         };
 
         const takeover = verdict
           ? maintainerTakeoverReason(
               {
                 verdict,
-                riskReasons: risk.reasons,
+                riskReasons: effectiveReasons,
                 reviewRounds: baseFields.reviewRounds ?? item.reviewRounds,
               },
               config.prAutomation,
@@ -397,7 +439,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             patch: baseFields,
             headSha: prRun.headSha,
             phase: "green_lane_merge",
-            riskReasons: risk.reasons,
+            riskReasons: effectiveReasons,
             failureReason: "autoMergeDispatchFailed",
             buildPrompt: (checkout) =>
               prGreenLaneMergePrompt({
@@ -415,7 +457,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             patch: { ...baseFields, lastTakeoverSha: prRun.headSha },
             headSha: prRun.headSha,
             phase: "maintainer_takeover",
-            riskReasons: risk.reasons,
+            riskReasons: effectiveReasons,
             failureReason: "takeoverDispatchFailed",
             buildPrompt: (checkout) =>
               prMaintainerTakeoverPrompt({
@@ -433,7 +475,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         } else {
           if (!verdict || verdict === "approve_auto")
             deps.logger?.warn?.(
-              `[dispatch] PR auto-merge skipped: ${item.repo} #${item.number} reasons=${risk.reasons.join(",") || "unparsedVerdict"}`,
+              `[dispatch] PR auto-merge skipped: ${item.repo} #${item.number} reasons=${effectiveReasons.join(",") || "unparsedVerdict"}`,
             );
           await put({ ...item, ...baseFields, status: "awaiting_decision" });
         }
@@ -452,7 +494,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
               : {}),
           });
           deps.logger?.info?.(
-            `[dispatch] Maintainer takeover merged and released: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            `[dispatch] Maintainer takeover merged and released: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
           await put({
@@ -467,8 +509,12 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             ],
           });
           deps.logger?.warn?.(
-            `[dispatch] Maintainer takeover unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            `[dispatch] Maintainer takeover unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
+          if (!result && hasGateBlock)
+            deps.logger?.warn?.(
+              `[dispatch] ${prRun.phase} had aif-gate-result without REPO_PULSE_RESULT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            );
         }
         publish();
         return;
@@ -487,11 +533,15 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         });
         if (result === "done")
           deps.logger?.info?.(
-            `[dispatch] Main branch fix PR prepared: ${item.repo} run=${item.number} sha=${shortSha(prRun.headSha)}`,
+            `[dispatch] Main branch fix PR prepared: ${item.repo} run=${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         else
           deps.logger?.warn?.(
-            `[dispatch] Main branch fix unfinished: ${item.repo} run=${item.number} sha=${shortSha(prRun.headSha)}`,
+            `[dispatch] Main branch fix unfinished: ${item.repo} run=${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
+          );
+        if (!result && hasGateBlock)
+          deps.logger?.warn?.(
+            `[dispatch] ${prRun.phase} had aif-gate-result without REPO_PULSE_RESULT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
           );
         publish();
         return;
@@ -506,13 +556,17 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             releasedMergeSha: prRun.headSha,
           });
           deps.logger?.info?.(
-            `[dispatch] Post-merge release finished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)}`,
+            `[dispatch] Post-merge release finished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
           await put({ ...item, status: "awaiting_decision" });
           deps.logger?.warn?.(
-            `[dispatch] Post-merge release unfinished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)}`,
+            `[dispatch] Post-merge release unfinished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
+          if (!result && hasGateBlock)
+            deps.logger?.warn?.(
+              `[dispatch] ${prRun.phase} had aif-gate-result without REPO_PULSE_RESULT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            );
         }
         publish();
         return;
@@ -528,7 +582,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             : {}),
         });
         deps.logger?.info?.(
-          `[dispatch] Green-lane merge finished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          `[dispatch] Green-lane merge finished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
         );
       } else if (result === "feedback_sent") {
         await put({
@@ -537,13 +591,17 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           lastFeedbackSha: prRun.headSha,
         });
         deps.logger?.info?.(
-          `[dispatch] Green-lane test feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          `[dispatch] Green-lane test feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
         );
       } else {
         await put({ ...item, status: "awaiting_decision" });
         deps.logger?.warn?.(
-          `[dispatch] Green-lane merge unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          `[dispatch] Green-lane merge unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
         );
+        if (!result && hasGateBlock)
+          deps.logger?.warn?.(
+            `[dispatch] ${prRun.phase} had aif-gate-result without REPO_PULSE_RESULT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+          );
       }
       publish();
       return;
@@ -551,9 +609,24 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
 
     if (prRun) await clearPrRun(threadId);
     const result = completion(assistantText);
+    const matched: Item[] = [];
     for (const item of deps.items.values())
-      if (item.threadId === threadId)
+      if (item.threadId === threadId) {
+        matched.push(item);
         await put(threadStatus(item, false, result));
+      }
+    if (matched.length > 0)
+      deps.logger?.info?.(
+        `[dispatch] Thread idle reconciled: thread=${threadId} items=${matched.length} result=${result ?? "none"} hasGateBlock=${hasGateBlock}`,
+      );
+    if (
+      !result &&
+      hasGateBlock &&
+      matched.some((entry) => entry.status === "implementing")
+    )
+      deps.logger?.warn?.(
+        `[dispatch] Implementing thread had aif-gate-result without REPO_PULSE_RESULT: thread=${threadId} items=${matched.length}`,
+      );
     publish();
   }
 
@@ -1066,6 +1139,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
 
   async function dispatchPrPhase(input: DispatchPrPhaseInput) {
     const config = deps.getConfig();
+    const contract = isShippedTwoStagePrompt(config.prompt)
+      ? "default"
+      : "custom";
     const { prGroupId } = input;
     const handledAt = new Date().toISOString();
     const item: Item = {
@@ -1129,6 +1205,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       }
       await markDiscussionHandled(item, handledAt);
       publish();
+      deps.logger?.info?.(
+        `[dispatch] Phase dispatched: phase=${input.phase} repo=${item.repo} number=${item.number} sha=${shortSha(input.headSha)} thread=${threadId} continued=${continueExisting} contract=${contract}`,
+      );
       return { threadId };
     }
 
@@ -1189,6 +1268,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     }
     await markDiscussionHandled(item, handledAt);
     publish();
+    deps.logger?.info?.(
+      `[dispatch] Phase dispatched: phase=${input.phase} repo=${item.repo} number=${item.number} sha=${shortSha(input.headSha)} thread=${thread.id} continued=${continueExisting} contract=${contract}`,
+    );
     return { threadId: thread.id };
   }
 
@@ -1582,6 +1664,10 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             maintainerTakeover:
               config.prAutomation.enabled &&
               config.prAutomation.maintainerTakeover,
+            reviewStrategy: config.prAutomation.reviewStrategy,
+            openFindings: (item.reviewFindings ?? []).filter(
+              (finding) => finding.status === "open",
+            ),
           });
           await dispatchPrPhase({
             item,

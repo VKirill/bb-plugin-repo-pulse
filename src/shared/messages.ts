@@ -165,6 +165,14 @@ export const en = {
     "Issue autopilot: answer or close already-fixed issues, fix bugs through a verified PR, merge, release and close without waiting for the owner",
   maxReviewRounds:
     "Max automated review rounds per PR before the owner decides",
+  reviewStrategy: "Re-review strategy (AI Factory)",
+  reviewStrategyClosureFirst:
+    "Closure first (verify closed blockers, no moving goalposts)",
+  reviewStrategySearchThenClose:
+    "Search then close (search rounds 1..N-1, strict closure on final)",
+  reviewStrategyFullReReview: "Full re-review (scan full diff every round)",
+  openFindingsCount: "{count} open blockers",
+  allFindingsResolved: "All {count} blockers closed",
   trustedAuthors:
     "Trusted authors (one GitHub login per line; owner is always trusted)",
   maxAutoMergeChangedLines: "Max changed lines for auto-merge",
@@ -346,6 +354,15 @@ export const ru: Record<keyof typeof en, string> = {
     "Автопилот обращений: отвечать и закрывать уже решённые, чинить ошибки через проверенный запрос на слияние, сливать, выпускать и закрывать без ожидания владельца",
   maxReviewRounds:
     "Максимум автоматических раундов ревью на один запрос, дальше решает владелец",
+  reviewStrategy: "Стратегия повторного ревью (AI Factory)",
+  reviewStrategyClosureFirst:
+    "Сначала закрытие (проверять закрытие блокеров без новых придирок)",
+  reviewStrategySearchThenClose:
+    "Поиск → закрытие (поиск на кругах 1..N-1, закрытие на последнем)",
+  reviewStrategyFullReReview:
+    "Полный пересмотр (искать по всему diff на каждом круге)",
+  openFindingsCount: "Открыто блокеров: {count}",
+  allFindingsResolved: "Все блокеры закрыты ({count})",
   trustedAuthors:
     "Доверенные авторы (по одному логину GitHub в строке; владелец всегда доверенный)",
   maxAutoMergeChangedLines: "Максимум изменённых строк для автослияния",

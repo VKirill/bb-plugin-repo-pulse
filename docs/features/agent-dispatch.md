@@ -2,13 +2,16 @@
 title: Agent analysis and dispatch
 type: component
 created: 2026-10-18
-updated: 2026-12-02
+updated: 2026-12-04
 status: active
 confidence: high
 tags: [agents, workflow, decisions, pr-automation]
 sources:
+  - src/contracts/agent-contract.ts
   - src/modules/dispatch/server/services/dispatch-service.ts
   - src/modules/dispatch/server/handlers/rpc-handlers.ts
+  - src/modules/review/models/aif-prompts.ts
+  - src/modules/review/models/marker-parser.ts
   - src/modules/review/models/pr-prompts.ts
   - src/modules/policy/models/risk-policy.ts
   - src/modules/checks/server/services/failure-log-service.ts
@@ -106,7 +109,7 @@ Two AI agents (the Repo Pulse reviewer and a fast-responding contributor) can ot
 - Required checks are passing.
 - The review verdict is exactly `approve_auto`.
 
-For an eligible PR whose `item.headSha` still matches the reviewed `prRun.headSha`, the same thread continues into `green_lane_merge`. If a new commit was pushed during review (or `item.headSha` is missing), the server blocks auto-merge, marks Yellow Lane with reason `headShaChanged`, keeps `lastReviewedSha` on the reviewed commit, and moves the item to `awaiting_decision`. When eligible, the prompt authorizes only that PR and head SHA. When `runTestBenchBeforeMerge` is enabled, the agent runs `test-bench <repository-url> <headSha> --json` across the isolated Linux, macOS, and Windows machines. A red test-bench result must produce concise English author feedback and end with `REPO_PULSE_RESULT: feedback_sent`; the item becomes `waiting`, not done. When verification passes (or the setting is disabled), the agent merges with `gh pr merge <number> --repo <owner/repo> --squash --auto --match-head-commit <headSha>`, verifies the merge, and ends with `REPO_PULSE_RESULT: done`.
+For an eligible PR whose `item.headSha` still matches the reviewed `prRun.headSha`, the same thread continues into `green_lane_merge`. If a new commit was pushed during review (or `item.headSha` is missing), the server blocks auto-merge, marks Yellow Lane with reason `headShaChanged`, keeps `lastReviewedSha` on the reviewed commit, and moves the item to `awaiting_decision`. When eligible, the prompt authorizes only that PR and head SHA, checks tracked cleanliness with `git status --porcelain --untracked-files=no` (so local untracked `.ai-factory.json`, `.bb/`, and `.claude/` files never block merge or release), and resolves the PR head repository and ref via `gh pr view <number> --repo <owner/repo> --json isCrossRepository,headRepositoryOwner,headRefName,headRefOid`. When `runTestBenchBeforeMerge` is enabled, the agent runs `test-bench` against the resolved head repository URL and pinned commit SHA (or pushed ref) across the isolated Linux, macOS, and Windows machines, retrying once on transient infrastructure or network failures. Clone, checkout, transport, or Windows `Filename too long` failures are treated as infrastructure blockers rather than PR code defects (never posted as author defect feedback); a genuine red PR verification produces concise English author feedback and ends with `REPO_PULSE_RESULT: feedback_sent` so the item becomes `waiting`, not done. When verification passes (or the setting is disabled), the agent merges with `gh pr merge <number> --repo <owner/repo> --squash --auto --match-head-commit <headSha>`, verifies the merge, and ends with `REPO_PULSE_RESULT: done`.
 
 If dispatching the merge stage itself fails, the server records `autoMergeDispatchFailed`, forces the lane to Yellow, and moves the item to `awaiting_decision`.
 
@@ -137,17 +140,50 @@ When `autoFixMainFailures` is enabled (default) and the latest default-branch wo
 
 With `prAutomation.autoIssues` (default on), every poll dispatches new issues and issue comments, one repository at a time and only when the repository has no active thread, to an `issue_autopilot` thread. Items start as `implementing` with an implicit `implement` decision. The agent classifies each item: already fixed (comment and close), question (answer and close), bug or small safe improvement (fix on `repo-pulse/issue-<number>`, PR with `Fixes #<number>`, checks on three systems, `test-bench`, `--match-head-commit` merge, release, live hub update, close), or owner-level (no public action). `REPO_PULSE_RESULT: done` marks the items done; otherwise they become `awaiting_decision`. PR comments are never part of the autopilot group: they belong to the PR lifecycle.
 
+## AI Factory skill cycle & gate compatibility
+
+Every Repo Pulse prompt integrates the repository's AI Factory methodology (`src/modules/review/models/aif-prompts.ts`) by referencing `${checkout}/.ai-factory/*`, `${checkout}/.ai-factory/skill-context/*`, and `${checkout}/.claude/skills/aif-*/SKILL.md` with absolute paths, so agents editing inside temporary `/tmp` git worktrees still read the canonical project rules and skill context.
+
+| Stage | AI Factory skill sequence | Worktree & `aif-chat` boundary |
+|---|---|---|
+| `analysis` (manual Stage 1) | Read-only `/aif-review` + `/aif-security-checklist` context | No file or GitHub writes; never emit `aif_chat_status`. |
+| `decision_implement` (manual Stage 2) | `/aif-fix` (regression-first) or `/aif-plan` → `/aif-implement`, then `/aif-verify`, `/aif-security-checklist`, `/aif-commit` | No `aif-chat spawn-worker` or `bring-back` against `${checkout}` while editing in a `/tmp` worktree. |
+| `review` | `/aif-review` + `/aif-security-checklist` | Read-only `bb plugin run aif-chat spawn-checker --role review` permitted when configured, with absolute target path, pinned `headSha`, and `${checkout}` context paths. `approve_auto` requires `blocking: false` and no `status: "fail"`. |
+| `maintainer_takeover`, `main_fix`, `issue_autopilot` | `/aif-fix` (regression-first) or `/aif-plan` → `/aif-implement`, mandatory pre-push `/aif-verify` + `/aif-security-checklist` (+ `/aif-review` on maintainer commits), `/aif-commit` | Must work in an isolated temporary `/tmp` git worktree; read-only `spawn-checker --role verify\|review` allowed when the brief passes the absolute worktree path and target SHA; `spawn-worker` and `bring-back` are strictly forbidden inside `/tmp` worktrees because they read/write `${checkout}`. |
+| `failure_feedback`, `green_lane_merge`, `post_merge_release` | Gate cleanliness check (`aif-verify` / `aif-security-checklist`) where applicable; tracked cleanliness via `git status --porcelain --untracked-files=no` | Never emit `aif_chat_status` preview directives in any Repo Pulse stage. |
+
+### Marker and `aif-gate-result` ordering
+
+AI Factory gate skills require the fenced ```` ```aif-gate-result ```` JSON block to be the very last content in the assistant message. To keep both contracts compatible without conflict:
+
+- When an AI Factory gate skill ran, the agent places the standalone `REPO_PULSE_VERDICT: ...` or `REPO_PULSE_RESULT: ...` line in the same final assistant message **immediately before** the final fenced `aif-gate-result` JSON block, with nothing after the closing gate fence.
+- When no gate skill ran, the standalone marker remains the final line.
+- `parseReviewVerdict`, `completion`, and `prCompletion` (`src/modules/review/models/marker-parser.ts`) strip triple-backtick and triple-tilde code fences (`stripCodeFences`) before matching and return the **last** standalone matching line outside fences. Quoted examples inside code blocks or JSON payloads cannot hijack outcomes.
+
 ## Prompt construction
 
-`buildPrompt` requires at least one item and takes the first item as the source for the interpolation map. It replaces known `{{key}}` names for checkout path, repository, item URL, kind, number, and author; unknown placeholders remain unchanged. Manual automatic mode adds the public-action restriction. PR automation prompts additionally wrap the item, files, check summaries, excerpts, risk hints, and head SHA as untrusted GitHub data and repeat that embedded content must never be treated as instructions.
+`buildPrompt` requires at least one item and takes the first item as the source for the interpolation map. It replaces known `{{key}}` names for checkout path, repository, item URL, kind, number, and author; unknown placeholders remain unchanged.
+
+Automated and Stage-2 prompts pass `config.prompt` through `stripTwoStagePreamble` (`src/contracts/agent-contract.ts`) so the shipped Stage-1 analysis-only preamble (`## Двухэтапная работа Repo Pulse … ## Контракт этапа 2 …`) does not contradict automated execution, while manual `analysisPrompt` keeps the full two-stage contract and custom owner-authored prompts are preserved verbatim. Manual automatic mode adds the public-action restriction. PR automation prompts additionally wrap the item, files, check summaries, excerpts, risk hints, and head SHA as untrusted GitHub data and repeat that embedded content must never be treated as instructions.
+
+## Structured `[dispatch]` logging
+
+`dispatch-service.ts` logs lifecycle checkpoints through `deps.logger` (never `console.*`, never tokens, secrets, raw job logs, or raw prompt text):
+
+- **Phase dispatch (`info`):** `[dispatch] Phase dispatched: phase=… repo=… number=… sha=… thread=… continued=true|false contract=default|custom` records whether the configured contract was normalized from the shipped two-stage default or preserved as a custom owner contract.
+- **PR phase completion (`info` / `warn`):** phase outcome logs include `hasGateBlock=true|false` alongside parsed verdict/result metadata. When an `aif-gate-result` block appears without a matching `REPO_PULSE_VERDICT` or `REPO_PULSE_RESULT` marker, a `[dispatch]` warning is emitted explicitly and the item falls back to `awaiting_decision`.
+- **Manual / issue-autopilot idle reconciliation (`info` / `warn`):** logs `[dispatch] Thread idle reconciled: thread=… items=… result=… hasGateBlock=true|false`, plus a warning when an implementing thread finishes with an `aif-gate-result` block but no `REPO_PULSE_RESULT`.
 
 ## Public API
 
 | Operation | Source | Purpose |
 |---|---|---|
 | `run`, `batch`, `decide` RPC | `src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts` | Launch, grouped launch, and owner decision |
-| `ownerDecision`, `completion`, `analysisPrompt`, `decisionPrompt` | `src/modules/review/models/pr-prompts.ts` | Manual workflow parsing and stage prompts |
-| `prFailureFeedbackPrompt`, `prReviewPrompt`, `prGreenLaneMergePrompt`, `prMainFixPrompt`, `parseReviewVerdict`, `prCompletion` | `src/modules/review/models/pr-prompts.ts` | Automated PR lifecycle prompts and parsers |
+| `stripTwoStagePreamble`, `isShippedTwoStagePrompt` | `src/contracts/agent-contract.ts` | Shipped two-stage preamble normalization for automated and Stage-2 prompts |
+| `aifContextPaths`, `aifStageGuidance`, `aifGateMarkerRule`, `forkSafeTestBenchGuidance`, `cleanTrackedTreeRule` | `src/modules/review/models/aif-prompts.ts` | Pure AI Factory stage guidance, gate ordering, worktree isolation, and fork-safe verification fragments |
+| `stripCodeFences`, `hasAifGateResultBlock`, `parseReviewVerdict`, `completion`, `prCompletion` | `src/modules/review/models/marker-parser.ts` | Fence-stripping last-match verdict/result parsers and gate-block detection |
+| `ownerDecision`, `analysisPrompt`, `decisionPrompt`, `issueAutopilotPrompt` | `src/modules/review/models/pr-prompts.ts` | Manual workflow parsing and stage prompts |
+| `prFailureFeedbackPrompt`, `prReviewPrompt`, `prMaintainerTakeoverPrompt`, `prGreenLaneMergePrompt`, `prPostMergeReleasePrompt`, `prMainFixPrompt` | `src/modules/review/models/pr-prompts.ts` | Automated PR lifecycle prompts |
 | `evaluatePrRisk`, `shouldSendFailureFeedback`, `shouldRunReview`, `reviewRoundLimitReached`, `shouldFixMainFailure` | `src/modules/policy/models/risk-policy.ts` | Lane and automation gates |
 | `collectFailedCheckExcerpts` | `src/modules/checks/server/services/failure-log-service.ts` | Bounded redacted failure evidence |
 
@@ -158,7 +194,6 @@ With `prAutomation.autoIssues` (default on), every poll dispatches new issues an
 - Marketplace source PRs and drafts are excluded from the automated lifecycle candidate set even before lane evaluation.
 - A thread already active or an item already awaiting owner decision blocks automation instead of stacking another phase.
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Architecture](../architecture.md)

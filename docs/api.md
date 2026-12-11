@@ -101,7 +101,6 @@ After the response, resource headers select the quota bucket; invalid or missing
 
 The CLI help fallback omits `track` and `decide` even though both commands are registered (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Architecture](architecture.md)

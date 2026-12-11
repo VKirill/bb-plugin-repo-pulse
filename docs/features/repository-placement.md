@@ -101,7 +101,6 @@ Root-thread placement is strict: if `thread_place` fails for a newly spawned ana
 - PR lineage is keyed by BB thread id. If KV lineage is removed, future unrelated-looking subthreads are not adopted, even if their parent is already inside the PR group visually.
 - A host that is offline can preserve polling with known checkouts, but launch still needs a successful host `inspect` before dispatch.
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Architecture](../architecture.md)

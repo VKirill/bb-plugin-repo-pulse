@@ -2,11 +2,19 @@
 title: Gotchas
 type: gotchas
 created: 2026-10-18
-updated: 2026-10-18
+updated: 2026-12-04
 status: active
 confidence: high
 tags: [gotchas, integration, failure-modes]
-sources: [host.ts, sections.ts, server.ts, core.ts, checks.ts, schedule.ts, workflow.ts]
+sources:
+  - host.ts
+  - sections.ts
+  - server.ts
+  - src/contracts/agent-contract.ts
+  - src/modules/review/models/aif-prompts.ts
+  - src/modules/review/models/marker-parser.ts
+  - src/modules/review/models/pr-prompts.ts
+  - src/modules/dispatch/server/services/dispatch-service.ts
 ---
 # Gotchas
 
@@ -55,6 +63,38 @@ TL;DR: Launch depends on exact checkout and section identity, owner decisions ar
 **Risk:** Missing logs or extra validation failures remain actionable rather than entering maintainer-wait state.
 
 **Workaround:** Inspect the check's jobs, annotations, and bounded log result before changing classification.
+
+### `aif-gate-result` ordering and fenced marker stripping
+
+**Problem:** AI Factory gate skills require the fenced `aif-gate-result` JSON block to appear last with nothing after the closing fence, while Repo Pulse parses `REPO_PULSE_VERDICT:` and `REPO_PULSE_RESULT:` markers outside fenced code blocks (`src/modules/review/models/marker-parser.ts`).
+
+**Risk:** Putting the Repo Pulse marker inside a code fence, after the gate fence, or omitting it leaves the outcome unparsed; the server logs a `[dispatch]` warning and moves the item to `awaiting_decision`.
+
+**Workaround:** Always place the standalone `REPO_PULSE_VERDICT:` / `REPO_PULSE_RESULT:` line immediately before the final fenced `aif-gate-result` JSON block (or as the final line when no gate ran).
+
+### `aif-chat` delegation inside temporary `/tmp` worktrees
+
+**Problem:** `bb plugin run aif-chat spawn-worker` and `bring-back` copy from and write back to the thread's configured checkout, not an ad-hoc `/tmp` worktree (`src/modules/review/models/aif-prompts.ts`).
+
+**Risk:** Running `spawn-worker` or `bring-back` during `maintainer_takeover`, `main_fix`, or `issue_autopilot` mutates the shared repository checkout instead of the isolated PR worktree.
+
+**Workaround:** Edit directly inside the isolated `/tmp` worktree. Read-only `bb plugin run aif-chat spawn-checker --role review|verify` is safe when the brief explicitly pins the absolute worktree path, target `headSha`, and canonical `${checkout}` context paths.
+
+### Untracked local AI Factory / BB files vs clean-checkout checks
+
+**Problem:** Local checkouts frequently contain untracked `.ai-factory.json`, `.bb/`, or `.claude/` files. Literal `git status` reports the tree as dirty even when no tracked file changed.
+
+**Risk:** Merge and release preconditions fail falsely if they check untracked files.
+
+**Workaround:** Verify tracked cleanliness with `git status --porcelain --untracked-files=no` (`cleanTrackedTreeRule`).
+
+### Fork PR verification and infrastructure failures in `test-bench`
+
+**Problem:** External fork PR branches do not exist on the upstream repository URL, and a fork's stale default branch can carry unrelated long paths on Windows.
+
+**Risk:** Running `test-bench` against the base repository URL fails to resolve the fork ref, and blaming the contributor for clone/transport/`Filename too long` failures posts misleading defect feedback.
+
+**Workaround:** Resolve `isCrossRepository`, `headRepositoryOwner`, `headRefName`, and `headRefOid` via `gh pr view`, run `test-bench` against the resolved head repository URL and pinned commit/ref, retry once on transient errors, and classify transport/clone/path-limit failures as infrastructure blockers rather than PR code defects.
 
 ## Medium
 

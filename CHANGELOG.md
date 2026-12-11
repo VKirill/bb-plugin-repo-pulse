@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 — 2026-12-11
+
+- Embed the AI Factory structured PR review contract and deterministic closure gate (`src/contracts/review-contract.ts`, `src/modules/review/models/review-gate.ts`): Round 1 assigns deterministic 12-hex finding IDs (`[id]`) to `## Blocking Findings` (`[code]` / `[security]`) and persists `reviewFindings` on the PR item across follow-up `headSha` commits; Round 2+ injects the open `[id]` list into the review prompt, requires `## Previous Findings` verification (`resolved | still_blocking`), fails closed (`unverifiedPreviousFindings`) if any prior `[id]` is omitted, and enforces the configured `prAutomation.reviewStrategy` (`closure_first` default, `search_then_close`, or `full_re_review`) so unrelated `[code]` nitpicks cannot move the goalposts once all prior blockers are closed and no `[regression]` / `[security]` defects were introduced.
+- Add `prAutomation.reviewStrategy` to settings UI (`app.tsx`), EN/RU dictionaries (`src/shared/messages.ts`), and PR activity cards (pills showing open blocker counts or all blockers closed).
+- Upgrade `prGreenLaneMergePrompt` to dismiss stale own `CHANGES_REQUESTED` reviews and approve non-self PRs before `gh pr merge --squash --auto --match-head-commit <headSha>` so author-fixed PRs auto-merge smoothly once all blockers close.
+- Wire full AI Factory skill cycle (`src/modules/review/models/aif-prompts.ts`), fence-aware last-match marker parsing compatible with trailing `aif-gate-result` JSON blocks (`src/modules/review/models/marker-parser.ts`), shipped two-stage preamble stripping for automated stages, tracked-only clean-tree checks, and fork-safe `test-bench` guidance across all prompts.
+
 ## 0.6.4 — 2026-12-03
 
 - Release stages now keep README files, `bb.description` and `PLUGIN_OVERVIEW.md` consistent with the merged change before bumping the version: the marketplace crawler builds the store listing from these files, so this replaces marketplace PRs. Pre-authorized stages finish small follow-ups (docs, listing text, CHANGELOG, tests) themselves instead of asking the owner.
