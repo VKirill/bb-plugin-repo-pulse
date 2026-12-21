@@ -41,7 +41,9 @@ Purpose: plugin settings and repository routing. Startup reads it; settings, sca
 | `checkouts` | Map from `owner/repo` to local checkout path (`src/modules/settings/models/config.ts`). |
 | `bindings` | Manual repository-to-folder binding records (`src/modules/settings/models/config.ts`, `src/modules/placement/models/route.ts`). |
 | `parentFolderId` | Preferred parent folder id for newly created project sections (`src/modules/settings/models/config.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`). |
-| `provider`, `model`, `reasoning`, `permission` | BB agent spawn options; permission is `full`, `auto`, or `accept-edits` (`src/modules/settings/models/config.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`). |
+| `provider`, `model`, `reasoning`, `permission` | BB agent spawn options for the reviewer agent (analysis, PR review, failure diagnosis); permission is `full`, `auto`, or `accept-edits` (`src/modules/settings/models/config.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`). |
+| `fixerProvider`, `fixerModel`, `fixerReasoning` | Optional separate agent for code-changing phases (`maintainer_takeover`, `maintainer_merge`, `green_lane_merge`, `post_merge_release`, `main_fix`, issue autopilot). Empty `fixerProvider` = use the reviewer agent. The fixer runs in its own PR thread (`fixerThreadId`), placed in the same PR group. |
+| `prAutomation.maxTakeoverRounds` | Maximum maintainer fix rounds per PR (default 3); afterwards the PR waits for the owner with `takeoverRoundLimit`. |
 | `intervalMinutes` | Frequent mode interval, integer 5–1440 minutes (`src/modules/settings/models/config.ts`). |
 | `schedule` | Daily/twice/off/frequent mode, local times, IANA timezone (`src/modules/schedule/models/schedule.ts`). |
 | `automatic` | Enables automatic analysis launches after refresh (`src/modules/settings/models/config.ts`, `src/modules/activity/server/services/poll-service.ts`). |

@@ -209,6 +209,31 @@ export function shouldRereviewOwnerEscalation(
   );
 }
 
+export type PendingTakeoverAction = "merge" | "review" | "refix" | "wait";
+
+/**
+ * Next step for a PR whose maintainer fix stage reported `ready`: merge an
+ * unchanged head the reviewer already approved, send failing checks back to
+ * the fixer, otherwise let the independent reviewer verify the head first.
+ */
+export function pendingTakeoverAction(state: {
+  headSha?: string;
+  lastReviewedSha?: string;
+  reviewVerdict?: ReviewVerdict;
+  prChecksState?: "pending" | "passing" | "failing" | "none";
+}): PendingTakeoverAction {
+  if (!state.headSha) return "wait";
+  if (state.prChecksState === "failing") return "refix";
+  if (
+    state.headSha === state.lastReviewedSha &&
+    state.reviewVerdict === "approve_auto"
+  )
+    return "merge";
+  if (state.prChecksState === "passing" || state.prChecksState === "none")
+    return "review";
+  return "wait";
+}
+
 export function reviewRoundLimitReached(
   reviewRounds: number | undefined,
   policy: PrAutomation,

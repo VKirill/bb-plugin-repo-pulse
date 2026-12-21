@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 — 2026-12-22
+
+- Split the reviewer and the fixer: new optional settings `fixerProvider`, `fixerModel` and `fixerReasoning` run every code-changing phase (maintainer fix, maintainer merge, Green-Lane merge, post-merge release, main-branch fix, issue autopilot) on a separate agent in its own PR thread (`fixerThreadId`), while reviews and failure diagnosis stay on the main agent. Empty `fixerProvider` keeps the previous single-agent behavior.
+- Independent verification before merge: the maintainer takeover now only fixes and verifies (`REPO_PULSE_RESULT: ready`); the reviewer then checks the maintainer commits (`MAINTAINER FIX VERIFICATION`), and only an approved head goes to the new `maintainer_merge` stage, which merges exactly that commit and releases. Rejected fixes, failing checks and merge-stage defects (`REPO_PULSE_RESULT: needs_fix`) go back to the fixer, up to `prAutomation.maxTakeoverRounds` (default 3).
+- A PR that owns both a reviewer and a fixer thread is reconciled as finished only when neither thread runs.
+
 ## 0.7.2 — 2026-12-21
 
 - Stop fork PRs from parking for the owner because GitHub Actions runs await approval: the review prompt no longer tells the reviewer that the owner must approve the run, and a new escalation policy says lane reasons (`checksAwaitingApproval`, `checksNotPassing`, `diffTooLarge`, `untrustedAuthor`, protected paths) are never by themselves a reason for `needs_owner`.

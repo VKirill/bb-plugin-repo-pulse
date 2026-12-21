@@ -20,6 +20,7 @@ export const prAutomationSchema = z.object({
   autoIssues: z.boolean().default(true),
   reviewStrategy: reviewStrategySchema.default("closure_first"),
   maxReviewRounds: z.number().int().min(1).max(20).default(3),
+  maxTakeoverRounds: z.number().int().min(1).max(10).default(3),
   trustedAuthors: z.array(z.string().trim().min(1)).max(100).default([]),
   maxAutoMergeChangedLines: z.number().int().min(1).max(10000).default(300),
   protectedPaths: z
@@ -60,6 +61,11 @@ export const configSchema = z.object({
   provider: z.string().min(1).default("codex"),
   model: z.string().min(1).default("gpt-6.1-sol"),
   reasoning: z.string().min(1).default("high"),
+  // Optional separate agent for code-changing phases (maintainer fixes, merge,
+  // release, issue autopilot). Empty = use provider/model/reasoning above.
+  fixerProvider: z.string().default(""),
+  fixerModel: z.string().default(""),
+  fixerReasoning: z.string().default(""),
   permission: z.enum(["full", "auto", "accept-edits"]).default("full"),
   intervalMinutes: z.number().int().min(5).max(1440).default(15),
   schedule: scheduleSchema.prefault({}),

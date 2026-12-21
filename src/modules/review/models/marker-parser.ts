@@ -44,7 +44,11 @@ export function hasAifGateResultBlock(
 
 type ReviewVerdict = "approve_auto" | "request_changes" | "needs_owner";
 type CompletionResult = "done" | "rejected";
-type PrCompletionResult = CompletionResult | "feedback_sent";
+type PrCompletionResult =
+  | CompletionResult
+  | "feedback_sent"
+  | "ready"
+  | "needs_fix";
 
 function lastMarker<T extends string>(
   text: string | null | undefined,
@@ -78,6 +82,6 @@ export function prCompletion(
 ): PrCompletionResult | undefined {
   return lastMarker<PrCompletionResult>(
     text,
-    /^REPO_PULSE_RESULT:\s*(done|rejected|feedback_sent)\s*$/gm,
+    /^REPO_PULSE_RESULT:\s*(done|rejected|feedback_sent|ready|needs_fix)\s*$/gm,
   );
 }

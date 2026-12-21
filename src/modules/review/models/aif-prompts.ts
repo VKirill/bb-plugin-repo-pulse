@@ -74,7 +74,12 @@ const infrastructureFailureKinds =
 export function forkSafeTestBenchGuidance(input: {
   repo: string;
   number?: number;
-  stage: "takeover" | "green_lane_merge" | "issue_autopilot" | "release";
+  stage:
+    | "takeover"
+    | "green_lane_merge"
+    | "maintainer_merge"
+    | "issue_autopilot"
+    | "release";
   ref?: string;
 }): string {
   const repositoryUrl = `https://github.com/${input.repo}.git`;
@@ -87,7 +92,9 @@ export function forkSafeTestBenchGuidance(input: {
   const stageRule =
     input.stage === "green_lane_merge"
       ? `In green_lane_merge, post author feedback_sent ONLY for ${defectFailureKinds}. For ${infrastructureFailureKinds}, stop as an owner blocker and omit REPO_PULSE_RESULT:.`
-      : `In takeover, never treat ${infrastructureFailureKinds} as PR defects. Fix only real ${defectFailureKinds}; otherwise stop and report the infrastructure blocker without emitting REPO_PULSE_RESULT: done.`;
+      : input.stage === "maintainer_merge"
+        ? `In the maintainer merge stage, do not fix code: emit REPO_PULSE_RESULT: needs_fix ONLY for ${defectFailureKinds}. For ${infrastructureFailureKinds}, stop as an infrastructure blocker and omit REPO_PULSE_RESULT:.`
+        : `In takeover, never treat ${infrastructureFailureKinds} as PR defects. Fix only real ${defectFailureKinds}; otherwise stop and report the infrastructure blocker without emitting REPO_PULSE_RESULT:.`;
 
   return [
     `First inspect gh pr view ${number} --repo ${input.repo} --json isCrossRepository,headRepositoryOwner,headRepository,headRefName,headRefOid.`,

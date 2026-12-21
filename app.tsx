@@ -212,6 +212,9 @@ function Settings({
             "provider",
             "model",
             "reasoning",
+            "fixerProvider",
+            "fixerModel",
+            "fixerReasoning",
             "permission",
           ] as const
         ).map((key) => (
