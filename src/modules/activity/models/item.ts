@@ -50,6 +50,7 @@ export const itemSchema = z.object({
   handledAt: z.string().optional(),
   lastFixSha: z.string().optional(),
   lastTakeoverSha: z.string().optional(),
+  escalationRereviewSha: z.string().optional(),
   riskLane: z.enum(["green_lane", "yellow_lane"]).optional(),
   riskReasons: z.array(z.string()).optional(),
   reviewVerdict: z
@@ -130,6 +131,9 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
       : {}),
     ...(previous.lastTakeoverSha !== undefined
       ? { lastTakeoverSha: previous.lastTakeoverSha }
+      : {}),
+    ...(previous.escalationRereviewSha !== undefined
+      ? { escalationRereviewSha: previous.escalationRereviewSha }
       : {}),
     ...(previous.reviewFindings !== undefined
       ? { reviewFindings: previous.reviewFindings }

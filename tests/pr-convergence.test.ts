@@ -361,6 +361,87 @@ describe("PR review convergence", () => {
     });
   });
 
+  it("never tells the reviewer that the owner must approve workflow runs", () => {
+    const config = configSchema.parse({ owner: "owner" });
+    const prompt = prReviewPrompt({
+      config,
+      item: {
+        id: "owner/repo:pr:1",
+        repo: "owner/repo",
+        kind: "pr",
+        number: 7,
+        author: "external-contributor",
+        title: "Contribution",
+        url: "https://github.com/owner/repo/pull/7",
+        updated: "2026-10-16T00:00:00Z",
+        fingerprint: "f",
+        status: "new",
+        closed: false,
+      },
+      checkout: "/work/repo",
+      headSha: "sha_a",
+      changedFiles: ["src/a.ts"],
+      changedLines: 6,
+      riskLaneHint: "yellow_lane",
+      riskReasons: ["checksAwaitingApproval"],
+      checksAwaitingApproval: true,
+      checksState: "none",
+    });
+    expect(prompt).not.toContain("owner must approve");
+    expect(prompt).toContain(
+      "never choose needs_owner because checks are awaiting approval",
+    );
+    expect(prompt).toContain("ESCALATION POLICY");
+  });
+
+  it("re-reviews once a needs_owner verdict caused by checks awaiting approval", async () => {
+    begin();
+    installFetch(
+      fixture({
+        checks: [],
+        prRuns: [{ id: 9, status: "completed", conclusion: "action_required" }],
+      }),
+    );
+    const { h, idle } = await setupHost({ takeover: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    await idle(
+      "thr_1",
+      "Владелец должен разрешить запуск проверок\nREPO_PULSE_VERDICT: needs_owner",
+    );
+    expect(await pr(h)).toMatchObject({
+      status: "awaiting_decision",
+      reviewVerdict: "needs_owner",
+    });
+    expect((await pr(h)).riskReasons).toContain("checksAwaitingApproval");
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(2);
+    expect(prompts(h)[1]).toContain("REPO PULSE — PR REVIEW STAGE");
+    expect((await pr(h)).escalationRereviewSha).toBe("sha_a");
+
+    await idle("thr_1", "Нужен владелец\nREPO_PULSE_VERDICT: needs_owner");
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(2);
+    expect((await pr(h)).status).toBe("awaiting_decision");
+  });
+
+  it("does not re-review a needs_owner verdict unrelated to checks approval", async () => {
+    begin();
+    installFetch(fixture());
+    const { h, idle } = await setupHost({ takeover: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    await idle("thr_1", "Вне рамок плагина\nREPO_PULSE_VERDICT: needs_owner");
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    expect((await pr(h)).status).toBe("awaiting_decision");
+  });
+
   it("marks discussion covered by a review dispatch as handled", async () => {
     begin();
     const f = fixture({

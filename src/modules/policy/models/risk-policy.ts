@@ -165,6 +165,50 @@ export function shouldRunReview(
   );
 }
 
+// Risk reasons Repo Pulse resolves on its own (the maintainer stage approves
+// fork workflow runs, waits for checks and runs test-bench). A review that
+// escalated to the owner while one of these was present is re-run once per
+// head SHA instead of leaving the PR parked for the owner.
+const selfResolvedEscalationReasons = new Set(["checksAwaitingApproval"]);
+
+export function shouldRereviewOwnerEscalation(
+  state: {
+    headSha?: string;
+    lastReviewedSha?: string;
+    escalationRereviewSha?: string;
+    reviewVerdict?: ReviewVerdict;
+    riskReasons?: string[];
+    prChecksState?: "pending" | "passing" | "failing" | "none";
+    status?: string;
+    decision?: string;
+    closed?: boolean;
+    ignored?: boolean;
+    active?: boolean;
+  },
+  policy: PrAutomation,
+): boolean {
+  const checksReady =
+    state.prChecksState === "passing" ||
+    (policy.reviewWhenNoChecks && state.prChecksState === "none");
+  return (
+    policy.enabled &&
+    policy.autoReviewOnGreen &&
+    !state.closed &&
+    !state.ignored &&
+    !state.active &&
+    !state.decision &&
+    state.status === "awaiting_decision" &&
+    state.reviewVerdict === "needs_owner" &&
+    checksReady &&
+    !!state.headSha &&
+    state.lastReviewedSha === state.headSha &&
+    state.escalationRereviewSha !== state.headSha &&
+    (state.riskReasons ?? []).some((reason) =>
+      selfResolvedEscalationReasons.has(reason),
+    )
+  );
+}
+
 export function reviewRoundLimitReached(
   reviewRounds: number | undefined,
   policy: PrAutomation,

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2 — 2026-12-21
+
+- Stop fork PRs from parking for the owner because GitHub Actions runs await approval: the review prompt no longer tells the reviewer that the owner must approve the run, and a new escalation policy says lane reasons (`checksAwaitingApproval`, `checksNotPassing`, `diffTooLarge`, `untrustedAuthor`, protected paths) are never by themselves a reason for `needs_owner`.
+- Re-run the review once per head SHA when a `needs_owner` verdict was produced while runs awaited approval (`escalationRereviewSha`), so PRs already stuck in `awaiting_decision` continue to takeover and merge automatically.
+- Maintainer takeover approves waiting fork workflow runs itself only when the diff does not touch `.github/`, CI or install scripts and every job runs on GitHub-hosted runners; it never approves runs on self-hosted runners.
+
 ## 0.7.1 — 2026-12-12
 
 - Change `prAutomation.autoFixMainFailures` default from `true` to `false` (opt-in) so Repo Pulse never opens `repo-pulse/fix-main-*` pull requests automatically on failing default-branch CI runs unless explicitly enabled in settings.

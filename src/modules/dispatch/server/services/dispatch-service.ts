@@ -23,6 +23,7 @@ import {
   reviewRoundLimitReached,
   shouldFixMainFailure,
   shouldRunPostMergeRelease,
+  shouldRereviewOwnerEscalation,
   shouldRunReview,
   shouldSendFailureFeedback,
 } from "../../../policy/index";
@@ -1409,7 +1410,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             },
             config.prAutomation,
           );
-        const review =
+        const firstReview =
           !postMergeRelease &&
           !failure &&
           shouldRunReview(
@@ -1424,6 +1425,32 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             },
             config.prAutomation,
           );
+        // A needs_owner verdict caused only by something Repo Pulse resolves
+        // itself (fork workflow runs awaiting approval) gets one re-review.
+        const rereview =
+          !postMergeRelease &&
+          !failure &&
+          !firstReview &&
+          shouldRereviewOwnerEscalation(
+            {
+              headSha: item.headSha,
+              lastReviewedSha: item.lastReviewedSha,
+              escalationRereviewSha: item.escalationRereviewSha,
+              reviewVerdict: item.reviewVerdict,
+              riskReasons: item.riskReasons,
+              prChecksState: item.prChecksState,
+              status: item.status,
+              decision: item.decision,
+              closed: item.closed,
+              ignored: display.ignored,
+              active,
+            },
+            config.prAutomation,
+          );
+        const review = firstReview || rereview;
+        const rereviewPatch: Partial<Item> = rereview
+          ? { escalationRereviewSha: item.headSha! }
+          : {};
         const resume =
           postMergeRelease || failure || review
             ? undefined
@@ -1475,6 +1502,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           // maintainer finishes the PR or it is declined.
           await put({
             ...item,
+            ...rereviewPatch,
             status: "awaiting_decision",
             riskLane: "yellow_lane",
             riskReasons: [
@@ -1553,6 +1581,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
               checkoutPath: checked.path,
               nextStatus: "implementing",
               extraPatch: {
+                ...rereviewPatch,
                 lastTakeoverSha: item.headSha!,
                 ...(failure
                   ? { lastFeedbackSha: item.headSha! }
@@ -1678,6 +1707,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             prGroupId: prGroup.id,
             checkoutPath: checked.path,
             nextStatus: "analysis",
+            extraPatch: rereviewPatch,
           });
           deps.logger?.info?.(
             `[dispatch] Dispatched PR AI Factory review: ${item.repo} #${item.number} sha=${shortSha(item.headSha!)}`,
