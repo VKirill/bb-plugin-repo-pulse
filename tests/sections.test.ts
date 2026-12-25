@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { resolveRoute, sectionLabel, type Section } from "../sections";
+import {
+  resolveRoute,
+  sectionLabel,
+  type Section,
+} from "../src/modules/placement/index";
 const parent: Section = {
   id: "parent",
   projectId: "p",

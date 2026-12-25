@@ -2,9 +2,9 @@
 import { it, expect, vi } from "vitest";
 import { fireEvent, waitFor } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { configSchema } from "../core";
+import { configSchema } from "../src/modules/settings/index";
 import { toast } from "sonner";
-import { ru } from "../messages";
+import { ru } from "../src/shared/messages";
 it("renders Russian analysis-first BB and blocks bulk dispatch in launch preview", async () => {
   document.documentElement.lang = "en";
   document.documentElement.setAttribute("data-pk-lang", "ru");

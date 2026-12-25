@@ -9,7 +9,7 @@ import {
   strings,
   errorText,
   mountChromeLocalization,
-} from "../i18n";
+} from "../src/shared/i18n";
 afterEach(() => {
   document.body.innerHTML = "";
   document.documentElement.lang = "en";
@@ -65,7 +65,6 @@ describe("complete interface localization", () => {
     const violations: string[] = [];
     for (const filename of [
       "app.tsx",
-      "repository-sections.tsx",
       "src/modules/placement/ui/repository-sections.tsx",
     ]) {
       const source = ts.createSourceFile(

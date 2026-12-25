@@ -1,7 +1,7 @@
 import { it, expect } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
-import { configSchema } from "../core";
+import { configSchema } from "../src/modules/settings/index";
 it("classifies all five PRs equally, caches completed evidence, and surfaces other failures even for a disabled plugin", async () => {
   const original = globalThis.fetch;
   const numbers = [582, 583, 584, 585, 588];

@@ -1,15 +1,18 @@
 import { it, expect, describe } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
+import { configSchema } from "../src/modules/settings/index";
 import {
   actionable,
   isBot,
   marketplaceRepo,
   installedRepo,
-  configSchema,
   githubItem,
-} from "../core";
-import { DEFAULT_CONTRACT, LEGACY_CONTRACT } from "../agent-contract";
+} from "../src/modules/activity/index";
+import {
+  DEFAULT_CONTRACT,
+  LEGACY_CONTRACT,
+} from "../src/contracts/agent-contract";
 
 it("separates dependency bots, calm marketplace waiting and muted/disabled items from action", () => {
   const item = githubItem("owner/repo", "issue", {

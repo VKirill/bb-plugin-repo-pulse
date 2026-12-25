@@ -4,8 +4,9 @@ import {
   analysisPrompt,
   completion,
   decisionPrompt,
-} from "../workflow";
-import { configSchema, githubItem } from "../core";
+} from "../src/modules/review/index";
+import { configSchema } from "../src/modules/settings/index";
+import { githubItem } from "../src/modules/activity/index";
 const item = githubItem("owner/repo", "issue", {
   id: 1,
   number: 1,

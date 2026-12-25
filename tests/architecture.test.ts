@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
@@ -139,6 +139,22 @@ describe("Structured Modules architecture boundaries", () => {
   });
 
   it("keeps src modules independent from root legacy shims", () => {
+    const legacyFiles = [
+      "core.ts",
+      "checks.ts",
+      "workflow.ts",
+      "schedule.ts",
+      "sections.ts",
+      "agent-contract.ts",
+      "i18n.ts",
+      "messages.ts",
+      "repository-sections.tsx",
+    ];
+    const existingShims = legacyFiles.filter((file) =>
+      existsSync(path.join(root, file)),
+    );
+    expect(existingShims).toEqual([]);
+
     const legacyNames = [
       "core",
       "sections",
@@ -148,6 +164,7 @@ describe("Structured Modules architecture boundaries", () => {
       "agent-contract",
       "i18n",
       "messages",
+      "repository-sections",
     ];
     const legacyPaths = new Set(
       legacyNames.map((name) => normalize(path.join(root, name))),

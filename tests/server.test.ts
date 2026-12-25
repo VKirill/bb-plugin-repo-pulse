@@ -4,7 +4,8 @@ import {
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
-import { configSchema, githubItem } from "../core";
+import { configSchema } from "../src/modules/settings/index";
+import { githubItem } from "../src/modules/activity/index";
 const first = githubItem("owner/repo", "issue", {
   id: 1,
   number: 1,

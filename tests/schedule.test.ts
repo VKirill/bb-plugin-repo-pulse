@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { configSchema } from "../core";
-import { nextCheck, startupDue, scheduleSchema } from "../schedule";
+import { configSchema } from "../src/modules/settings/index";
+import {
+  nextCheck,
+  startupDue,
+  scheduleSchema,
+} from "../src/modules/schedule/index";
 import plugin from "../server";
 
 afterEach(() => {

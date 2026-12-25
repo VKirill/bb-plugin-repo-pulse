@@ -1,12 +1,12 @@
 import { it, expect, describe } from "vitest";
-import { maintainerGateOnly } from "../checks";
+import { maintainerGateOnly } from "../src/modules/checks/index";
 import {
   actionable,
-  Github,
   githubItem,
   mergeItem,
   threadStatus,
-} from "../core";
+} from "../src/modules/activity/index";
+import { Github } from "../src/modules/activity/server/repositories/github-client";
 const message =
   'Frozen v1 entries changed. changed entries: file-gateway\nAdd the "v1-change" label if the change is intentional.';
 const generic = [
