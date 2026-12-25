@@ -161,6 +161,7 @@ async function setupAutomationHost(
   ];
   let spawnCount = 0;
   const threadStatuses = new Map<string, string>();
+  const threadProviders = new Map<string, string>();
   const h = createFakePluginHost({
     settings: { githubToken: "test-only" },
     pluginId: "repo-pulse",
@@ -191,15 +192,19 @@ async function setupAutomationHost(
         },
       },
       threads: {
-        spawn: async () => {
+        spawn: async (input: any) => {
           const id = spawnCount++ === 0 ? "thr_root" : `thr_${spawnCount}`;
           threadStatuses.set(id, "active");
+          if (input?.providerId) threadProviders.set(id, input.providerId);
           return { id } as any;
         },
         get: async (input: any) =>
           makeThreadResponse({
             id: input.threadId,
             status: threadStatuses.get(input.threadId) ?? "idle",
+            ...(threadProviders.has(input.threadId)
+              ? { providerId: threadProviders.get(input.threadId) }
+              : {}),
           }),
         send: async (input: any) => {
           threadStatuses.set(input.threadId, "active");

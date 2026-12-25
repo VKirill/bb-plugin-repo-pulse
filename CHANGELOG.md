@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.1 — 2026-12-25
+
+- Keep `pr-run` state alive across intermediate `thread.idle` events (such as `update_environment_directory` worktree switches) so fixer/merge/review threads that resume on a follow-up turn complete normally instead of dropping `REPO_PULSE_RESULT: ready` / `done`; `reconcile()` also recovers deferred runs once a terminal marker appears.
+- Honor updated agent configuration on already-started PRs: `dispatchPrPhase` now spawns a fresh thread when `provider` / `fixerProvider` changes instead of continuing an old provider's thread, and passes the current `model` and `reasoningLevel` on same-provider `threads.send` continuations.
+- Instruct maintainer takeover and main-branch fix prompts not to call `update_environment_directory` for temporary worktrees (run commands in the worktree via `git -C` or a subshell instead).
+
 ## 0.8.0 — 2026-12-22
 
 - Split the reviewer and the fixer: new optional settings `fixerProvider`, `fixerModel` and `fixerReasoning` run every code-changing phase (maintainer fix, maintainer merge, Green-Lane merge, post-merge release, main-branch fix, issue autopilot) on a separate agent in its own PR thread (`fixerThreadId`), while reviews and failure diagnosis stay on the main agent. Empty `fixerProvider` keeps the previous single-agent behavior.

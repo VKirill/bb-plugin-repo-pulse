@@ -78,9 +78,23 @@ const prRunSchema = z.object({
   ]),
   itemId: z.string(),
   headSha: z.string(),
+  unfinished: z.boolean().optional(),
 });
 type PrRun = z.infer<typeof prRunSchema>;
 type PrPhase = PrRun["phase"];
+
+const prPhaseActiveStatus = (phase: PrPhase): Item["status"] =>
+  phase === "review" || phase === "failure_feedback"
+    ? "analysis"
+    : "implementing";
+
+const hasTerminalPrOutput = (
+  phase: PrPhase,
+  text: string | null | undefined,
+): boolean =>
+  phase === "review"
+    ? parseReviewVerdict(text) !== undefined
+    : prCompletion(text) !== undefined;
 
 type Logger = {
   info?: (message: string) => void;
@@ -328,14 +342,41 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     else await deps.kv.set(prRunKey(threadId), null);
   }
 
+  async function deferOrClearPrRun(
+    threadId: string,
+    prRun: PrRun,
+    terminalEvent: boolean,
+  ) {
+    if (terminalEvent) await clearPrRun(threadId);
+    else await deps.kv.set(prRunKey(threadId), { ...prRun, unfinished: true });
+  }
+
   async function handleThreadIdleOrDone(
     threadId: string,
     assistantText: string | null | undefined,
     isActive: boolean,
+    terminalEvent = false,
   ) {
     if (isActive) {
-      for (const item of deps.items.values())
-        if (ownsThread(item, threadId)) await put(threadStatus(item, true));
+      const prRun = await readPrRun(threadId);
+      if (prRun?.unfinished) {
+        await deps.kv.set(prRunKey(threadId), { ...prRun, unfinished: false });
+      }
+      for (const item of deps.items.values()) {
+        if (!ownsThread(item, threadId)) continue;
+        if (prRun && item.id === prRun.itemId && prRun.unfinished) {
+          const nextReasons = (item.riskReasons ?? []).filter(
+            (reason) => reason !== "takeoverBlocked",
+          );
+          await put({
+            ...item,
+            status: prPhaseActiveStatus(prRun.phase),
+            ...(item.riskReasons ? { riskReasons: nextReasons } : {}),
+          });
+        } else {
+          await put(threadStatus(item, true));
+        }
+      }
       publish();
       return;
     }
@@ -344,11 +385,11 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     const prRun = await readPrRun(threadId);
     const automationItem = prRun ? deps.items.get(prRun.itemId) : undefined;
     if (prRun && automationItem && ownsThread(automationItem, threadId)) {
-      await clearPrRun(threadId);
       const item = automationItem;
       if (prRun.phase === "failure_feedback") {
         const result = prCompletion(assistantText);
         if (result === "feedback_sent") {
+          await clearPrRun(threadId);
           await put({
             ...item,
             status: "waiting",
@@ -358,6 +399,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] PR failure feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
+          await deferOrClearPrRun(threadId, prRun, terminalEvent);
           await put({ ...item, status: "awaiting_decision" });
           deps.logger?.warn?.(
             `[dispatch] PR failure feedback unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
@@ -402,6 +444,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] PR review omitted previous finding verification: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} open=${gate.openCount}`,
           );
         if (!item.headSha || item.headSha !== prRun.headSha) {
+          await clearPrRun(threadId);
           deps.logger?.warn?.(
             `[dispatch] Blocked green-lane merge because PR head SHA changed during review: ${item.repo} #${item.number} reviewed=${shortSha(prRun.headSha)} current=${shortSha(item.headSha ?? "unknown")}`,
           );
@@ -420,6 +463,8 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           publish();
           return;
         }
+        if (verdict) await clearPrRun(threadId);
+        else await deferOrClearPrRun(threadId, prRun, terminalEvent);
         const risk = evaluatePrRisk({
           author: item.author,
           owner: config.owner,
@@ -527,7 +572,16 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       if (prRun.phase === "maintainer_takeover" && prCompletion(assistantText) === "ready") {
         // Fixes are pushed; the independent reviewer verifies the new head
         // before the maintainer merge stage may merge it.
-        await put({ ...item, status: "waiting", takeoverPending: true });
+        await clearPrRun(threadId);
+        const nextReasons = (item.riskReasons ?? []).filter(
+          (reason) => reason !== "takeoverBlocked",
+        );
+        await put({
+          ...item,
+          status: "waiting",
+          takeoverPending: true,
+          ...(item.riskReasons ? { riskReasons: nextReasons } : {}),
+        });
         deps.logger?.info?.(
           `[dispatch] Maintainer fixes ready for verification: ${item.repo} #${item.number} startSha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
         );
@@ -538,10 +592,15 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       if (prRun.phase === "maintainer_merge") {
         const result = prCompletion(assistantText);
         if (result === "done") {
+          await clearPrRun(threadId);
+          const nextReasons = (item.riskReasons ?? []).filter(
+            (reason) => reason !== "takeoverBlocked",
+          );
           await put({
             ...item,
             status: "done",
             takeoverPending: false,
+            ...(item.riskReasons ? { riskReasons: nextReasons } : {}),
             ...(item.mergeCommitSha
               ? { releasedMergeSha: item.mergeCommitSha }
               : {}),
@@ -550,6 +609,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] Maintainer merge merged and released: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else if (result === "needs_fix") {
+          await clearPrRun(threadId);
           deps.logger?.warn?.(
             `[dispatch] Maintainer merge found PR defects, back to fixer: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
           );
@@ -561,6 +621,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             riskReasons: item.riskReasons ?? [],
           });
         } else {
+          await deferOrClearPrRun(threadId, prRun, terminalEvent);
           await put({
             ...item,
             status: "awaiting_decision",
@@ -583,9 +644,14 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       if (prRun.phase === "maintainer_takeover") {
         const result = prCompletion(assistantText);
         if (result === "done") {
+          await clearPrRun(threadId);
+          const nextReasons = (item.riskReasons ?? []).filter(
+            (reason) => reason !== "takeoverBlocked",
+          );
           await put({
             ...item,
             status: "done",
+            ...(item.riskReasons ? { riskReasons: nextReasons } : {}),
             ...(item.mergeCommitSha
               ? { releasedMergeSha: item.mergeCommitSha }
               : {}),
@@ -594,6 +660,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] Maintainer takeover merged and released: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
+          await deferOrClearPrRun(threadId, prRun, terminalEvent);
           await put({
             ...item,
             status: "awaiting_decision",
@@ -619,6 +686,8 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
 
       if (prRun.phase === "main_fix") {
         const result = prCompletion(assistantText);
+        if (result === "done") await clearPrRun(threadId);
+        else await deferOrClearPrRun(threadId, prRun, terminalEvent);
         await put({
           ...item,
           lastFixSha: prRun.headSha,
@@ -647,6 +716,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       if (prRun.phase === "post_merge_release") {
         const result = prCompletion(assistantText);
         if (result === "done") {
+          await clearPrRun(threadId);
           await put({
             ...item,
             status: "done",
@@ -656,6 +726,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] Post-merge release finished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
+          await deferOrClearPrRun(threadId, prRun, terminalEvent);
           await put({ ...item, status: "awaiting_decision" });
           deps.logger?.warn?.(
             `[dispatch] Post-merge release unfinished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
@@ -671,6 +742,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
 
       const result = prCompletion(assistantText);
       if (result === "done") {
+        await clearPrRun(threadId);
         await put({
           ...item,
           status: "done",
@@ -682,6 +754,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           `[dispatch] Green-lane merge finished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
         );
       } else if (result === "feedback_sent") {
+        await clearPrRun(threadId);
         await put({
           ...item,
           status: "waiting",
@@ -691,6 +764,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           `[dispatch] Green-lane test feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
         );
       } else {
+        await deferOrClearPrRun(threadId, prRun, terminalEvent);
         await put({ ...item, status: "awaiting_decision" });
         deps.logger?.warn?.(
           `[dispatch] Green-lane merge unfinished: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
@@ -730,9 +804,44 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   async function reconcile() {
     const handled = new Set<string>();
     for (const item of [...deps.items.values()]) {
-      if (!activePhase(item.status)) continue;
       const ids = itemThreadIds(item);
       if (ids.length === 0) continue;
+      if (!activePhase(item.status)) {
+        // Recover PR phases parked after an intermediate idle (for example,
+        // update_environment_directory switching to a worktree) once the thread
+        // resumes or finishes with a terminal marker.
+        if (item.status !== "awaiting_decision") continue;
+        try {
+          let pendingTarget: string | undefined;
+          let pendingRun: PrRun | undefined;
+          for (const id of ids) {
+            const run = await readPrRun(id);
+            if (run?.unfinished && run.itemId === item.id) {
+              pendingTarget = id;
+              pendingRun = run;
+              break;
+            }
+          }
+          if (!pendingTarget || !pendingRun || handled.has(pendingTarget))
+            continue;
+          const thread = await deps.threads.get({ threadId: pendingTarget });
+          if (isActiveThread(thread.status)) {
+            handled.add(pendingTarget);
+            await handleThreadIdleOrDone(pendingTarget, undefined, true);
+            continue;
+          }
+          let output: string | null | undefined;
+          try {
+            output = (await deps.threads.output({ threadId: pendingTarget }))
+              .output;
+          } catch {}
+          if (hasTerminalPrOutput(pendingRun.phase, output)) {
+            handled.add(pendingTarget);
+            await handleThreadIdleOrDone(pendingTarget, output, false);
+          }
+        } catch {}
+        continue;
+      }
       try {
         // A PR can own a reviewer and a fixer thread; it is finished only when
         // neither runs, and the thread holding the PR phase reports for it.
@@ -1369,7 +1478,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         const thread = await deps.threads.get({
           threadId: existingThreadId,
         });
-        continueExisting = !isActiveThread(thread.status);
+        const providerMatches =
+          !thread.providerId || thread.providerId === agent.provider;
+        continueExisting = !isActiveThread(thread.status) && providerMatches;
       } catch {
         continueExisting = false;
       }
@@ -1407,6 +1518,8 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             },
           ],
           mode: "start",
+          model: agent.model,
+          reasoningLevel: agent.reasoning,
           permissionMode: config.permission,
           pluginSubmission: {
             pluginId: "repo-pulse",
@@ -1425,6 +1538,8 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       );
       return { threadId };
     }
+
+    if (existingThreadId) await clearPrRun(existingThreadId);
 
     const thread = await deps.threads.spawn({
       projectId: input.route.projectId,
@@ -2165,6 +2280,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       payload.thread.id,
       payload.lastAssistantText,
       event === "thread.active",
+      event === "thread.failed" ||
+        event === "thread.archived" ||
+        event === "thread.deleted",
     );
   }
 

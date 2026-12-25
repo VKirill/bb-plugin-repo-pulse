@@ -150,6 +150,8 @@ async function setupHost(
   const rows = sections.map((section) => ({ ...section }));
   let spawned = 0;
   const statuses = new Map<string, string>();
+  const providers = new Map<string, string>();
+  const outputs = new Map<string, string>();
   const h = createFakePluginHost({
     settings: { githubToken: "test-only" },
     pluginId: "repo-pulse",
@@ -191,16 +193,23 @@ async function setupHost(
         },
       },
       threads: {
-        spawn: async () => {
+        spawn: async (input: any) => {
           const id = `thr_${++spawned}`;
           statuses.set(id, "active");
+          if (input?.providerId) providers.set(id, input.providerId);
           return { id } as any;
         },
         get: async (input: any) =>
           makeThreadResponse({
             id: input.threadId,
             status: statuses.get(input.threadId) ?? "idle",
+            ...(providers.has(input.threadId)
+              ? { providerId: providers.get(input.threadId) }
+              : {}),
           }),
+        output: async (input: any) => ({
+          output: outputs.get(input.threadId) ?? "",
+        }) as any,
         send: async (input: any) => {
           statuses.set(input.threadId, "active");
           return {} as any;
@@ -238,7 +247,17 @@ async function setupHost(
       lastAssistantText: text,
     });
   };
-  return { h, idle };
+  const active = async (threadId: string) => {
+    statuses.set(threadId, "active");
+    await h.harness.behavior.emitThreadEvent("thread.active", {
+      thread: makeThreadResponse({
+        id: threadId,
+        status: "active",
+        ...(providers.has(threadId) ? { providerId: providers.get(threadId) } : {}),
+      }),
+    });
+  };
+  return { h, idle, active, outputs };
 }
 
 const calls = (h: FakePluginHost, path: string) =>
@@ -758,6 +777,104 @@ describe("Maintainer takeover", () => {
     const current = await pr(h);
     expect(current.status).toBe("awaiting_decision");
     expect(current.riskReasons).toContain("takeoverBlocked");
+  });
+
+  it("keeps prRun alive across an intermediate idle (worktree switch) and completes when ready arrives", async () => {
+    begin();
+    const f = fixture();
+    installFetch(f);
+    const { h, idle, active } = await setupHost({ takeover: true, fixer: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    expect(prompts(h)[1]).toContain("do not call update_environment_directory");
+
+    // Intermediate turn ends (e.g. agent switched worktree via update_environment_directory).
+    await idle("thr_2", "Переключаюсь в worktree для проверки.");
+    expect(await pr(h)).toMatchObject({ status: "awaiting_decision" });
+    expect((await pr(h)).riskReasons).toContain("takeoverBlocked");
+
+    // BB automatically starts the next turn in the worktree, then finishes with ready.
+    await active("thr_2");
+    expect(await pr(h)).toMatchObject({ status: "implementing" });
+    expect((await pr(h)).riskReasons ?? []).not.toContain("takeoverBlocked");
+
+    await idle("thr_2", "Все проверки прошли\nREPO_PULSE_RESULT: ready");
+    expect(await pr(h)).toMatchObject({
+      status: "waiting",
+      takeoverPending: true,
+    });
+    expect((await pr(h)).riskReasons ?? []).not.toContain("takeoverBlocked");
+
+    // Next poll merges the already-approved unchanged head automatically.
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
+      "REPO PULSE — MAINTAINER MERGE STAGE",
+    );
+  });
+
+  it("recovers an unfinished prRun via reconcile() when final ready output exists on disk", async () => {
+    begin();
+    const f = fixture();
+    installFetch(f);
+    const { h, idle, outputs } = await setupHost({ takeover: true, fixer: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    await idle("thr_2", "Промежуточный ход без маркера.");
+    expect((await pr(h)).status).toBe("awaiting_decision");
+
+    // Simulate final turn finishing while a live event was missed.
+    outputs.set("thr_2", "Готово после перезапуска\nREPO_PULSE_RESULT: ready");
+    await h.harness.behavior.callRpc("list", null);
+    expect(await pr(h)).toMatchObject({
+      status: "waiting",
+      takeoverPending: true,
+    });
+  });
+
+  it("spawns a fresh thread when configured provider changes and passes updated model/reasoning on same-provider sends", async () => {
+    begin();
+    const f = fixture();
+    installFetch(f);
+    const { h, idle } = await setupHost({ takeover: true, fixer: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
+
+    // Update config: reviewer model/reasoning changed on same provider (codex);
+    // fixer switched provider from devin to antigravity-pool.
+    const cfg = (await h.harness.behavior.callRpc("config", null)) as any;
+    await h.harness.behavior.callRpc("save_config", {
+      ...cfg,
+      model: "gpt-6.3-astra",
+      reasoning: "xhigh",
+      fixerProvider: "antigravity-pool",
+      fixerModel: "gemini-4-neon",
+      fixerReasoning: "high",
+    });
+
+    f.headSha = "sha_b";
+    await h.harness.behavior.callRpc("refresh", null);
+    const reviewSend = calls(h, "threads.send").at(-1);
+    expect(reviewSend.threadId).toBe("thr_1");
+    expect(reviewSend.model).toBe("gpt-6.3-astra");
+    expect(reviewSend.reasoningLevel).toBe("xhigh");
+
+    // Reviewer approves -> merge dispatches on NEW provider (fresh thread, not old devin thr_2).
+    await idle("thr_1", "Правки верны\nREPO_PULSE_VERDICT: approve_auto");
+    const spawns = calls(h, "threads.spawn");
+    expect(spawns).toHaveLength(3);
+    expect(spawns[2]).toMatchObject({
+      providerId: "antigravity-pool",
+      model: "gemini-4-neon",
+      reasoningLevel: "high",
+    });
+    expect((await pr(h)).fixerThreadId).toBe("thr_3");
   });
 
   it("keeps product and scope decisions with the owner", async () => {
