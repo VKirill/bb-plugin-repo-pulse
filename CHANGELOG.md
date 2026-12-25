@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.3 — 2026-12-26
+
+- Preserve `pr-run` across non-terminal intermediate `thread.idle` pauses during `maintainer_takeover` (even after pushing a new commit): `handleUnfinishedPrPhase` now verifies a terminal event or provider error before running GitHub reconciliation, and `reconcilePrWithGithub` never aborts `maintainer_takeover` on an expected head SHA move — preventing lost `REPO_PULSE_RESULT: ready` transitions.
+- Add a one-time KV-guarded recovery (`legacy-takeover-recovery:v1`) for open PRs already stuck in `awaiting_decision` with `takeoverBlocked` from earlier versions: reconciles each once against GitHub and re-enters the normal path when there is no owner decision and no protected-path/untrusted policy veto, without unlocking future failures.
+
 ## 0.8.2 — 2026-12-25
 
 - Require an explicit `approve_auto` verdict alongside `openCount === 0` in `evaluateReviewGate`: `request_changes` and missing/unparsed verdicts never synthesize automatic approval.
