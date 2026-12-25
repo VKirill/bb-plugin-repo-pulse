@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.2 — 2026-12-25
+
+- Require an explicit `approve_auto` verdict alongside `openCount === 0` in `evaluateReviewGate`: `request_changes` and missing/unparsed verdicts never synthesize automatic approval.
+- Veto `maintainer_takeover` and `maintainer_merge` for external PRs touching `protectedPaths` (such as `.github/workflows/` or `package.json`) and for `untrustedAuthor` when `allowUntrustedGreenLane` is disabled, while allowing review and author feedback to continue normally; also gate `pendingTakeoverAction` merge strictly on `prChecksState === "passing"` and re-verify policy vetoes before dispatching merge.
+- Advance immediately after `maintainer_takeover` emits `REPO_PULSE_RESULT: ready` by fetching live single-PR metadata/checks from GitHub instead of waiting up to `intervalMinutes` for the next scheduled poll.
+- Reconcile live GitHub PR and published Release state (`Github.isCommitReleased` via tag commit compare) on any failed or unfinished automated PR turn before parking in `awaiting_decision` — resolving already-merged and released PRs directly to `done` (preventing post-release 404 stalls like PR #46 / `v0.24.0`), guarding closed-PR polling when metadata fetch fails, and applying a bounded 2-retry limit for transient provider failures.
+
 ## 0.8.1 — 2026-12-25
 
 - Keep `pr-run` state alive across intermediate `thread.idle` events (such as `update_environment_directory` worktree switches) so fixer/merge/review threads that resume on a follow-up turn complete normally instead of dropping `REPO_PULSE_RESULT: ready` / `done`; `reconcile()` also recovers deferred runs once a terminal marker appears.
