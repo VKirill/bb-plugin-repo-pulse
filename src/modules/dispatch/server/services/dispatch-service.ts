@@ -68,6 +68,13 @@ const activeThreadStatuses = ["active", "starting", "pending", "stopping"];
 const isActiveThread = (status: string) => activeThreadStatuses.includes(status);
 
 const MAX_FAILURE_RETRIES = 2;
+const LEGACY_TAKEOVER_RECOVERY_KEY = "legacy-takeover-recovery:v1";
+
+type LegacyTakeoverRecoveryState = {
+  initializedAt: string;
+  pendingIds: string[];
+  processedIds: string[];
+};
 
 export const isProviderFailureText = (
   text: string | null | undefined,
@@ -472,6 +479,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       }
       if (
         prRun.phase !== "post_merge_release" &&
+        prRun.phase !== "maintainer_takeover" &&
         typeof pull?.head?.sha === "string" &&
         pull.head.sha &&
         pull.head.sha !== prRun.headSha
@@ -670,8 +678,13 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     assistantText: string | null | undefined,
     terminalEvent: boolean,
   ): Promise<boolean> {
+    if (!terminalEvent && !isProviderFailureText(assistantText)) {
+      deps.logger?.info?.(
+        `[dispatch] [FIX] Preserving PR run across non-terminal idle pause: phase=${prRun.phase} repo=${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+      );
+      return false;
+    }
     if (await reconcilePrWithGithub(item, prRun, threadId)) return true;
-    if (!terminalEvent && !isProviderFailureText(assistantText)) return false;
     const attempts = await readPrRetries(item.id, prRun.phase, prRun.headSha);
     if (attempts >= MAX_FAILURE_RETRIES) {
       await clearPrRun(threadId);
@@ -2372,6 +2385,239 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     return { threadId: thread.id };
   }
 
+  async function recoverLegacyTakeoverBlockedPrs(
+    github: () => Promise<Awaited<ReturnType<typeof createGithub>>>,
+  ) {
+    const config = deps.getConfig();
+    let state = await deps.kv.get<LegacyTakeoverRecoveryState>(
+      LEGACY_TAKEOVER_RECOVERY_KEY,
+    );
+    if (
+      !state ||
+      !Array.isArray(state.pendingIds) ||
+      !Array.isArray(state.processedIds)
+    ) {
+      const legacyIds = [...deps.items.values()]
+        .filter(
+          (item) =>
+            item.kind === "pr" &&
+            item.sourceRepo !== "get-bb/marketplace" &&
+            !item.closed &&
+            item.status === "awaiting_decision" &&
+            !item.decision &&
+            (item.riskReasons ?? []).includes("takeoverBlocked"),
+        )
+        .map((item) => item.id);
+      state = {
+        initializedAt: new Date().toISOString(),
+        pendingIds: legacyIds,
+        processedIds: [],
+      };
+      await deps.kv.set(LEGACY_TAKEOVER_RECOVERY_KEY, state);
+      if (legacyIds.length > 0)
+        deps.logger?.info?.(
+          `[dispatch] [FIX] Initialized one-time legacy takeoverBlocked recovery: count=${legacyIds.length}`,
+        );
+    }
+    if (state.pendingIds.length === 0) return;
+
+    const processed = new Set(state.processedIds);
+    const remaining: string[] = [];
+    let changed = false;
+
+    for (const id of state.pendingIds) {
+      if (processed.has(id)) continue;
+      const item = deps.items.get(id);
+      if (
+        !item ||
+        item.kind !== "pr" ||
+        item.sourceRepo === "get-bb/marketplace" ||
+        item.closed ||
+        item.decision ||
+        item.status !== "awaiting_decision" ||
+        !(item.riskReasons ?? []).includes("takeoverBlocked")
+      ) {
+        processed.add(id);
+        continue;
+      }
+
+      let hasActiveThread = false;
+      for (const tid of itemThreadIds(item)) {
+        try {
+          const thread = await deps.threads.get({ threadId: tid });
+          if (isActiveThread(thread.status)) {
+            hasActiveThread = true;
+            break;
+          }
+        } catch {}
+      }
+      if (hasActiveThread) {
+        remaining.push(id);
+        continue;
+      }
+
+      try {
+        const { api } = await github();
+        const pull = await api.get(`/repos/${item.repo}/pulls/${item.number}`);
+        const cleanReasons = (item.riskReasons ?? []).filter(
+          (reason) =>
+            reason !== "takeoverBlocked" && reason !== "takeoverRoundLimit",
+        );
+
+        if (
+          pull?.merged === true &&
+          typeof pull.merge_commit_sha === "string" &&
+          pull.merge_commit_sha
+        ) {
+          const mergedAt =
+            typeof pull.merged_at === "string" && pull.merged_at
+              ? pull.merged_at
+              : new Date().toISOString();
+          const mergeCommitSha = pull.merge_commit_sha;
+          const release = await api
+            .isCommitReleased(item.repo, mergeCommitSha)
+            .catch(() => ({ released: false as const }));
+          await put({
+            ...item,
+            closed: true,
+            mergedAt,
+            mergeCommitSha,
+            takeoverPending: false,
+            ...(release.released
+              ? { releasedMergeSha: mergeCommitSha, status: "done" as const }
+              : { status: "waiting" as const }),
+            riskReasons: cleanReasons,
+          });
+          deps.logger?.info?.(
+            `[dispatch] [FIX] Legacy takeoverBlocked PR reconciled as merged: ${item.repo} #${item.number} released=${release.released}`,
+          );
+          processed.add(id);
+          changed = true;
+          continue;
+        }
+
+        if (pull?.state === "closed") {
+          await put({
+            ...item,
+            closed: true,
+            takeoverPending: false,
+            status: "done",
+            riskReasons: cleanReasons,
+          });
+          deps.logger?.info?.(
+            `[dispatch] [FIX] Legacy takeoverBlocked PR reconciled as closed: ${item.repo} #${item.number}`,
+          );
+          processed.add(id);
+          changed = true;
+          continue;
+        }
+
+        const headSha =
+          typeof pull?.head?.sha === "string" && pull.head.sha
+            ? pull.head.sha
+            : item.headSha;
+        const isDraft = Boolean(pull?.draft);
+        let prFiles = item.prFiles ?? [];
+        let prChangedLines = item.prChangedLines ?? 0;
+        try {
+          const files = await api.pages(
+            `/repos/${item.repo}/pulls/${item.number}/files`,
+          );
+          prFiles = files
+            .map((entry: any) => entry?.filename)
+            .filter((name: unknown): name is string => typeof name === "string");
+          prChangedLines = files.reduce(
+            (sum: number, entry: any) =>
+              sum +
+              (typeof entry?.additions === "number" ? entry.additions : 0) +
+              (typeof entry?.deletions === "number" ? entry.deletions : 0),
+            0,
+          );
+        } catch {}
+
+        let prChecksState = item.prChecksState ?? "pending";
+        let checksAwaitingApproval = Boolean(item.checksAwaitingApproval);
+        let failedCheckNames = item.failedCheckNames ?? [];
+        if (headSha) {
+          try {
+            const [checkRuns, commitStatus] = await Promise.all([
+              api.checkRuns(item.repo, headSha),
+              api.commitStatus(item.repo, headSha).catch(() => null),
+            ]);
+            const summary = summarizePrChecks(
+              headSha,
+              checkRuns,
+              commitStatus,
+              config.prAutomation.requiredChecks,
+            );
+            prChecksState = summary.state;
+            failedCheckNames = summary.failedChecks.map((check) => check.name);
+          } catch {}
+        }
+
+        const policyRisk = evaluatePrRisk({
+          author: item.author,
+          owner: config.owner,
+          changedFiles: prFiles,
+          changedLines: prChangedLines,
+          checksState: prChecksState,
+          checksAwaitingApproval,
+          reviewVerdict: "approve_auto",
+          isDraft,
+          isMarketplace: false,
+          policy: config.prAutomation,
+        });
+
+        if (hasTakeoverVetoReason(policyRisk.reasons)) {
+          deps.logger?.info?.(
+            `[dispatch] [FIX] Legacy takeoverBlocked PR kept awaiting_decision due to policy veto: ${item.repo} #${item.number} reasons=${policyRisk.reasons.join(",")}`,
+          );
+          processed.add(id);
+          continue;
+        }
+
+        const {
+          lastReviewedSha: _lastReviewedSha,
+          lastTakeoverSha: _lastTakeoverSha,
+          lastFeedbackSha: _lastFeedbackSha,
+          reviewVerdict: _reviewVerdict,
+          ...baseItem
+        } = item;
+        await put({
+          ...baseItem,
+          ...(headSha ? { headSha } : {}),
+          isDraft,
+          prFiles,
+          prChangedLines,
+          prChecksState,
+          checksAwaitingApproval,
+          failedCheckNames,
+          status: "new",
+          takeoverPending: false,
+          takeoverRounds: 0,
+          riskReasons: cleanReasons,
+        });
+        deps.logger?.info?.(
+          `[dispatch] [FIX] Recovered legacy takeoverBlocked PR once: ${item.repo} #${item.number} sha=${shortSha(headSha ?? "unknown")} checks=${prChecksState}`,
+        );
+        processed.add(id);
+        changed = true;
+      } catch (error) {
+        deps.logger?.warn?.(
+          `[dispatch] [FIX] Legacy takeoverBlocked recovery deferred on GitHub error: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+        );
+        remaining.push(id);
+      }
+    }
+
+    await deps.kv.set(LEGACY_TAKEOVER_RECOVERY_KEY, {
+      initializedAt: state.initializedAt,
+      pendingIds: remaining,
+      processedIds: [...processed],
+    });
+    if (changed) publish();
+  }
+
   async function runPrAutomation() {
     const config = deps.getConfig();
     if (!config.prAutomation.enabled) return;
@@ -2392,6 +2638,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     };
 
     try {
+      await recoverLegacyTakeoverBlockedPrs(github);
       const repos = new Set<string>();
       const candidates = [...deps.items.values()].filter(
         (item) =>

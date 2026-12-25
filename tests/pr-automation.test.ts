@@ -153,6 +153,7 @@ async function setupAutomationHost(
   options: {
     prompt?: string;
     prAutomation?: Record<string, unknown>;
+    kv?: Record<string, unknown>;
   } = {},
 ) {
   const sections: Section[] = [
@@ -214,6 +215,10 @@ async function setupAutomationHost(
       },
     },
   });
+  if (options.kv) {
+    for (const [key, value] of Object.entries(options.kv))
+      await h.bb.storage.kv.set(key, value);
+  }
   await plugin(h.bb);
   await h.harness.behavior.callRpc(
     "save_config",
@@ -1443,6 +1448,242 @@ describe("PR automation lifecycle", () => {
           message.includes("PR phase retry limit exhausted"),
         ),
       ).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("preserves maintainer_takeover ready after pushing a commit and pausing mid-turn", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const fixture = greenFixture({
+        headSha: "sha_pause_orig_1",
+        author: "owner",
+        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+      });
+      installGithubFetch(fixture);
+      h = await setupAutomationHost({
+        prAutomation: { maintainerTakeover: true },
+      });
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Needs fix\nREPO_PULSE_VERDICT: request_changes");
+      expect(sendInputs(h)).toHaveLength(1);
+      expect((await item(h)).status).toBe("implementing");
+
+      // Fixer pushes a new commit on the PR branch, then hits an intermediate
+      // thread.idle pause (no terminal marker, no provider error).
+      fixture.headSha = "sha_pause_fixed_2";
+      await emitIdle(h, "Pushed fix commit, continuing verification...");
+
+      // Thread resumes active and finishes with REPO_PULSE_RESULT: ready.
+      await h.harness.behavior.emitThreadEvent("thread.active", {
+        thread: makeThreadResponse({ id: "thr_root", status: "active" }),
+      });
+      await emitIdle(h, "All checks green\nREPO_PULSE_RESULT: ready");
+
+      expect(sendInputs(h)).toHaveLength(2);
+      const verifyPrompt = String(sendInputs(h)[1].input[0].text);
+      expect(verifyPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+      expect(verifyPrompt).toContain(
+        "MAINTAINER FIX VERIFICATION: the commits after sha_pause_orig_1",
+      );
+      expect(await item(h)).toMatchObject({
+        status: "analysis",
+        headSha: "sha_pause_fixed_2",
+        takeoverPending: true,
+      });
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("recovers legacy awaiting_decision takeoverBlocked PRs once and never a second time", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const fixture = greenFixture({
+        headSha: "sha_legacy_49",
+        author: "Karatt",
+        files: [{ filename: "src/feature.ts", additions: 350, deletions: 10 }],
+      });
+      installGithubFetch(fixture);
+      h = await setupAutomationHost({
+        prAutomation: {
+          maintainerTakeover: true,
+          allowUntrustedGreenLane: true,
+          maxTakeoverRounds: 3,
+        },
+        kv: {
+          "item:owner/repo:pr:101": {
+            id: "owner/repo:pr:101",
+            repo: "owner/repo",
+            kind: "pr",
+            number: 7,
+            author: "Karatt",
+            title: "Safe improvement",
+            url: "https://github.com/owner/repo/pull/7",
+            updated: "2026-10-16",
+            fingerprint: "legacy-fp",
+            status: "awaiting_decision",
+            closed: false,
+            headSha: "sha_legacy_49",
+            isDraft: false,
+            prChecksState: "passing",
+            checksAwaitingApproval: false,
+            failedCheckNames: [],
+            prFiles: ["src/feature.ts"],
+            prChangedLines: 360,
+            lastReviewedSha: "sha_legacy_49",
+            lastTakeoverSha: "sha_legacy_49",
+            reviewRounds: 2,
+            takeoverRounds: 3,
+            takeoverPending: false,
+            reviewVerdict: "approve_auto",
+            riskLane: "yellow_lane",
+            riskReasons: ["diffTooLarge", "takeoverBlocked"],
+          },
+        },
+      });
+
+      // First refresh after upgrade reconciles once and re-enters normal review path.
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      const afterRecovery = await item(h);
+      expect(afterRecovery.status).toBe("analysis");
+      expect(afterRecovery.riskReasons ?? []).not.toContain("takeoverBlocked");
+      expect(afterRecovery.takeoverRounds ?? 0).toBe(0);
+
+      // Suppose the PR later fails takeover retries and lands back in
+      // awaiting_decision with takeoverBlocked: subsequent refreshes must NOT
+      // auto-recover it a second time.
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      expect(sendInputs(h)).toHaveLength(1);
+      // Exhaust 2 retries -> 3rd failure parks in awaiting_decision with takeoverBlocked.
+      await emitIdle(h, "\n⚠ NOT_FOUND (code 404): error 1\n");
+      await emitIdle(h, "\n⚠ NOT_FOUND (code 404): error 2\n");
+      await emitIdle(h, "\n⚠ NOT_FOUND (code 404): error 3\n");
+      const parkedAgain = await item(h);
+      expect(parkedAgain.status).toBe("awaiting_decision");
+      expect(parkedAgain.riskReasons).toContain("takeoverBlocked");
+      const sendsBeforeSecondRefresh = sendInputs(h).length;
+      const spawnsBeforeSecondRefresh = spawnInputs(h).length;
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(spawnsBeforeSecondRefresh);
+      expect(sendInputs(h)).toHaveLength(sendsBeforeSecondRefresh);
+      expect((await item(h)).status).toBe("awaiting_decision");
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("keeps legacy takeoverBlocked PRs parked when they touch protectedPaths or have an owner decision", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      // Case 1: external PR touching protected path .github/workflows/ci.yml
+      const fixture = greenFixture({
+        headSha: "sha_protected_legacy",
+        author: "external-contributor",
+        files: [
+          {
+            filename: ".github/workflows/ci.yml",
+            additions: 12,
+            deletions: 2,
+          },
+        ],
+      });
+      installGithubFetch(fixture);
+      h = await setupAutomationHost({
+        prAutomation: {
+          maintainerTakeover: true,
+          allowUntrustedGreenLane: true,
+        },
+        kv: {
+          "item:owner/repo:pr:101": {
+            id: "owner/repo:pr:101",
+            repo: "owner/repo",
+            kind: "pr",
+            number: 7,
+            author: "external-contributor",
+            title: "Workflow tweak",
+            url: "https://github.com/owner/repo/pull/7",
+            updated: "2026-10-16",
+            fingerprint: "legacy-protected-fp",
+            status: "awaiting_decision",
+            closed: false,
+            headSha: "sha_protected_legacy",
+            isDraft: false,
+            prChecksState: "passing",
+            prFiles: [".github/workflows/ci.yml"],
+            prChangedLines: 14,
+            lastReviewedSha: "sha_protected_legacy",
+            lastTakeoverSha: "sha_protected_legacy",
+            reviewVerdict: "approve_auto",
+            riskLane: "yellow_lane",
+            riskReasons: [
+              "protectedPath:.github/workflows/",
+              "takeoverBlocked",
+            ],
+          },
+        },
+      });
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(0);
+      expect((await item(h)).status).toBe("awaiting_decision");
+
+      await h.harness.lifecycle.dispose();
+      h = undefined;
+
+      // Case 2: PR with explicit owner decision
+      const fixture2 = greenFixture({
+        headSha: "sha_decided_legacy",
+        author: "Karatt",
+        files: [{ filename: "src/feature.ts", additions: 20, deletions: 2 }],
+      });
+      installGithubFetch(fixture2);
+      h = await setupAutomationHost({
+        prAutomation: {
+          maintainerTakeover: true,
+          allowUntrustedGreenLane: true,
+        },
+        kv: {
+          "item:owner/repo:pr:101": {
+            id: "owner/repo:pr:101",
+            repo: "owner/repo",
+            kind: "pr",
+            number: 7,
+            author: "Karatt",
+            title: "Safe improvement",
+            url: "https://github.com/owner/repo/pull/7",
+            updated: "2026-10-16",
+            fingerprint: "legacy-decided-fp",
+            status: "awaiting_decision",
+            decision: "reject",
+            closed: false,
+            headSha: "sha_decided_legacy",
+            isDraft: false,
+            prChecksState: "passing",
+            prFiles: ["src/feature.ts"],
+            prChangedLines: 22,
+            lastReviewedSha: "sha_decided_legacy",
+            lastTakeoverSha: "sha_decided_legacy",
+            reviewVerdict: "approve_auto",
+            riskLane: "yellow_lane",
+            riskReasons: ["takeoverBlocked"],
+          },
+        },
+      });
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(0);
+      expect((await item(h)).status).toBe("awaiting_decision");
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
