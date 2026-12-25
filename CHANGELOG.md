@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 — 2026-12-26
+
+- Structural refactoring release (zero runtime behavior change):
+  - Migrated all 10 test suites to direct `src/` imports, removed the 9 legacy root compatibility shims (`core.ts`, `checks.ts`, `workflow.ts`, `schedule.ts`, `sections.ts`, `agent-contract.ts`, `i18n.ts`, `messages.ts`, `repository-sections.tsx`), and enforced their absence in `tests/architecture.test.ts`.
+  - Added legacy KV backward-compatibility fixture tests covering pre-`0.9.0` `config` and `item:*` snapshots (including `maxTakeoverRounds: 3`, `reviewStrategy`, `riskLane`, `takeoverBlocked`, and `reviewFindings`).
+  - Extracted pure deterministic `decideNextPrAction` / `isPrAutomationCandidate` into `src/modules/policy/models/pr-state-machine.ts` (22 unit tests) and split `dispatch-service.ts` (3,375 → 784 lines) into `pr-orchestrator.ts` (756 lines), `pr-thread-runner.ts` (1,841 lines), and thin `dispatch-service.ts` (784 lines).
+
 ## 0.8.3 — 2026-12-26
 
 - Preserve `pr-run` across non-terminal intermediate `thread.idle` pauses during `maintainer_takeover` (even after pushing a new commit): `handleUnfinishedPrPhase` now verifies a terminal event or provider error before running GitHub reconciliation, and `reconcilePrWithGithub` never aborts `maintainer_takeover` on an expected head SHA move — preventing lost `REPO_PULSE_RESULT: ready` transitions.
