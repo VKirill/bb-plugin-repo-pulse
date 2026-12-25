@@ -412,11 +412,25 @@ export function evaluateReviewGate(input: {
     };
   }
 
-  if (openCount === 0) {
+  if (openCount === 0 && input.verdict === "approve_auto") {
     return {
       parserMode: "structured",
       effectiveRoundMode,
       verdict: "approve_auto",
+      findings,
+      openCount: 0,
+      resolvedCount,
+      newBlockingCount: 0,
+      downgradedToAdvisories,
+      advisories,
+    };
+  }
+
+  if (openCount === 0 && input.verdict === undefined) {
+    return {
+      parserMode: "structured",
+      effectiveRoundMode,
+      verdict: undefined,
       findings,
       openCount: 0,
       resolvedCount,

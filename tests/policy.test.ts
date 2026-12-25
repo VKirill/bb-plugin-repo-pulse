@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   evaluatePrRisk,
+  hasTakeoverVetoReason,
+  maintainerTakeoverReason,
+  pendingTakeoverAction,
   shouldRunPostMergeRelease,
   shouldRunReview,
   shouldSendFailureFeedback,
@@ -460,5 +463,121 @@ describe("extractLogExcerpt", () => {
     );
     expect(excerpt.length).toBeLessThanOrEqual(200);
     expect(excerpt).toContain("error:");
+  });
+});
+
+describe("takeover veto and pending takeover check gate", () => {
+  it.each([
+    "prAutomationDisabled",
+    "autoMergeDisabled",
+    "draftPr",
+    "marketplacePr",
+    "headShaChanged",
+    "untrustedAuthor",
+    "protectedPath:.github/workflows/ci.yml",
+    "protectedPath:package.json",
+    "protectedPath:.env",
+  ])("flags %s as a takeover veto reason", (reason) => {
+    expect(hasTakeoverVetoReason([reason])).toBe(true);
+    expect(
+      maintainerTakeoverReason(
+        { verdict: "approve_auto", riskReasons: [reason] },
+        automation({ maintainerTakeover: true }),
+      ),
+    ).toBeUndefined();
+    expect(
+      maintainerTakeoverReason(
+        { verdict: "request_changes", riskReasons: [reason] },
+        automation({ maintainerTakeover: true }),
+      ),
+    ).toBeUndefined();
+    expect(
+      maintainerTakeoverReason(
+        { checksFailing: true, riskReasons: [reason] },
+        automation({ maintainerTakeover: true }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it("allows takeover for trusted PRs with non-veto reasons like diffTooLarge", () => {
+    const policy = automation({ maintainerTakeover: true });
+    expect(hasTakeoverVetoReason(["diffTooLarge", "checksNotPassing"])).toBe(
+      false,
+    );
+    expect(
+      maintainerTakeoverReason(
+        { verdict: "approve_auto", riskReasons: ["diffTooLarge"] },
+        policy,
+      ),
+    ).toBe("cleanReviewBlockedByPolicy");
+    expect(
+      maintainerTakeoverReason(
+        { verdict: "request_changes", riskReasons: ["diffTooLarge"] },
+        policy,
+      ),
+    ).toBe("blockingFindings");
+  });
+
+  it("vetoes untrustedAuthor when allowUntrustedGreenLane is false", () => {
+    const policy = automation({
+      maintainerTakeover: true,
+      allowUntrustedGreenLane: false,
+    });
+    const risk = evaluatePrRisk({
+      ...greenInput(),
+      author: "outside-contributor",
+      policy,
+    });
+    expect(risk.reasons).toContain("untrustedAuthor");
+    expect(hasTakeoverVetoReason(risk.reasons)).toBe(true);
+    expect(
+      maintainerTakeoverReason(
+        { verdict: "approve_auto", riskReasons: risk.reasons },
+        policy,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("only returns merge from pendingTakeoverAction when checks are passing on an unchanged approved head", () => {
+    expect(
+      pendingTakeoverAction({
+        headSha: "sha_1",
+        lastReviewedSha: "sha_1",
+        reviewVerdict: "approve_auto",
+        prChecksState: "pending",
+      }),
+    ).toBe("wait");
+    expect(
+      pendingTakeoverAction({
+        headSha: "sha_1",
+        lastReviewedSha: "sha_1",
+        reviewVerdict: "approve_auto",
+        prChecksState: "none",
+      }),
+    ).toBe("wait");
+    expect(
+      pendingTakeoverAction({
+        headSha: "sha_1",
+        lastReviewedSha: "sha_1",
+        reviewVerdict: "approve_auto",
+        prChecksState: "failing",
+      }),
+    ).toBe("refix");
+    expect(
+      pendingTakeoverAction({
+        headSha: "sha_1",
+        lastReviewedSha: "sha_1",
+        reviewVerdict: "approve_auto",
+        prChecksState: "passing",
+      }),
+    ).toBe("merge");
+    expect(
+      pendingTakeoverAction({
+        headSha: "sha_2",
+        lastReviewedSha: "sha_1",
+        reviewVerdict: "approve_auto",
+        prChecksState: "passing",
+      }),
+    ).toBe("review");
   });
 });

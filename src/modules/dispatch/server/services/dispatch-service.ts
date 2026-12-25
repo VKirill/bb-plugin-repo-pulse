@@ -18,6 +18,7 @@ import { collectFailedCheckExcerpts } from "../../../checks/server/index";
 import { summarizePrChecks } from "../../../checks/index";
 import {
   evaluatePrRisk,
+  hasTakeoverVetoReason,
   maintainerTakeoverReason,
   resumableTakeoverReason,
   reviewRoundLimitReached,
@@ -65,6 +66,14 @@ import type { Config } from "../../../settings/index";
 
 const activeThreadStatuses = ["active", "starting", "pending", "stopping"];
 const isActiveThread = (status: string) => activeThreadStatuses.includes(status);
+
+const MAX_FAILURE_RETRIES = 2;
+
+export const isProviderFailureText = (
+  text: string | null | undefined,
+): boolean =>
+  !!text &&
+  (/^\s*⚠/m.test(text) || /\bNOT_FOUND\s*\(code\s*404\)/i.test(text));
 
 const prRunSchema = z.object({
   phase: z.enum([
@@ -331,6 +340,38 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   }
 
   const prRunKey = (threadId: string) => "pr-run:" + threadId;
+  const prRetryKey = (itemId: string, phase: PrPhase, headSha: string) =>
+    `pr-retry:${itemId}:${phase}:${headSha}`;
+
+  async function readPrRetries(
+    itemId: string,
+    phase: PrPhase,
+    headSha: string,
+  ): Promise<number> {
+    const value = await deps.kv.get<number>(prRetryKey(itemId, phase, headSha));
+    return typeof value === "number" && Number.isFinite(value) && value >= 0
+      ? value
+      : 0;
+  }
+
+  async function writePrRetries(
+    itemId: string,
+    phase: PrPhase,
+    headSha: string,
+    attempts: number,
+  ) {
+    await deps.kv.set(prRetryKey(itemId, phase, headSha), attempts);
+  }
+
+  async function clearPrRetries(
+    itemId: string,
+    phase: PrPhase,
+    headSha: string,
+  ) {
+    const key = prRetryKey(itemId, phase, headSha);
+    if (deps.kv.delete) await deps.kv.delete(key);
+    else await deps.kv.set(key, null);
+  }
 
   async function readPrRun(threadId: string): Promise<PrRun | undefined> {
     const parsed = prRunSchema.safeParse(await deps.kv.get(prRunKey(threadId)));
@@ -349,6 +390,552 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   ) {
     if (terminalEvent) await clearPrRun(threadId);
     else await deps.kv.set(prRunKey(threadId), { ...prRun, unfinished: true });
+  }
+
+  async function reconcilePrWithGithub(
+    item: Item,
+    prRun: PrRun,
+    threadId: string,
+  ): Promise<boolean> {
+    if (item.kind !== "pr" || item.sourceRepo === "get-bb/marketplace")
+      return false;
+    let githubState: Awaited<ReturnType<typeof createGithub>> | null = null;
+    try {
+      githubState = await createGithub(deps.lifecycle.signal);
+      const { api } = githubState;
+      const pull = await api.get(`/repos/${item.repo}/pulls/${item.number}`);
+      const cleanReasons = (item.riskReasons ?? []).filter(
+        (reason) => reason !== "takeoverBlocked",
+      );
+      if (
+        pull?.merged === true &&
+        typeof pull.merge_commit_sha === "string" &&
+        pull.merge_commit_sha
+      ) {
+        const mergedAt =
+          typeof pull.merged_at === "string" && pull.merged_at
+            ? pull.merged_at
+            : new Date().toISOString();
+        const mergeCommitSha = pull.merge_commit_sha;
+        const release = await api
+          .isCommitReleased(item.repo, mergeCommitSha)
+          .catch(() => ({ released: false as const }));
+        await clearPrRun(threadId);
+        await clearPrRetries(item.id, prRun.phase, prRun.headSha);
+        if (release.released) {
+          await put({
+            ...item,
+            closed: true,
+            mergedAt,
+            mergeCommitSha,
+            releasedMergeSha: mergeCommitSha,
+            takeoverPending: false,
+            status: "done",
+            ...(item.riskReasons ? { riskReasons: cleanReasons } : {}),
+          });
+          deps.logger?.info?.(
+            `[dispatch] Reconciled already-released PR on GitHub: ${item.repo} #${item.number} mergeSha=${shortSha(mergeCommitSha)} tag=${release.tagName ?? "unknown"}`,
+          );
+          publish();
+          return true;
+        }
+        await put({
+          ...item,
+          closed: true,
+          mergedAt,
+          mergeCommitSha,
+          takeoverPending: false,
+          status: "waiting",
+          ...(item.riskReasons ? { riskReasons: cleanReasons } : {}),
+        });
+        deps.logger?.info?.(
+          `[dispatch] Reconciled merged PR awaiting release on GitHub: ${item.repo} #${item.number} mergeSha=${shortSha(mergeCommitSha)}`,
+        );
+        publish();
+        return true;
+      }
+      if (pull?.state === "closed") {
+        await clearPrRun(threadId);
+        await clearPrRetries(item.id, prRun.phase, prRun.headSha);
+        await put({
+          ...item,
+          closed: true,
+          takeoverPending: false,
+          status: "done",
+          ...(item.riskReasons ? { riskReasons: cleanReasons } : {}),
+        });
+        deps.logger?.info?.(
+          `[dispatch] Reconciled closed PR on GitHub: ${item.repo} #${item.number}`,
+        );
+        publish();
+        return true;
+      }
+      if (
+        prRun.phase !== "post_merge_release" &&
+        typeof pull?.head?.sha === "string" &&
+        pull.head.sha &&
+        pull.head.sha !== prRun.headSha
+      ) {
+        await clearPrRun(threadId);
+        await clearPrRetries(item.id, prRun.phase, prRun.headSha);
+        await put({
+          ...item,
+          headSha: pull.head.sha,
+          status: "new",
+        });
+        deps.logger?.info?.(
+          `[dispatch] Reconciled PR with moved head on GitHub: ${item.repo} #${item.number} oldSha=${shortSha(prRun.headSha)} newSha=${shortSha(pull.head.sha)}`,
+        );
+        publish();
+        return true;
+      }
+      return false;
+    } catch (error) {
+      deps.logger?.warn?.(
+        `[dispatch] GitHub failure reconciliation skipped: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+      );
+      return false;
+    } finally {
+      if (githubState)
+        try {
+          await persistGithub(githubState);
+        } catch {}
+    }
+  }
+
+  async function redispatchPrPhase(item: Item, prRun: PrRun) {
+    const config = deps.getConfig();
+    if (prRun.phase === "maintainer_merge") {
+      await continueWithPhase({
+        item,
+        patch: {},
+        headSha: prRun.headSha,
+        phase: "maintainer_merge",
+        riskReasons: item.riskReasons ?? [],
+        failureReason: "mergeDispatchFailed",
+        buildPrompt: (checkout) =>
+          prMaintainerMergePrompt({
+            config,
+            item,
+            checkout,
+            headSha: prRun.headSha,
+            runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+            autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
+          }),
+      });
+      return;
+    }
+    if (prRun.phase === "green_lane_merge") {
+      await continueWithPhase({
+        item,
+        patch: {},
+        headSha: prRun.headSha,
+        phase: "green_lane_merge",
+        riskReasons: item.riskReasons ?? [],
+        failureReason: "autoMergeDispatchFailed",
+        buildPrompt: (checkout) =>
+          prGreenLaneMergePrompt({
+            config,
+            item,
+            checkout,
+            headSha: prRun.headSha,
+            runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+            autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
+          }),
+      });
+      return;
+    }
+    if (prRun.phase === "post_merge_release") {
+      await continueWithPhase({
+        item,
+        patch: {},
+        headSha: prRun.headSha,
+        phase: "post_merge_release",
+        riskReasons: item.riskReasons ?? [],
+        failureReason: "releaseDispatchFailed",
+        buildPrompt: (checkout) =>
+          prPostMergeReleasePrompt({
+            config,
+            item,
+            checkout,
+            mergeCommitSha: prRun.headSha,
+            runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+          }),
+      });
+      return;
+    }
+    if (prRun.phase === "maintainer_takeover") {
+      await continueWithPhase({
+        item,
+        patch: {},
+        headSha: prRun.headSha,
+        phase: "maintainer_takeover",
+        riskReasons: item.riskReasons ?? [],
+        failureReason: "takeoverDispatchFailed",
+        buildPrompt: (checkout) =>
+          prMaintainerTakeoverPrompt({
+            config,
+            item,
+            checkout,
+            headSha: prRun.headSha,
+            reason: "blockingFindings",
+            runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+            protectedPaths: config.prAutomation.protectedPaths,
+            openFindings: item.reviewFindings,
+            reviewerThreadId: item.threadId,
+            round: item.takeoverRounds ?? 1,
+            maxRounds: config.prAutomation.maxTakeoverRounds,
+          }),
+      });
+      return;
+    }
+    if (prRun.phase === "review") {
+      const riskHint = evaluatePrRisk({
+        author: item.author,
+        owner: config.owner,
+        changedFiles: item.prFiles ?? [],
+        changedLines: item.prChangedLines ?? 0,
+        checksState: item.prChecksState ?? "pending",
+        checksAwaitingApproval: item.checksAwaitingApproval,
+        reviewVerdict: "approve_auto",
+        isDraft: item.isDraft,
+        isMarketplace: false,
+        policy: config.prAutomation,
+      });
+      await continueWithPhase({
+        item,
+        patch: {},
+        headSha: prRun.headSha,
+        phase: "review",
+        riskReasons: riskHint.reasons,
+        failureReason: "reviewDispatchFailed",
+        nextStatus: "analysis",
+        buildPrompt: (checkout) =>
+          prReviewPrompt({
+            config,
+            item,
+            checkout,
+            headSha: prRun.headSha,
+            changedFiles: item.prFiles ?? [],
+            changedLines: item.prChangedLines ?? 0,
+            riskLaneHint: riskHint.lane,
+            riskReasons: riskHint.reasons,
+            previousReviewedSha: item.lastReviewedSha,
+            round: (item.reviewRounds ?? 0) + 1,
+            maxRounds: config.prAutomation.maxReviewRounds,
+            checksAwaitingApproval: item.checksAwaitingApproval,
+            checksState: item.prChecksState,
+            maintainerTakeover:
+              config.prAutomation.enabled &&
+              config.prAutomation.maintainerTakeover &&
+              !hasTakeoverVetoReason(riskHint.reasons),
+            reviewStrategy: config.prAutomation.reviewStrategy,
+            openFindings: (item.reviewFindings ?? []).filter(
+              (finding) => finding.status === "open",
+            ),
+            ...(item.takeoverPending && item.lastTakeoverSha
+              ? { maintainerFixesSince: item.lastTakeoverSha }
+              : {}),
+          }),
+      });
+      return;
+    }
+    if (prRun.phase === "failure_feedback") {
+      await continueWithPhase({
+        item,
+        patch: {},
+        headSha: prRun.headSha,
+        phase: "failure_feedback",
+        riskReasons: item.riskReasons ?? [],
+        failureReason: "feedbackDispatchFailed",
+        buildPrompt: (checkout) =>
+          prFailureFeedbackPrompt({
+            config,
+            item,
+            checkout,
+            headSha: prRun.headSha,
+            failedChecks: (item.failedCheckNames ?? []).map((name) => ({
+              name,
+              conclusion: "failure",
+            })),
+          }),
+      });
+    }
+  }
+
+  async function handleUnfinishedPrPhase(
+    threadId: string,
+    item: Item,
+    prRun: PrRun,
+    assistantText: string | null | undefined,
+    terminalEvent: boolean,
+  ): Promise<boolean> {
+    if (await reconcilePrWithGithub(item, prRun, threadId)) return true;
+    if (!terminalEvent && !isProviderFailureText(assistantText)) return false;
+    const attempts = await readPrRetries(item.id, prRun.phase, prRun.headSha);
+    if (attempts >= MAX_FAILURE_RETRIES) {
+      await clearPrRun(threadId);
+      deps.logger?.error?.(
+        `[dispatch] PR phase retry limit exhausted: phase=${prRun.phase} repo=${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} attempts=${attempts}/${MAX_FAILURE_RETRIES}`,
+      );
+      const needsTakeoverBlocked =
+        prRun.phase === "maintainer_takeover" ||
+        prRun.phase === "maintainer_merge";
+      await put({
+        ...item,
+        status: "awaiting_decision",
+        ...(needsTakeoverBlocked
+          ? {
+              riskLane: "yellow_lane" as const,
+              riskReasons: [
+                ...(item.riskReasons ?? []).filter(
+                  (reason) => reason !== "takeoverBlocked",
+                ),
+                "takeoverBlocked",
+              ],
+            }
+          : {}),
+      });
+      publish();
+      return true;
+    }
+    const nextAttempt = attempts + 1;
+    await writePrRetries(item.id, prRun.phase, prRun.headSha, nextAttempt);
+    await clearPrRun(threadId);
+    deps.logger?.warn?.(
+      `[dispatch] Retrying failed PR phase after GitHub check: phase=${prRun.phase} repo=${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} attempt=${nextAttempt}/${MAX_FAILURE_RETRIES}`,
+    );
+    await redispatchPrPhase(item, prRun);
+    publish();
+    return true;
+  }
+
+  async function advanceAfterTakeoverReady(savedItem: Item) {
+    const config = deps.getConfig();
+    if (!config.prAutomation.enabled || savedItem.kind !== "pr") return;
+    let githubState: Awaited<ReturnType<typeof createGithub>> | null = null;
+    try {
+      githubState = await createGithub(deps.lifecycle.signal);
+      const { api } = githubState;
+      const pull = await api.get(
+        `/repos/${savedItem.repo}/pulls/${savedItem.number}`,
+      );
+      if (
+        pull?.merged === true &&
+        typeof pull.merge_commit_sha === "string" &&
+        pull.merge_commit_sha
+      ) {
+        const mergedAt =
+          typeof pull.merged_at === "string" && pull.merged_at
+            ? pull.merged_at
+            : new Date().toISOString();
+        const mergeCommitSha = pull.merge_commit_sha;
+        const release = await api
+          .isCommitReleased(savedItem.repo, mergeCommitSha)
+          .catch(() => ({ released: false as const }));
+        if (release.released) {
+          await put({
+            ...savedItem,
+            closed: true,
+            mergedAt,
+            mergeCommitSha,
+            releasedMergeSha: mergeCommitSha,
+            takeoverPending: false,
+            status: "done",
+          });
+          deps.logger?.info?.(
+            `[dispatch] Post-ready PR already merged and released: ${savedItem.repo} #${savedItem.number} mergeSha=${shortSha(mergeCommitSha)} tag=${release.tagName ?? "unknown"}`,
+          );
+          publish();
+          return;
+        }
+        const mergedItem: Item = {
+          ...savedItem,
+          closed: true,
+          mergedAt,
+          mergeCommitSha,
+          takeoverPending: false,
+          status: "waiting",
+        };
+        await put(mergedItem);
+        deps.logger?.info?.(
+          `[dispatch] Post-ready PR merged awaiting release: ${savedItem.repo} #${savedItem.number} mergeSha=${shortSha(mergeCommitSha)}`,
+        );
+        if (
+          config.prAutomation.autoReleaseAfterMerge ||
+          config.prAutomation.autoReleaseOnMergedPr
+        ) {
+          await continueWithPhase({
+            item: mergedItem,
+            patch: {},
+            headSha: mergeCommitSha,
+            phase: "post_merge_release",
+            riskReasons: mergedItem.riskReasons ?? [],
+            failureReason: "releaseDispatchFailed",
+            buildPrompt: (checkout) =>
+              prPostMergeReleasePrompt({
+                config,
+                item: mergedItem,
+                checkout,
+                mergeCommitSha,
+                runTestBench: config.prAutomation.runTestBenchBeforeMerge,
+              }),
+          });
+        }
+        publish();
+        return;
+      }
+      if (pull?.state === "closed") {
+        await put({
+          ...savedItem,
+          closed: true,
+          takeoverPending: false,
+          status: "done",
+        });
+        deps.logger?.info?.(
+          `[dispatch] Post-ready PR closed without merge: ${savedItem.repo} #${savedItem.number}`,
+        );
+        publish();
+        return;
+      }
+      const headSha =
+        typeof pull?.head?.sha === "string" && pull.head.sha
+          ? pull.head.sha
+          : savedItem.headSha;
+      if (!headSha) return;
+
+      const checkRuns = await api.checkRuns(savedItem.repo, headSha);
+      const commitStatus = await api.commitStatus(savedItem.repo, headSha);
+      const summary = summarizePrChecks(
+        headSha,
+        checkRuns,
+        commitStatus,
+        config.prAutomation.requiredChecks,
+      );
+      let checksAwaitingApproval = false;
+      if (summary.state === "none" || summary.state === "pending") {
+        try {
+          const runs = await api.get(
+            `/repos/${savedItem.repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=20`,
+          );
+          checksAwaitingApproval = (runs?.workflow_runs ?? []).some(
+            (run: any) => run?.conclusion === "action_required",
+          );
+        } catch {}
+      }
+      let prFiles = savedItem.prFiles ?? [];
+      let prChangedLines = savedItem.prChangedLines ?? 0;
+      try {
+        const files = await api.pullFiles(savedItem.repo, savedItem.number);
+        prFiles = files
+          .map((file) => file.filename)
+          .filter((filename): filename is string => typeof filename === "string");
+        prChangedLines = files.reduce((total, file) => {
+          if (
+            typeof file.additions === "number" ||
+            typeof file.deletions === "number"
+          )
+            return total + (file.additions ?? 0) + (file.deletions ?? 0);
+          return total + (file.changes ?? 0);
+        }, 0);
+      } catch {}
+
+      const updated: Item = {
+        ...savedItem,
+        headSha,
+        isDraft: pull?.draft === true,
+        prChecksState: summary.state,
+        checksAwaitingApproval,
+        failedCheckNames: summary.failedChecks.map((check) => check.name),
+        prFiles,
+        prChangedLines,
+      };
+      await put(updated);
+
+      const action = pendingTakeoverAction(updated);
+      deps.logger?.info?.(
+        `[dispatch] Immediate post-ready refresh: ${updated.repo} #${updated.number} sha=${shortSha(headSha)} checks=${updated.prChecksState} action=${action}`,
+      );
+      if (action === "wait") {
+        publish();
+        return;
+      }
+
+      const liveRisk = evaluatePrRisk({
+        author: updated.author,
+        owner: config.owner,
+        changedFiles: updated.prFiles ?? [],
+        changedLines: updated.prChangedLines ?? 0,
+        checksState: updated.prChecksState ?? "pending",
+        checksAwaitingApproval: updated.checksAwaitingApproval,
+        reviewVerdict: "approve_auto",
+        isDraft: updated.isDraft,
+        isMarketplace: false,
+        policy: config.prAutomation,
+      });
+      const riskReasons = [
+        ...new Set([...(updated.riskReasons ?? []), ...liveRisk.reasons]),
+      ];
+
+      if (action === "merge") {
+        await continueMaintainerMerge({
+          item: updated,
+          patch: {},
+          headSha,
+          riskReasons,
+        });
+      } else if (action === "refix") {
+        await continueTakeover({
+          item: updated,
+          patch: { lastFeedbackSha: headSha },
+          headSha,
+          reason: "checksFailing",
+          riskReasons,
+        });
+      } else {
+        await continueWithPhase({
+          item: updated,
+          patch: {},
+          headSha,
+          phase: "review",
+          riskReasons,
+          failureReason: "reviewDispatchFailed",
+          nextStatus: "analysis",
+          buildPrompt: (checkout) =>
+            prReviewPrompt({
+              config,
+              item: updated,
+              checkout,
+              headSha,
+              changedFiles: updated.prFiles ?? [],
+              changedLines: updated.prChangedLines ?? 0,
+              riskLaneHint: "yellow_lane",
+              riskReasons,
+              previousReviewedSha: updated.lastReviewedSha,
+              round: (updated.reviewRounds ?? 0) + 1,
+              maxRounds: config.prAutomation.maxReviewRounds,
+              checksAwaitingApproval: updated.checksAwaitingApproval,
+              checksState: updated.prChecksState,
+              maintainerTakeover: !hasTakeoverVetoReason(riskReasons),
+              reviewStrategy: config.prAutomation.reviewStrategy,
+              openFindings: (updated.reviewFindings ?? []).filter(
+                (finding) => finding.status === "open",
+              ),
+              maintainerFixesSince: updated.lastTakeoverSha,
+            }),
+        });
+      }
+      publish();
+    } catch (error) {
+      deps.logger?.warn?.(
+        `[dispatch] Immediate post-ready refresh failed: ${savedItem.repo} #${savedItem.number} reason=${errorMessage(error)}`,
+      );
+    } finally {
+      if (githubState)
+        try {
+          await persistGithub(githubState);
+        } catch {}
+    }
   }
 
   async function handleThreadIdleOrDone(
@@ -390,6 +977,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         const result = prCompletion(assistantText);
         if (result === "feedback_sent") {
           await clearPrRun(threadId);
+          await clearPrRetries(item.id, prRun.phase, prRun.headSha);
           await put({
             ...item,
             status: "waiting",
@@ -399,6 +987,16 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] PR failure feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
+          if (
+            await handleUnfinishedPrPhase(
+              threadId,
+              item,
+              prRun,
+              assistantText,
+              terminalEvent,
+            )
+          )
+            return;
           await deferOrClearPrRun(threadId, prRun, terminalEvent);
           await put({ ...item, status: "awaiting_decision" });
           deps.logger?.warn?.(
@@ -420,6 +1018,18 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] PR review had aif-gate-result without REPO_PULSE_VERDICT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
           );
         const config = deps.getConfig();
+        const preRisk = evaluatePrRisk({
+          author: item.author,
+          owner: config.owner,
+          changedFiles: item.prFiles ?? [],
+          changedLines: item.prChangedLines ?? 0,
+          checksState: item.prChecksState ?? "pending",
+          checksAwaitingApproval: item.checksAwaitingApproval,
+          reviewVerdict: "approve_auto",
+          isDraft: item.isDraft,
+          isMarketplace: false,
+          policy: config.prAutomation,
+        });
         const gate = evaluateReviewGate({
           text: assistantText,
           verdict: parsedVerdict,
@@ -430,9 +1040,26 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           previousFindings: item.reviewFindings,
           maintainerTakeover:
             config.prAutomation.enabled &&
-            config.prAutomation.maintainerTakeover,
+            config.prAutomation.maintainerTakeover &&
+            !hasTakeoverVetoReason(preRisk.reasons),
         });
         const verdict = gate.verdict;
+        if (!verdict) {
+          if (
+            await handleUnfinishedPrPhase(
+              threadId,
+              item,
+              prRun,
+              assistantText,
+              terminalEvent,
+            )
+          )
+            return;
+        }
+        if (gate.openCount === 0 && verdict !== "approve_auto")
+          deps.logger?.warn?.(
+            `[dispatch] PR review gate has openCount=0 with non-approval verdict: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} verdict=${verdict ?? "unparsed"} openCount=${gate.openCount}`,
+          );
         const findingFields: Partial<Item> = {
           reviewStrategy: config.prAutomation.reviewStrategy,
           ...(gate.findings.length > 0
@@ -463,8 +1090,10 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           publish();
           return;
         }
-        if (verdict) await clearPrRun(threadId);
-        else await deferOrClearPrRun(threadId, prRun, terminalEvent);
+        if (verdict) {
+          await clearPrRun(threadId);
+          await clearPrRetries(item.id, prRun.phase, prRun.headSha);
+        } else await deferOrClearPrRun(threadId, prRun, terminalEvent);
         const risk = evaluatePrRisk({
           author: item.author,
           owner: config.owner,
@@ -559,7 +1188,14 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         } else if (verdict === "request_changes") {
           await put({ ...item, ...baseFields, status: "waiting" });
         } else {
-          if (!verdict || verdict === "approve_auto")
+          const vetoReasons = effectiveReasons.filter((reason) =>
+            hasTakeoverVetoReason([reason]),
+          );
+          if (verdict === "approve_auto" && vetoReasons.length > 0)
+            deps.logger?.warn?.(
+              `[dispatch] PR auto-merge and takeover vetoed: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} vetoReason=${vetoReasons.join(",")}`,
+            );
+          else if (!verdict || verdict === "approve_auto")
             deps.logger?.warn?.(
               `[dispatch] PR auto-merge skipped: ${item.repo} #${item.number} reasons=${effectiveReasons.join(",") || "unparsedVerdict"}`,
             );
@@ -573,19 +1209,22 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         // Fixes are pushed; the independent reviewer verifies the new head
         // before the maintainer merge stage may merge it.
         await clearPrRun(threadId);
+        await clearPrRetries(item.id, prRun.phase, prRun.headSha);
         const nextReasons = (item.riskReasons ?? []).filter(
           (reason) => reason !== "takeoverBlocked",
         );
-        await put({
+        const savedItem: Item = {
           ...item,
           status: "waiting",
           takeoverPending: true,
           ...(item.riskReasons ? { riskReasons: nextReasons } : {}),
-        });
+        };
+        await put(savedItem);
         deps.logger?.info?.(
           `[dispatch] Maintainer fixes ready for verification: ${item.repo} #${item.number} startSha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
         );
         publish();
+        await advanceAfterTakeoverReady(savedItem);
         return;
       }
 
@@ -593,6 +1232,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         const result = prCompletion(assistantText);
         if (result === "done") {
           await clearPrRun(threadId);
+          await clearPrRetries(item.id, prRun.phase, prRun.headSha);
           const nextReasons = (item.riskReasons ?? []).filter(
             (reason) => reason !== "takeoverBlocked",
           );
@@ -610,6 +1250,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           );
         } else if (result === "needs_fix") {
           await clearPrRun(threadId);
+          await clearPrRetries(item.id, prRun.phase, prRun.headSha);
           deps.logger?.warn?.(
             `[dispatch] Maintainer merge found PR defects, back to fixer: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
           );
@@ -621,6 +1262,16 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             riskReasons: item.riskReasons ?? [],
           });
         } else {
+          if (
+            await handleUnfinishedPrPhase(
+              threadId,
+              item,
+              prRun,
+              assistantText,
+              terminalEvent,
+            )
+          )
+            return;
           await deferOrClearPrRun(threadId, prRun, terminalEvent);
           await put({
             ...item,
@@ -645,6 +1296,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         const result = prCompletion(assistantText);
         if (result === "done") {
           await clearPrRun(threadId);
+          await clearPrRetries(item.id, prRun.phase, prRun.headSha);
           const nextReasons = (item.riskReasons ?? []).filter(
             (reason) => reason !== "takeoverBlocked",
           );
@@ -660,6 +1312,16 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] Maintainer takeover merged and released: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
+          if (
+            await handleUnfinishedPrPhase(
+              threadId,
+              item,
+              prRun,
+              assistantText,
+              terminalEvent,
+            )
+          )
+            return;
           await deferOrClearPrRun(threadId, prRun, terminalEvent);
           await put({
             ...item,
@@ -717,6 +1379,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         const result = prCompletion(assistantText);
         if (result === "done") {
           await clearPrRun(threadId);
+          await clearPrRetries(item.id, prRun.phase, prRun.headSha);
           await put({
             ...item,
             status: "done",
@@ -726,6 +1389,16 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             `[dispatch] Post-merge release finished: ${item.repo} #${item.number} mergeSha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
           );
         } else {
+          if (
+            await handleUnfinishedPrPhase(
+              threadId,
+              item,
+              prRun,
+              assistantText,
+              terminalEvent,
+            )
+          )
+            return;
           await deferOrClearPrRun(threadId, prRun, terminalEvent);
           await put({ ...item, status: "awaiting_decision" });
           deps.logger?.warn?.(
@@ -743,6 +1416,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       const result = prCompletion(assistantText);
       if (result === "done") {
         await clearPrRun(threadId);
+        await clearPrRetries(item.id, prRun.phase, prRun.headSha);
         await put({
           ...item,
           status: "done",
@@ -755,6 +1429,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         );
       } else if (result === "feedback_sent") {
         await clearPrRun(threadId);
+        await clearPrRetries(item.id, prRun.phase, prRun.headSha);
         await put({
           ...item,
           status: "waiting",
@@ -764,6 +1439,16 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           `[dispatch] Green-lane test feedback sent: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock}`,
         );
       } else {
+        if (
+          await handleUnfinishedPrPhase(
+            threadId,
+            item,
+            prRun,
+            assistantText,
+            terminalEvent,
+          )
+        )
+          return;
         await deferOrClearPrRun(threadId, prRun, terminalEvent);
         await put({ ...item, status: "awaiting_decision" });
         deps.logger?.warn?.(
@@ -1348,6 +2033,41 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   }) {
     const config = deps.getConfig();
     const { item } = input;
+    const candidate: Item = { ...item, ...input.patch };
+    const risk = evaluatePrRisk({
+      author: candidate.author,
+      owner: config.owner,
+      changedFiles: candidate.prFiles ?? [],
+      changedLines: candidate.prChangedLines ?? 0,
+      checksState: candidate.prChecksState ?? "pending",
+      checksAwaitingApproval: candidate.checksAwaitingApproval,
+      reviewVerdict: "approve_auto",
+      isDraft: candidate.isDraft,
+      isMarketplace: false,
+      policy: config.prAutomation,
+    });
+    const combinedReasons = [
+      ...new Set([
+        ...risk.reasons,
+        ...input.riskReasons.filter((reason) => reason !== "untrustedAuthor"),
+      ]),
+    ];
+    const vetoReasons = combinedReasons.filter((reason) =>
+      hasTakeoverVetoReason([reason]),
+    );
+    if (vetoReasons.length > 0) {
+      deps.logger?.warn?.(
+        `[dispatch] Maintainer takeover vetoed: ${item.repo} #${item.number} sha=${shortSha(input.headSha)} vetoReason=${vetoReasons.join(",")}`,
+      );
+      await put({
+        ...candidate,
+        status: "awaiting_decision",
+        takeoverPending: false,
+        riskLane: "yellow_lane",
+        riskReasons: combinedReasons,
+      });
+      return;
+    }
     const rounds = item.takeoverRounds ?? 0;
     if (rounds >= config.prAutomation.maxTakeoverRounds) {
       await put({
@@ -1407,6 +2127,50 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     riskReasons: string[];
   }) {
     const config = deps.getConfig();
+    const candidate: Item = { ...input.item, ...input.patch };
+    const risk = evaluatePrRisk({
+      author: candidate.author,
+      owner: config.owner,
+      changedFiles: candidate.prFiles ?? [],
+      changedLines: candidate.prChangedLines ?? 0,
+      checksState: candidate.prChecksState ?? "pending",
+      checksAwaitingApproval: candidate.checksAwaitingApproval,
+      reviewVerdict: "approve_auto",
+      isDraft: candidate.isDraft,
+      isMarketplace: false,
+      policy: config.prAutomation,
+    });
+    const combinedReasons = [
+      ...new Set([
+        ...risk.reasons,
+        ...input.riskReasons.filter((reason) => reason !== "untrustedAuthor"),
+      ]),
+    ];
+    const vetoReasons = combinedReasons.filter((reason) =>
+      hasTakeoverVetoReason([reason]),
+    );
+    const checksNotPassing =
+      candidate.prChecksState !== "passing" ||
+      risk.reasons.includes("checksNotPassing");
+    if (vetoReasons.length > 0 || checksNotPassing) {
+      const allVetos = [
+        ...vetoReasons,
+        ...(checksNotPassing && !vetoReasons.includes("checksNotPassing")
+          ? ["checksNotPassing"]
+          : []),
+      ];
+      deps.logger?.warn?.(
+        `[dispatch] Maintainer merge vetoed: ${candidate.repo} #${candidate.number} sha=${shortSha(input.headSha)} vetoReason=${allVetos.join(",")}`,
+      );
+      await put({
+        ...candidate,
+        status: "awaiting_decision",
+        takeoverPending: false,
+        riskLane: "yellow_lane",
+        riskReasons: combinedReasons,
+      });
+      return;
+    }
     await continueWithPhase({
       item: input.item,
       patch: input.patch,
@@ -1730,7 +2494,21 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           repos.add(item.repo);
           try {
             if (await repositoryBusy(item.repo)) continue;
-            const riskReasons = item.riskReasons ?? [];
+            const liveRisk = evaluatePrRisk({
+              author: item.author,
+              owner: config.owner,
+              changedFiles: item.prFiles ?? [],
+              changedLines: item.prChangedLines ?? 0,
+              checksState: item.prChecksState ?? "pending",
+              checksAwaitingApproval: item.checksAwaitingApproval,
+              reviewVerdict: "approve_auto",
+              isDraft: item.isDraft,
+              isMarketplace: false,
+              policy: config.prAutomation,
+            });
+            const riskReasons = [
+              ...new Set([...(item.riskReasons ?? []), ...liveRisk.reasons]),
+            ];
             if (action === "merge")
               await continueMaintainerMerge({
                 item,
@@ -1770,7 +2548,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
                     maxRounds: config.prAutomation.maxReviewRounds,
                     checksAwaitingApproval: item.checksAwaitingApproval,
                     checksState: item.prChecksState,
-                    maintainerTakeover: true,
+                    maintainerTakeover: !hasTakeoverVetoReason(riskReasons),
                     reviewStrategy: config.prAutomation.reviewStrategy,
                     openFindings: (item.reviewFindings ?? []).filter(
                       (finding) => finding.status === "open",
@@ -1856,25 +2634,6 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         const rereviewPatch: Partial<Item> = rereview
           ? { escalationRereviewSha: item.headSha! }
           : {};
-        const resume =
-          postMergeRelease || failure || review
-            ? undefined
-            : resumableTakeoverReason(
-                {
-                  headSha: item.headSha,
-                  lastReviewedSha: item.lastReviewedSha,
-                  lastTakeoverSha: item.lastTakeoverSha,
-                  reviewVerdict: item.reviewVerdict,
-                  riskReasons: item.riskReasons,
-                  status: item.status,
-                  decision: item.decision,
-                  closed: item.closed,
-                  ignored: display.ignored,
-                  active,
-                },
-                config.prAutomation,
-              );
-        if (!postMergeRelease && !failure && !review && !resume) continue;
         const policyRisk = evaluatePrRisk({
           author: item.author,
           owner: config.owner,
@@ -1887,17 +2646,46 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
           isMarketplace: false,
           policy: config.prAutomation,
         });
-        const takeover = postMergeRelease
-          ? undefined
-          : resume ??
-            maintainerTakeoverReason(
-              {
-                riskReasons: policyRisk.reasons,
-                reviewRounds: item.reviewRounds,
-                checksFailing: failure,
-              },
-              config.prAutomation,
-            );
+        const resumeReasons = [
+          ...new Set([
+            ...policyRisk.reasons,
+            ...(item.riskReasons ?? []).filter(
+              (reason) =>
+                reason === "takeoverBlocked" || reason === "headShaChanged",
+            ),
+          ]),
+        ];
+        const resume =
+          postMergeRelease || failure || review
+            ? undefined
+            : resumableTakeoverReason(
+                {
+                  headSha: item.headSha,
+                  lastReviewedSha: item.lastReviewedSha,
+                  lastTakeoverSha: item.lastTakeoverSha,
+                  reviewVerdict: item.reviewVerdict,
+                  riskReasons: resumeReasons,
+                  status: item.status,
+                  decision: item.decision,
+                  closed: item.closed,
+                  ignored: display.ignored,
+                  active,
+                },
+                config.prAutomation,
+              );
+        if (!postMergeRelease && !failure && !review && !resume) continue;
+        const takeover =
+          postMergeRelease || hasTakeoverVetoReason(policyRisk.reasons)
+            ? undefined
+            : resume ??
+              maintainerTakeoverReason(
+                {
+                  riskReasons: policyRisk.reasons,
+                  reviewRounds: item.reviewRounds,
+                  checksFailing: failure,
+                },
+                config.prAutomation,
+              );
         if (
           !takeover &&
           review &&
@@ -2124,7 +2912,8 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
             checksState: item.prChecksState,
             maintainerTakeover:
               config.prAutomation.enabled &&
-              config.prAutomation.maintainerTakeover,
+              config.prAutomation.maintainerTakeover &&
+              !hasTakeoverVetoReason(riskHint.reasons),
             reviewStrategy: config.prAutomation.reviewStrategy,
             openFindings: (item.reviewFindings ?? []).filter(
               (finding) => finding.status === "open",

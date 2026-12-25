@@ -491,6 +491,7 @@ export function createPollService(deps: PollServiceDependencies) {
                 item.status !== "done" &&
                 item.decision !== "reject",
             );
+          let mergedMetaFailed = false;
           if (prNeedsReleaseCheck) {
             try {
               const pull = await api.get(`/repos/${repo}/pulls/${number}`);
@@ -508,10 +509,18 @@ export function createPollService(deps: PollServiceDependencies) {
                 };
               }
             } catch (error) {
+              mergedMetaFailed = true;
               warnRateLimit(error, "closed PR metadata");
             }
           }
           for (const item of matching) {
+            if (
+              mergedMetaFailed &&
+              item.kind === "pr" &&
+              item.status !== "done" &&
+              item.decision !== "reject"
+            )
+              continue;
             const pendingRelease =
               item.kind === "pr" &&
               !!mergedMeta &&

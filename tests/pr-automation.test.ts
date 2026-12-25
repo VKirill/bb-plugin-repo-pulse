@@ -1008,4 +1008,444 @@ describe("PR automation lifecycle", () => {
       if (h) await h.harness.lifecycle.dispose();
     }
   });
+
+  it.each([
+    {
+      name: "external PR editing .github/workflows/ci.yml",
+      file: ".github/workflows/ci.yml",
+      expectedVeto: "protectedPath:.github/workflows/ci.yml",
+    },
+    {
+      name: "external PR editing package.json",
+      file: "package.json",
+      expectedVeto: "protectedPath:package.json",
+    },
+  ])(
+    "keeps review and author feedback active but blocks takeover and merge for $name even with maintainerTakeover enabled",
+    async ({ file, expectedVeto }) => {
+      const original = globalThis.fetch;
+      let h: FakePluginHost | undefined;
+      try {
+        const fixture = greenFixture({
+          headSha: "sha_protected_1",
+          author: "outside-contributor",
+          files: [{ filename: file, additions: 5, deletions: 1 }],
+        });
+        installGithubFetch(fixture);
+        h = await setupAutomationHost({
+          prAutomation: {
+            maintainerTakeover: true,
+            allowUntrustedGreenLane: false,
+          },
+        });
+        const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+        await h.harness.behavior.callRpc("refresh", null);
+        expect(spawnInputs(h)).toHaveLength(1);
+        const reviewPrompt = String(spawnInputs(h)[0].prompt);
+        expect(reviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+        // maintainerTakeover must be false so the reviewer posts author feedback on request_changes.
+        expect(reviewPrompt).not.toContain("MAINTAINER TAKEOVER IS ENABLED");
+        expect(reviewPrompt).toContain(
+          "If the verdict is request_changes, also post ONE polite, actionable English GitHub review/comment",
+        );
+
+        await emitIdle(
+          h,
+          "## Blocking Findings\n- [code] src/a.ts:1 — fix\nREPO_PULSE_VERDICT: request_changes",
+        );
+        expect(sendInputs(h)).toHaveLength(0);
+        expect(spawnInputs(h)).toHaveLength(1);
+        const afterFirst = await item(h);
+        expect(afterFirst).toMatchObject({
+          status: "waiting",
+          reviewVerdict: "request_changes",
+        });
+        const findingId = afterFirst.reviewFindings[0].id;
+
+        // Author pushes a new commit; review passes with approve_auto, but takeover & merge remain vetoed.
+        fixture.headSha = "sha_protected_2";
+        await h.harness.behavior.callRpc("refresh", null);
+        expect(sendInputs(h)).toHaveLength(1);
+        const secondReviewPrompt = String(sendInputs(h)[0].input[0].text);
+        expect(secondReviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+        expect(secondReviewPrompt).not.toContain(
+          "MAINTAINER TAKEOVER IS ENABLED",
+        );
+
+        await emitIdle(
+          h,
+          `## Previous Findings\n- [${findingId}] resolved | fixed\n## Blocking Findings\n- none\nREPO_PULSE_VERDICT: approve_auto`,
+        );
+        expect(sendInputs(h)).toHaveLength(1);
+        expect(spawnInputs(h)).toHaveLength(1);
+        const current = await item(h);
+        expect(current).toMatchObject({
+          status: "awaiting_decision",
+          reviewVerdict: "approve_auto",
+        });
+        expect(current.riskReasons).toContain(expectedVeto);
+        expect(current.riskReasons).toContain("untrustedAuthor");
+        expect(
+          spyMessages(warnSpy).some(
+            (message) =>
+              message.startsWith("[dispatch]") &&
+              message.includes("vetoReason=") &&
+              message.includes(expectedVeto),
+          ),
+        ).toBe(true);
+      } finally {
+        globalThis.fetch = original;
+        if (h) await h.harness.lifecycle.dispose();
+      }
+    },
+  );
+
+  it("never enters maintainer_takeover or maintainer_merge for untrustedAuthor when allowUntrustedGreenLane is false", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(
+        greenFixture({
+          headSha: "sha_ext_untrusted",
+          author: "outside-contributor",
+        }),
+      );
+      h = await setupAutomationHost({
+        prAutomation: {
+          maintainerTakeover: true,
+          allowUntrustedGreenLane: false,
+        },
+      });
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      expect(String(spawnInputs(h)[0].prompt)).not.toContain(
+        "MAINTAINER TAKEOVER IS ENABLED",
+      );
+
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      expect(sendInputs(h)).toHaveLength(0);
+      expect(spawnInputs(h)).toHaveLength(1);
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "awaiting_decision",
+        reviewVerdict: "approve_auto",
+      });
+      expect(current.riskReasons).toContain("untrustedAuthor");
+      expect(
+        spyMessages(warnSpy).some(
+          (message) =>
+            message.startsWith("[dispatch]") &&
+            message.includes("vetoReason=untrustedAuthor"),
+        ),
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("refuses to dispatch maintainer_merge when a protected path is present on a pending takeover PR", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(
+        greenFixture({
+          headSha: "sha_pending_merge",
+          author: "owner",
+          files: [
+            {
+              filename: ".github/workflows/ci.yml",
+              additions: 3,
+              deletions: 1,
+            },
+          ],
+        }),
+      );
+      h = await setupAutomationHost({
+        prAutomation: { maintainerTakeover: true },
+      });
+
+      // Seed the item via an initial refresh, then simulate a pending-takeover state
+      // where the approved head touches a protected path.
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+
+      const stored = await h.bb.storage.kv.get<any>("item:owner/repo:pr:101");
+      await h.bb.storage.kv.set("item:owner/repo:pr:101", {
+        ...stored,
+        status: "waiting",
+        takeoverPending: true,
+        headSha: "sha_pending_merge",
+        lastReviewedSha: "sha_pending_merge",
+        reviewVerdict: "approve_auto",
+        prChecksState: "passing",
+        prFiles: [".github/workflows/ci.yml"],
+        riskReasons: [],
+      });
+      h = await h.harness.lifecycle.reload(plugin);
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
+
+      const spawnsBefore = spawnInputs(h).length;
+      const sendsBefore = sendInputs(h).length;
+      await h.harness.behavior.callRpc("refresh", null);
+
+      expect(spawnInputs(h)).toHaveLength(spawnsBefore);
+      expect(sendInputs(h)).toHaveLength(sendsBefore);
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "awaiting_decision",
+        takeoverPending: false,
+      });
+      expect(current.riskReasons).toContain(
+        "protectedPath:.github/workflows/ci.yml",
+      );
+      expect(
+        spyMessages(warnSpy).some(
+          (message) =>
+            message.startsWith("[dispatch] Maintainer merge vetoed:") &&
+            message.includes(
+              "vetoReason=protectedPath:.github/workflows/ci.yml",
+            ),
+        ),
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("immediately dispatches verifier review or maintainer_merge after ready without waiting for refresh", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      // Case 1: fixer pushes a new commit sha_fixed_2 with passing checks -> immediate verifier review.
+      const fixture1 = greenFixture({
+        headSha: "sha_orig_1",
+        author: "owner",
+        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+      });
+      installGithubFetch(fixture1);
+      h = await setupAutomationHost({
+        prAutomation: { maintainerTakeover: true },
+      });
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      expect(sendInputs(h)).toHaveLength(1);
+      expect(String(sendInputs(h)[0].input[0].text)).toContain(
+        "REPO PULSE — MAINTAINER FIX STAGE",
+      );
+
+      fixture1.headSha = "sha_fixed_2";
+      await emitIdle(h, "Pushed fix\nREPO_PULSE_RESULT: ready");
+
+      // Verifier review dispatched immediately WITHOUT calling refresh().
+      expect(sendInputs(h)).toHaveLength(2);
+      const verifyPrompt = String(sendInputs(h)[1].input[0].text);
+      expect(verifyPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+      expect(verifyPrompt).toContain("sha_fixed_2");
+      expect(verifyPrompt).toContain(
+        "MAINTAINER FIX VERIFICATION: the commits after sha_orig_1",
+      );
+      expect(await item(h)).toMatchObject({
+        status: "analysis",
+        headSha: "sha_fixed_2",
+        takeoverPending: true,
+      });
+
+      await h.harness.lifecycle.dispose();
+      h = undefined;
+
+      // Case 2: head unchanged and already approve_auto with passing checks -> immediate maintainer_merge.
+      const fixture2 = greenFixture({
+        headSha: "sha_unchanged_1",
+        author: "owner",
+        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+      });
+      installGithubFetch(fixture2);
+      h = await setupAutomationHost({
+        prAutomation: { maintainerTakeover: true },
+      });
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      expect(sendInputs(h)).toHaveLength(1);
+
+      await emitIdle(h, "No changes needed\nREPO_PULSE_RESULT: ready");
+      expect(sendInputs(h)).toHaveLength(2);
+      const mergePrompt = String(sendInputs(h)[1].input[0].text);
+      expect(mergePrompt).toContain("REPO PULSE — MAINTAINER MERGE STAGE");
+      expect(mergePrompt).toContain("--match-head-commit sha_unchanged_1");
+      expect(await item(h)).toMatchObject({
+        status: "implementing",
+        headSha: "sha_unchanged_1",
+        takeoverPending: true,
+      });
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("reconciles PR #46 NOT_FOUND 404 after merge and release directly to done", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const fixture = greenFixture({
+        headSha: "sha_46_head",
+        author: "owner",
+        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+      });
+      installGithubFetch(fixture);
+      const baseFetch = globalThis.fetch;
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(String(input));
+        const json = (data: unknown) =>
+          new Response(JSON.stringify(data), {
+            status: 200,
+            headers: { "x-ratelimit-remaining": "4990" },
+          });
+        if (url.pathname === "/repos/owner/repo/releases")
+          return json([
+            {
+              tag_name: "v0.24.0",
+              draft: false,
+              prerelease: false,
+              published_at: "2026-12-25T10:00:00Z",
+            },
+          ]);
+        if (url.pathname === "/repos/owner/repo/commits/v0.24.0")
+          return json({ sha: "sha_merged_46" });
+        if (
+          url.pathname ===
+          "/repos/owner/repo/compare/sha_merged_46...sha_merged_46"
+        )
+          return json({ status: "identical" });
+        return baseFetch(input, init);
+      };
+
+      h = await setupAutomationHost({
+        prAutomation: { maintainerTakeover: true },
+      });
+      const infoSpy = vi.spyOn(h.bb.log, "info");
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      await emitIdle(h, "No changes needed\nREPO_PULSE_RESULT: ready");
+      expect(String(sendInputs(h).at(-1).input[0].text)).toContain(
+        "REPO PULSE — MAINTAINER MERGE STAGE",
+      );
+
+      // PR was merged and released v0.24.0 on GitHub, then the provider crashed with 404.
+      fixture.state = "closed";
+      fixture.merged = true;
+      fixture.mergedAt = "2026-12-25T10:00:00Z";
+      fixture.mergeCommitSha = "sha_merged_46";
+      await emitIdle(
+        h,
+        "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+      );
+
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "done",
+        closed: true,
+        mergeCommitSha: "sha_merged_46",
+        releasedMergeSha: "sha_merged_46",
+        takeoverPending: false,
+      });
+      expect(current.riskReasons ?? []).not.toContain("takeoverBlocked");
+      expect(
+        spyMessages(infoSpy).some((message) =>
+          message.includes("Reconciled already-released PR on GitHub"),
+        ),
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("retries failed PR phase up to 2 times when PR remains open on GitHub, then stops in awaiting_decision", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const fixture = greenFixture({
+        headSha: "sha_retry_1",
+        author: "owner",
+        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+      });
+      installGithubFetch(fixture);
+      h = await setupAutomationHost({
+        prAutomation: { maintainerTakeover: true },
+      });
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
+      const errorSpy = vi.spyOn(h.bb.log, "error");
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      await emitIdle(h, "Ready\nREPO_PULSE_RESULT: ready");
+      expect(sendInputs(h)).toHaveLength(2);
+      expect(String(sendInputs(h)[1].input[0].text)).toContain(
+        "REPO PULSE — MAINTAINER MERGE STAGE",
+      );
+
+      // Failure #1 -> automatic retry attempt 1/2.
+      await emitIdle(
+        h,
+        "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+      );
+      expect(sendInputs(h)).toHaveLength(3);
+      expect(String(sendInputs(h)[2].input[0].text)).toContain(
+        "REPO PULSE — MAINTAINER MERGE STAGE",
+      );
+      expect((await item(h)).status).toBe("implementing");
+
+      // Failure #2 -> automatic retry attempt 2/2.
+      (h as any).markThreadIdle("thr_root");
+      await h.harness.behavior.emitThreadEvent("thread.failed", {
+        thread: makeThreadResponse({ id: "thr_root", status: "failed" }),
+        lastAssistantText: "provider crashed",
+      });
+      expect(sendInputs(h)).toHaveLength(4);
+      expect(String(sendInputs(h)[3].input[0].text)).toContain(
+        "REPO PULSE — MAINTAINER MERGE STAGE",
+      );
+      expect((await item(h)).status).toBe("implementing");
+
+      // Failure #3 -> retry cap exhausted, stops cleanly in awaiting_decision.
+      await emitIdle(
+        h,
+        "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+      );
+      expect(sendInputs(h)).toHaveLength(4);
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "awaiting_decision",
+        riskLane: "yellow_lane",
+      });
+      expect(current.riskReasons).toContain("takeoverBlocked");
+      expect(
+        spyMessages(warnSpy).some((message) =>
+          message.includes("attempt=1/2"),
+        ),
+      ).toBe(true);
+      expect(
+        spyMessages(warnSpy).some((message) =>
+          message.includes("attempt=2/2"),
+        ),
+      ).toBe(true);
+      expect(
+        spyMessages(errorSpy).some((message) =>
+          message.includes("PR phase retry limit exhausted"),
+        ),
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
 });

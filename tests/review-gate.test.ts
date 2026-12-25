@@ -102,7 +102,7 @@ describe("AI Factory structured review contract & closure-first gate", () => {
         "## Advisories",
         "- Nice test coverage.",
       ].join("\n"),
-      verdict: "request_changes",
+      verdict: "approve_auto",
       strategy: "closure_first",
       round: 2,
       maxRounds: 3,
@@ -224,7 +224,7 @@ describe("AI Factory structured review contract & closure-first gate", () => {
         "## Blocking Findings",
         "- [code] Minor style polish idea.",
       ].join("\n"),
-      verdict: "request_changes",
+      verdict: "approve_auto",
       strategy: "search_then_close",
       round: 3,
       maxRounds: 3,
@@ -235,6 +235,82 @@ describe("AI Factory structured review contract & closure-first gate", () => {
     expect(round3.verdict).toBe("approve_auto");
     expect(round3.openCount).toBe(0);
     expect(round3.downgradedToAdvisories).toBe(1);
+  });
+
+  it("never synthesizes approve_auto when openCount is 0 and verdict is request_changes", () => {
+    const nonFinal = evaluateReviewGate({
+      text: ["## Blocking Findings", "- none"].join("\n"),
+      verdict: "request_changes",
+      strategy: "closure_first",
+      round: 1,
+      maxRounds: 3,
+      headSha: "sha_1",
+    });
+
+    expect(nonFinal.parserMode).toBe("structured");
+    expect(nonFinal.openCount).toBe(0);
+    expect(nonFinal.verdict).toBe("request_changes");
+    expect(nonFinal.reason).toBeUndefined();
+
+    const finalRound = evaluateReviewGate({
+      text: ["## Blocking Findings", "- none"].join("\n"),
+      verdict: "request_changes",
+      strategy: "closure_first",
+      round: 3,
+      maxRounds: 3,
+      headSha: "sha_3",
+      maintainerTakeover: false,
+    });
+
+    expect(finalRound.parserMode).toBe("structured");
+    expect(finalRound.openCount).toBe(0);
+    expect(finalRound.verdict).toBe("needs_owner");
+    expect(finalRound.reason).toBe("finalRoundRemainingBlockers");
+
+    const finalRoundTakeover = evaluateReviewGate({
+      text: ["## Blocking Findings", "- none"].join("\n"),
+      verdict: "request_changes",
+      strategy: "closure_first",
+      round: 3,
+      maxRounds: 3,
+      headSha: "sha_3",
+      maintainerTakeover: true,
+    });
+
+    expect(finalRoundTakeover.parserMode).toBe("structured");
+    expect(finalRoundTakeover.openCount).toBe(0);
+    expect(finalRoundTakeover.verdict).toBe("request_changes");
+    expect(finalRoundTakeover.reason).toBeUndefined();
+  });
+
+  it("fails closed to undefined when openCount is 0 and verdict is missing", () => {
+    const gate = evaluateReviewGate({
+      text: ["## Blocking Findings", "- none"].join("\n"),
+      verdict: undefined,
+      strategy: "closure_first",
+      round: 1,
+      maxRounds: 3,
+      headSha: "sha_1",
+    });
+
+    expect(gate.parserMode).toBe("structured");
+    expect(gate.openCount).toBe(0);
+    expect(gate.verdict).toBeUndefined();
+  });
+
+  it("approves when openCount is 0 and explicit approve_auto verdict is present", () => {
+    const gate = evaluateReviewGate({
+      text: ["## Blocking Findings", "- none"].join("\n"),
+      verdict: "approve_auto",
+      strategy: "closure_first",
+      round: 1,
+      maxRounds: 3,
+      headSha: "sha_1",
+    });
+
+    expect(gate.parserMode).toBe("structured");
+    expect(gate.openCount).toBe(0);
+    expect(gate.verdict).toBe("approve_auto");
   });
 
   it("preserves reviewFindings across headSha updates in mergeItem", () => {
@@ -548,11 +624,11 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
         "## Blocking Findings",
         "- [code] Minor naming suggestion.",
         "",
-        "REPO_PULSE_VERDICT: request_changes",
+        "REPO_PULSE_VERDICT: approve_auto",
       ].join("\n"),
     });
 
-    // Server deterministically approves under closure_first and dispatches green_lane_merge automatically!
+    // Server approves under closure_first with explicit approve_auto and dispatches green_lane_merge automatically!
     expect(prompts).toHaveLength(3);
     expect(prompts[2]).toContain("GREEN-LANE MERGE STAGE");
     expect(prompts[2]).toContain("--match-head-commit sha_round2");

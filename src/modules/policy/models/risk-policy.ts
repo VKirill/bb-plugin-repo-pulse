@@ -228,7 +228,7 @@ export function pendingTakeoverAction(state: {
     state.headSha === state.lastReviewedSha &&
     state.reviewVerdict === "approve_auto"
   )
-    return "merge";
+    return state.prChecksState === "passing" ? "merge" : "wait";
   if (state.prChecksState === "passing" || state.prChecksState === "none")
     return "review";
   return "wait";
@@ -242,15 +242,24 @@ export function reviewRoundLimitReached(
 }
 
 // Reasons that must never be overridden by a maintainer takeover: the owner
-// disabled automation/merging, the PR is a draft or a marketplace entry, or the
-// reviewed commit is no longer the PR head.
+// disabled automation/merging, the PR is a draft or a marketplace entry, the
+// reviewed commit is no longer the PR head, the author is untrusted, or the PR
+// touches a protected path.
 const takeoverVetoReasons = new Set([
   "prAutomationDisabled",
   "autoMergeDisabled",
   "draftPr",
   "marketplacePr",
   "headShaChanged",
+  "untrustedAuthor",
 ]);
+
+export function hasTakeoverVetoReason(riskReasons: string[]): boolean {
+  return riskReasons.some(
+    (reason) =>
+      takeoverVetoReasons.has(reason) || reason.startsWith("protectedPath:"),
+  );
+}
 
 export type TakeoverReason =
   | "cleanReviewBlockedByPolicy"
@@ -274,8 +283,7 @@ export function maintainerTakeoverReason(
   policy: PrAutomation,
 ): TakeoverReason | undefined {
   if (!policy.enabled || !policy.maintainerTakeover) return undefined;
-  if (input.riskReasons.some((reason) => takeoverVetoReasons.has(reason)))
-    return undefined;
+  if (hasTakeoverVetoReason(input.riskReasons)) return undefined;
   if (input.checksFailing) return "checksFailing";
   if (input.verdict === "approve_auto") return "cleanReviewBlockedByPolicy";
   if (input.verdict === "request_changes") return "blockingFindings";

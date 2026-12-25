@@ -42,6 +42,7 @@ type Fixture = {
   author: string;
   headSha: string;
   open: boolean;
+  files?: Array<{ filename: string; additions: number; deletions: number }>;
   checks: Array<{ name: string; status: string; conclusion: string | null }>;
   prRuns: Array<{ id: number; conclusion: string | null; status: string }>;
   reviews: Array<{
@@ -126,7 +127,9 @@ function installFetch(f: Fixture) {
         total_count: 0,
       });
     if (path === "/repos/owner/repo/pulls/7/files")
-      return json([{ filename: "src/a.ts", additions: 5, deletions: 1 }]);
+      return json(
+        f.files ?? [{ filename: "src/a.ts", additions: 5, deletions: 1 }],
+      );
     if (path === "/repos/owner/repo/pulls/7/reviews") return json(f.reviews);
     if (path === "/repos/owner/repo/issues/7/comments") return json(f.comments);
     if (path === "/repos/owner/repo/actions/runs") {
@@ -142,6 +145,7 @@ async function setupHost(
   options: {
     activePlugin?: boolean;
     takeover?: boolean;
+    allowUntrustedGreenLane?: boolean;
     autoIssues?: boolean;
     autoFixMainFailures?: boolean;
     fixer?: boolean;
@@ -233,6 +237,8 @@ async function setupHost(
         : {}),
       prAutomation: {
         maintainerTakeover: options.takeover ?? false,
+        allowUntrustedGreenLane:
+          options.allowUntrustedGreenLane ?? (options.takeover ?? false),
         autoIssues: options.autoIssues ?? false,
         ...(options.autoFixMainFailures !== undefined
           ? { autoFixMainFailures: options.autoFixMainFailures }
@@ -494,10 +500,12 @@ describe("PR review convergence", () => {
   });
 });
 
+const largeFiles = [{ filename: "src/a.ts", additions: 350, deletions: 10 }];
+
 describe("Maintainer takeover", () => {
-  it("finishes a clean external PR itself when verdict and result precede trailing AI Factory gate blocks", async () => {
+  it("finishes a clean large external PR itself when verdict and result precede trailing AI Factory gate blocks", async () => {
     begin();
-    installFetch(fixture());
+    installFetch(fixture({ files: largeFiles }));
     const { h, idle } = await setupHost({ takeover: true });
     host = h;
     const infoSpy = vi.spyOn(h.bb.log, "info");
@@ -623,7 +631,7 @@ describe("Maintainer takeover", () => {
 
   it("fixes on the fixer agent, verifies with the reviewer, then merges", async () => {
     begin();
-    const f = fixture();
+    const f = fixture({ files: largeFiles });
     installFetch(f);
     const { h, idle } = await setupHost({ takeover: true, fixer: true });
     host = h;
@@ -649,14 +657,14 @@ describe("Maintainer takeover", () => {
       takeoverRounds: 1,
     });
 
+    f.headSha = "sha_b";
     await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
     expect(await pr(h)).toMatchObject({
-      status: "waiting",
+      status: "analysis",
       takeoverPending: true,
+      headSha: "sha_b",
     });
 
-    f.headSha = "sha_b";
-    await h.harness.behavior.callRpc("refresh", null);
     const verify = calls(h, "threads.send").at(-1);
     expect(verify.threadId).toBe("thr_1");
     expect(String(verify.input[0].text)).toContain("REPO PULSE — PR REVIEW STAGE");
@@ -678,17 +686,15 @@ describe("Maintainer takeover", () => {
 
   it("sends reviewer findings and merge-stage defects back to the fixer, then stops at the round limit", async () => {
     begin();
-    const f = fixture();
+    const f = fixture({ files: largeFiles });
     installFetch(f);
     const { h, idle } = await setupHost({ takeover: true, fixer: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    // Unchanged head the reviewer already approved: merge right away on ready.
     await idle("thr_2", "Ничего не нужно\nREPO_PULSE_RESULT: ready");
-
-    // Unchanged head the reviewer already approved: merge right away.
-    await h.harness.behavior.callRpc("refresh", null);
     expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
       "REPO PULSE — MAINTAINER MERGE STAGE",
     );
@@ -696,18 +702,16 @@ describe("Maintainer takeover", () => {
     expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
       "maintainer round 2 of 3",
     );
+    f.headSha = "sha_b";
     await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
 
-    f.headSha = "sha_b";
-    await h.harness.behavior.callRpc("refresh", null);
     await idle("thr_1", "Новая ошибка\nREPO_PULSE_VERDICT: request_changes");
     expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
       "maintainer round 3 of 3",
     );
+    f.headSha = "sha_c";
     await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
 
-    f.headSha = "sha_c";
-    await h.harness.behavior.callRpc("refresh", null);
     const sent = calls(h, "threads.send").length;
     await idle("thr_1", "Опять ошибка\nREPO_PULSE_VERDICT: request_changes");
     expect(calls(h, "threads.send")).toHaveLength(sent);
@@ -781,7 +785,7 @@ describe("Maintainer takeover", () => {
 
   it("keeps prRun alive across an intermediate idle (worktree switch) and completes when ready arrives", async () => {
     begin();
-    const f = fixture();
+    const f = fixture({ files: largeFiles });
     installFetch(f);
     const { h, idle, active } = await setupHost({ takeover: true, fixer: true });
     host = h;
@@ -800,15 +804,13 @@ describe("Maintainer takeover", () => {
     expect(await pr(h)).toMatchObject({ status: "implementing" });
     expect((await pr(h)).riskReasons ?? []).not.toContain("takeoverBlocked");
 
+    // Already-approved unchanged head merges immediately on ready.
     await idle("thr_2", "Все проверки прошли\nREPO_PULSE_RESULT: ready");
     expect(await pr(h)).toMatchObject({
-      status: "waiting",
+      status: "implementing",
       takeoverPending: true,
     });
     expect((await pr(h)).riskReasons ?? []).not.toContain("takeoverBlocked");
-
-    // Next poll merges the already-approved unchanged head automatically.
-    await h.harness.behavior.callRpc("refresh", null);
     expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
       "REPO PULSE — MAINTAINER MERGE STAGE",
     );
@@ -816,7 +818,7 @@ describe("Maintainer takeover", () => {
 
   it("recovers an unfinished prRun via reconcile() when final ready output exists on disk", async () => {
     begin();
-    const f = fixture();
+    const f = fixture({ files: largeFiles });
     installFetch(f);
     const { h, idle, outputs } = await setupHost({ takeover: true, fixer: true });
     host = h;
@@ -830,20 +832,27 @@ describe("Maintainer takeover", () => {
     outputs.set("thr_2", "Готово после перезапуска\nREPO_PULSE_RESULT: ready");
     await h.harness.behavior.callRpc("list", null);
     expect(await pr(h)).toMatchObject({
-      status: "waiting",
+      status: "implementing",
       takeoverPending: true,
     });
+    expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
+      "REPO PULSE — MAINTAINER MERGE STAGE",
+    );
   });
 
   it("spawns a fresh thread when configured provider changes and passes updated model/reasoning on same-provider sends", async () => {
     begin();
-    const f = fixture();
+    const f = fixture({ files: largeFiles });
     installFetch(f);
     const { h, idle } = await setupHost({ takeover: true, fixer: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    // Checks are still running when fixer reports ready, so PR waits until checks pass.
+    const savedChecks = f.checks;
+    f.headSha = "sha_b";
+    f.checks = [{ name: "test (ubuntu)", status: "in_progress", conclusion: null }];
     await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
 
     // Update config: reviewer model/reasoning changed on same provider (codex);
@@ -858,7 +867,7 @@ describe("Maintainer takeover", () => {
       fixerReasoning: "high",
     });
 
-    f.headSha = "sha_b";
+    f.checks = savedChecks;
     await h.harness.behavior.callRpc("refresh", null);
     const reviewSend = calls(h, "threads.send").at(-1);
     expect(reviewSend.threadId).toBe("thr_1");
@@ -981,7 +990,11 @@ describe("Parked PRs, discussions and issue autopilot", () => {
       "save_config",
       configSchema.parse({
         ...config,
-        prAutomation: { ...config.prAutomation, maintainerTakeover: true },
+        prAutomation: {
+          ...config.prAutomation,
+          maintainerTakeover: true,
+          allowUntrustedGreenLane: true,
+        },
       }),
     );
     await h.harness.behavior.callRpc("refresh", null);
@@ -1281,15 +1294,22 @@ describe("Convergence helpers", () => {
     ).toBe(true);
   });
 
-  it("vetoes takeover for drafts, marketplace, disabled merging and moved heads", () => {
+  it("vetoes takeover for drafts, marketplace, disabled merging, moved heads, untrusted authors and protected paths", () => {
     const policy = configSchema.parse({}).prAutomation;
     expect(
       maintainerTakeoverReason(
-        { verdict: "approve_auto", riskReasons: ["untrustedAuthor"] },
+        { verdict: "approve_auto", riskReasons: ["diffTooLarge"] },
         policy,
       ),
     ).toBe("cleanReviewBlockedByPolicy");
-    for (const veto of ["draftPr", "marketplacePr", "autoMergeDisabled", "headShaChanged"])
+    for (const veto of [
+      "draftPr",
+      "marketplacePr",
+      "autoMergeDisabled",
+      "headShaChanged",
+      "untrustedAuthor",
+      "protectedPath:.github/workflows/ci.yml",
+    ])
       expect(
         maintainerTakeoverReason(
           { verdict: "request_changes", riskReasons: [veto] },

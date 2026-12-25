@@ -158,6 +158,9 @@ export class Github {
                     "merged",
                     "merged_at",
                     "merge_commit_sha",
+                    "tag_name",
+                    "prerelease",
+                    "published_at",
                   ].includes(k),
                 )
                 .map(([k, v]) => [k, compact(v)]),
@@ -270,5 +273,37 @@ export class Github {
       if (rows.length < 100) return out;
     }
     throw Error("paginationLimit");
+  }
+  async isCommitReleased(
+    repo: string,
+    mergeCommitSha: string,
+  ): Promise<{ released: boolean; tagName?: string }> {
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !mergeCommitSha)
+      throw Error("Invalid GitHub endpoint");
+    const releases = await this.get(`/repos/${repo}/releases?per_page=10`);
+    if (!Array.isArray(releases)) return { released: false };
+    const candidates = releases
+      .filter(
+        (rel: any) =>
+          rel && !rel.draft && typeof rel.tag_name === "string" && rel.tag_name,
+      )
+      .slice(0, 5);
+    for (const rel of candidates) {
+      try {
+        const tagCommit = await this.get(
+          `/repos/${repo}/commits/${encodeURIComponent(rel.tag_name)}`,
+        );
+        const tagSha = tagCommit?.sha;
+        if (typeof tagSha !== "string" || !tagSha) continue;
+        const compare = await this.get(
+          `/repos/${repo}/compare/${encodeURIComponent(mergeCommitSha)}...${encodeURIComponent(tagSha)}`,
+        );
+        if (compare?.status === "identical" || compare?.status === "ahead")
+          return { released: true, tagName: rel.tag_name };
+      } catch {
+        continue;
+      }
+    }
+    return { released: false };
   }
 }
