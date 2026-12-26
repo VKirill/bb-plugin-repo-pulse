@@ -59,7 +59,9 @@ export type PrOrchestratorContext = {
   repositoryBusy(repo: string): Promise<boolean>;
   checkModelBudget(): Promise<ModelBudgetStatus>;
   prThreadRunner: PrThreadRunner;
-  triggerRelease(repo: string): Promise<unknown>;
+  runWithRepoLock?<T>(repo: string, fn: () => Promise<T>): Promise<T>;
+  isRepoMutating?(repo: string): boolean;
+  scheduleRelease(repo: string): void;
   isReleasing(repo: string): boolean;
 };
 
@@ -73,30 +75,28 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     persistGithub,
     checkModelBudget,
     prThreadRunner,
-    triggerRelease,
+    runWithRepoLock,
+    isRepoMutating,
+    scheduleRelease,
     isReleasing,
   } = ctx;
 
-  const mergeRepoLocks = new Map<string, Promise<unknown>>();
-
-  async function withRepoMergeLock<T>(
-    repo: string,
-    fn: () => Promise<T>,
-  ): Promise<T> {
+  const localMergeLocks = new Map<string, Promise<unknown>>();
+  const activeMerges = new Set<string>();
+  const withRepoMergeLock = <T>(repo: string, fn: () => Promise<T>): Promise<T> => {
+    if (runWithRepoLock) return runWithRepoLock(repo, fn);
     const key = repo.toLowerCase();
-    const prev = mergeRepoLocks.get(key) ?? Promise.resolve();
-    const run = prev.then(fn, fn);
-    const tail = run.then(
-      () => {
-        if (mergeRepoLocks.get(key) === tail) mergeRepoLocks.delete(key);
-      },
-      () => {
-        if (mergeRepoLocks.get(key) === tail) mergeRepoLocks.delete(key);
-      },
-    );
-    mergeRepoLocks.set(key, tail);
+    const prev = localMergeLocks.get(key) ?? Promise.resolve();
+    const exec = async () => {
+      activeMerges.add(key);
+      try { return await fn(); } finally { activeMerges.delete(key); }
+    };
+    const run = prev.then(exec, exec);
+    const clear = () => { if (localMergeLocks.get(key) === tail) localMergeLocks.delete(key); };
+    const tail = run.then(clear, clear);
+    localMergeLocks.set(key, tail);
     return run;
-  }
+  };
 
   async function mergePrByCode(
     item: Item,
@@ -180,7 +180,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     });
 
     if (result.merged && options.triggerRelease !== false) {
-      await triggerRelease(result.item.repo);
+      scheduleRelease(result.item.repo);
     }
     return result;
   }
@@ -483,26 +483,43 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
       };
 
       const repoWriterBusy = async (repo: string): Promise<boolean> => {
-        if (writerRepos.has(repo)) return true;
+        const key = repo.toLowerCase();
+        if (
+          writerRepos.has(key) ||
+          activeMerges.has(key) ||
+          isRepoMutating?.(repo) ||
+          isReleasing(repo)
+        )
+          return true;
         for (const other of deps.items.values()) {
-          if (other.repo !== repo) continue;
+          if (other.repo.toLowerCase() !== key) continue;
           if (other.kind === "ci" && activePhase(other.status)) return true;
           const tids = itemThreadIds(other);
           if (tids.length === 0) {
             if (activePhase(other.status)) return true;
             continue;
           }
-          for (const tid of tids) {
-            const run = await prThreadRunner.readPrRun(tid);
+          const runs = await Promise.all(
+            tids.map((tid) => prThreadRunner.readPrRun(tid)),
+          );
+          if (runs.some((run) => run && !REPO_WRITER_PHASES.has(run.phase)))
+            continue;
+          for (let i = 0; i < tids.length; i++) {
+            const run = runs[i];
             if (run && !REPO_WRITER_PHASES.has(run.phase)) continue;
             if (activePhase(other.status)) return true;
             try {
-              const thread = await deps.threads.get({ threadId: tid });
+              const thread = await deps.threads.get({ threadId: tids[i] });
               if (isActiveThread(thread.status)) return true;
             } catch {}
           }
         }
         return false;
+      };
+
+      const repoReleaseBusy = (repo: string): boolean => {
+        const key = repo.toLowerCase();
+        return isReleasing(repo) || activeMerges.has(key) || Boolean(isRepoMutating?.(repo)) || writerRepos.has(key);
       };
 
       let activeReviewCount = 0;
@@ -654,7 +671,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
               });
               if (mergeRes.merged) {
                 mergedRepos.add(item.repo);
-                writerRepos.add(item.repo);
+                writerRepos.add(item.repo.toLowerCase());
               }
               dispatchedItemIds.add(item.id);
             } else if (decision.action === "refix") {
@@ -725,21 +742,10 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
         }
 
         if (decision.kind === "post_merge_release") {
-          try {
-            if (isReleasing(item.repo) || (await repoWriterBusy(item.repo))) {
-              if (isReleasing(item.repo)) {
-                await triggerRelease(item.repo);
-              }
-              continue;
-            }
-            writerRepos.add(item.repo);
-            dispatchedItemIds.add(item.id);
-            await triggerRelease(item.repo);
-          } catch (error) {
-            deps.logger?.error?.(
-              `[dispatch] Immediate release trigger failed: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
-            );
-          }
+          if (repoReleaseBusy(item.repo)) continue;
+          writerRepos.add(item.repo.toLowerCase());
+          dispatchedItemIds.add(item.id);
+          scheduleRelease(item.repo);
           continue;
         }
 
@@ -870,7 +876,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
         }
     }
     for (const repo of mergedRepos) {
-      await triggerRelease(repo);
+      scheduleRelease(repo);
     }
   }
 

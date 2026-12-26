@@ -61,8 +61,7 @@ export function registerDispatchHandlers({
       queue.run(() => dispatchService.approveProtectedMerge(id, headSha)),
     resume_daily_budget: () =>
       queue.run(() => dispatchService.resumeDailyBudget()),
-    retry_release: ({ repo }) =>
-      queue.run(() => dispatchService.retryRelease(repo)),
+    retry_release: ({ repo }) => dispatchService.retryRelease(repo),
   });
 
   bb.experimental_hooks.on("message.dispatch", async (context) => {
@@ -205,9 +204,7 @@ export function registerDispatchHandlers({
             );
             break;
           case "retry-release":
-            result = await queue.run(() =>
-              dispatchService.retryRelease(argv[1] ?? ""),
-            );
+            result = await dispatchService.retryRelease(argv[1] ?? "");
             break;
           default:
             return {

@@ -27,6 +27,7 @@ const execFileAsync = promisify(execFile);
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].+)?$/;
 const FEAT_TITLE_RE = /^feat(?:\([^)]*\))?(?:!?:|\s)/i;
+const RELEASE_COMMIT_RE = /^chore\(release\):\s*(v?\d+\.\d+\.\d+)\b/i;
 const MAX_MAIN_RETRIES = 2;
 const HUB_AUTOMATION_ID = "auto_tazi6qlubjo";
 const HUB_AUTOMATION_WAIT_MAX_MS = 90_000;
@@ -78,9 +79,31 @@ export function normalizeVersion(version: string): string {
   return version.trim().replace(/^v/i, "");
 }
 
+function compareSemver(a: string, b: string): number | null {
+  const ma = a.trim().match(SEMVER_RE);
+  const mb = b.trim().match(SEMVER_RE);
+  if (!ma || !mb) return null;
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(ma[i]) - Number(mb[i]);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function inferBumpFromVersion(version: string): "patch" | "minor" | "major" {
+  const match = version.trim().match(SEMVER_RE);
+  if (!match) return "patch";
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (patch === 0 && minor === 0 && major > 0) return "major";
+  if (patch === 0 && minor > 0) return "minor";
+  return "patch";
+}
+
 export function computeNextSemver(
   currentVersion: string,
-  prs: ReadonlyArray<{ title: string }>,
+  prs: ReadonlyArray<{ title: string; commitMessages?: ReadonlyArray<string> }>,
 ): { nextVersion: string; bump: "patch" | "minor" | "major" } {
   const match = currentVersion.trim().match(SEMVER_RE);
   if (!match) {
@@ -89,7 +112,11 @@ export function computeNextSemver(
   const major = Number(match[1]);
   const minor = Number(match[2]);
   const patch = Number(match[3]);
-  const isMinor = prs.some((pr) => FEAT_TITLE_RE.test(pr.title.trim()));
+  const isMinor = prs.some(
+    (pr) =>
+      FEAT_TITLE_RE.test(pr.title.trim()) ||
+      (pr.commitMessages ?? []).some((msg) => FEAT_TITLE_RE.test(msg.trim())),
+  );
   if (isMinor) {
     return { nextVersion: `${major}.${minor + 1}.0`, bump: "minor" };
   }
@@ -533,24 +560,36 @@ export function createReleaseHandlers(
       };
     }
 
-    // 2. Filter merged PRs to commits NOT already covered by any SemVer tag.
+    // 2. Filter merged PRs to commits NOT already covered by any published SemVer tag on origin.
     const unreleasedPrs: ReleasePrEntry[] = [];
     let existingTagName: string | undefined;
+    const taggedByExisting: string[] = [];
     for (const pr of prs) {
       const tagsRes = await runCommand(
         "git",
-        ["-C", checkout, "tag", "--contains", pr.mergeCommitSha],
+        ["-C", checkout, "tag", "--sort=version:refname", "--contains", pr.mergeCommitSha],
         { timeoutMs: 15_000, signal },
       );
       const matchingTag =
         tagsRes.exitCode === 0
-          ? tagsRes.stdout
-              .split(/\r?\n/)
-              .map((line) => line.trim())
-              .find((tag) => SEMVER_RE.test(tag))
+          ? tagsRes.stdout.split(/\r?\n/).map((line) => line.trim()).find((tag) => SEMVER_RE.test(tag))
           : undefined;
+      let publishedTag: string | undefined;
       if (matchingTag) {
-        existingTagName ??= matchingTag;
+        const remoteTag = await runCommand(
+          "git",
+          ["-C", checkout, "ls-remote", "--tags", "origin", `refs/tags/${matchingTag}`],
+          { timeoutMs: 15_000, signal },
+        );
+        if (remoteTag.exitCode === 0 && remoteTag.stdout.trim()) {
+          publishedTag = matchingTag;
+        } else if (remoteTag.exitCode === 0) {
+          await runCommand("git", ["-C", checkout, "tag", "-d", matchingTag], { timeoutMs: 15_000, signal }).catch(() => {});
+        }
+      }
+      if (publishedTag) {
+        existingTagName ??= publishedTag;
+        if (publishedTag === existingTagName) taggedByExisting.push(pr.mergeCommitSha);
       } else {
         unreleasedPrs.push(pr);
       }
@@ -559,7 +598,7 @@ export function createReleaseHandlers(
       return {
         status: "already_released",
         tagName: existingTagName ?? "v0.0.0",
-        releasedMergeShas: prs.map((pr) => pr.mergeCommitSha),
+        releasedMergeShas: taggedByExisting.length > 0 ? taggedByExisting : prs.map((pr) => pr.mergeCommitSha),
       };
     }
 
@@ -620,6 +659,53 @@ export function createReleaseHandlers(
           };
         }
         worktreeAdded = true;
+
+        // 2b. Untagged chore(release) already on main: run test-bench on that SHA and tag it without bumping again.
+        const headSubjectRes = await runCommand("git", ["-C", tempDir, "log", "-1", "--pretty=%s"], { timeoutMs: 15_000, signal });
+        const headReleaseMatch = headSubjectRes.exitCode === 0 ? headSubjectRes.stdout.trim().match(RELEASE_COMMIT_RE) : null;
+        if (headReleaseMatch) {
+          let pkgVersion = "";
+          try {
+            const pkg = JSON.parse(await readFile(path.join(tempDir, "package.json"), "utf8")) as { version?: string };
+            if (typeof pkg.version === "string") pkgVersion = normalizeVersion(pkg.version);
+          } catch {}
+          const candidateTag = `v${pkgVersion}`;
+          if (pkgVersion && pkgVersion === normalizeVersion(headReleaseMatch[1])) {
+            const tagCheck = await runCommand("git", ["-C", checkout, "tag", "-l", candidateTag], { timeoutMs: 15_000, signal });
+            let canReuse = tagCheck.exitCode === 0 && !tagCheck.stdout.trim();
+            for (const pr of canReuse ? unreleasedPrs : []) {
+              const anc = await runCommand("git", ["-C", tempDir, "merge-base", "--is-ancestor", pr.mergeCommitSha, "HEAD"], { timeoutMs: 15_000, signal });
+              if (anc.exitCode !== 0) {
+                canReuse = false;
+                break;
+              }
+            }
+            if (canReuse) {
+              if (runTestBench) {
+                const benchRes = await runCommand("test-bench", [tempDir, "--targets", "linux,macos,windows", "--json"], { cwd: tempDir, timeoutMs: 900_000, signal });
+                const evaluated = evaluateTestBenchResult(benchRes);
+                if (!evaluated.ok) return { status: "failed", step: "test_bench", retryable: true, error: evaluated.summary };
+              }
+              const tagCreate = await runCommand("git", ["-C", tempDir, "tag", "-a", candidateTag, baseMainSha, "-m", `Release ${candidateTag}`], { timeoutMs: 15_000, signal });
+              if (tagCreate.exitCode !== 0) return { status: "failed", step: "tag_push", retryable: true, error: commandErrorText(tagCreate, "git tag creation failed") };
+              const tagPush = await runCommand("git", ["-C", tempDir, "push", "origin", `refs/tags/${candidateTag}`], { timeoutMs: 60_000, signal });
+              if (tagPush.exitCode !== 0) {
+                await runCommand("git", ["-C", tempDir, "tag", "-d", candidateTag], { timeoutMs: 15_000 }).catch(() => {});
+                return { status: "failed", step: "tag_push", retryable: true, error: commandErrorText(tagPush, "git push tag failed") };
+              }
+              return {
+                status: "released",
+                version: pkgVersion,
+                tagName: candidateTag,
+                bump: inferBumpFromVersion(pkgVersion),
+                releaseSha: baseMainSha,
+                changelogBody: unreleasedPrs.map((pr) => `- ${pr.title.trim()} (#${pr.number}, @${pr.author})`).join("\n"),
+                releasedMergeShas: unreleasedPrs.map((pr) => pr.mergeCommitSha),
+                releasedPrNumbers: unreleasedPrs.map((pr) => pr.number),
+              };
+            }
+          }
+        }
 
         // 3. Compute next SemVer and update package.json, package-lock.json, CHANGELOG.md.
         let nextVersion: string;
@@ -897,6 +983,7 @@ export function createReleaseHandlers(
           { timeoutMs: 60_000, signal },
         );
         if (tagPush.exitCode !== 0) {
+          await runCommand("git", ["-C", tempDir, "tag", "-d", tagName], { timeoutMs: 15_000 }).catch(() => {});
           return {
             status: "failed",
             step: "tag_push",
@@ -1093,15 +1180,19 @@ export function createReleaseHandlers(
       if (!currentPlugin) {
         return { status: "not_installed" };
       }
+      const currentCmp =
+        typeof currentPlugin.version === "string"
+          ? compareSemver(currentPlugin.version, expectedVersion)
+          : null;
       if (
-        typeof currentPlugin.version === "string" &&
-        normalizeVersion(currentPlugin.version) === expectedVersion &&
+        currentCmp !== null &&
+        currentCmp >= 0 &&
         currentPlugin.status === "running"
       ) {
         return {
           status: "running",
           pluginId,
-          version: expectedVersion,
+          version: normalizeVersion(currentPlugin.version!),
           alreadyCurrent: true,
         };
       }
@@ -1150,10 +1241,14 @@ export function createReleaseHandlers(
       const updatedPlugin = postPlugins
         ? findInstalledPluginForRepo(postPlugins, input.repo)
         : undefined;
+      const updatedCmp =
+        typeof updatedPlugin?.version === "string"
+          ? compareSemver(updatedPlugin.version, expectedVersion)
+          : null;
       if (
         !updatedPlugin ||
-        typeof updatedPlugin.version !== "string" ||
-        normalizeVersion(updatedPlugin.version) !== expectedVersion ||
+        updatedCmp === null ||
+        updatedCmp < 0 ||
         updatedPlugin.status !== "running"
       ) {
         return {
@@ -1169,7 +1264,7 @@ export function createReleaseHandlers(
       return {
         status: "running",
         pluginId,
-        version: expectedVersion,
+        version: normalizeVersion(updatedPlugin.version!),
         alreadyCurrent: false,
       };
     } finally {

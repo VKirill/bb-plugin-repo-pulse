@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.1 — 2026-12-26
+
+- Run post-merge releases and `retry-release` in the background outside `queue.run` and `fastCommitQueue`, sharing a single per-repository mutation lock with `mergePrByCode` without being blocked by another PR's fixer agent (`maintainer_takeover`).
+- Skip stamping `releaseFailedStep` when `lifecycle.signal` is aborted by plugin reload/self-update so interrupted releases resume automatically.
+- Make post-tag retry (`already_released`) idempotent against live GitHub and hub state: verify tags exist on `origin` (cleaning up unpushed local tags), create missing GitHub Releases, treat already-running hub versions `>= expectedVersion` as `alreadyCurrent`, post missing release thank-you comments, and mark only released PRs `done` (excluding failed PRs from automatic batches).
+- Reuse an existing untagged `chore(release)` commit at `main` HEAD by running pre-tag 3-OS `test-bench` and tagging that SHA without bumping the version a second time.
+- Teach 1-minute `fast-poll` to pick up persisted pending releases, 24h reminders, and 48h takeovers even on `304 Not Modified` responses and after restarts.
+- Select `minor` SemVer bumps when either the PR title or any paginated PR commit starts with `feat`, and bound the `skills/repo-pulse/SKILL.md` `fix` stage to one internal check and one closure pass without expanding PR scope.
+
 ## 0.11.0 — 2026-12-26
 
 - Replaced legacy LLM `post_merge_release` dispatch with a deterministic scripted immediate post-merge release runner (`host.ts`, `src/modules/placement/host/release-handlers.ts`, `src/modules/dispatch/server/services/release-service.ts`) while keeping `post_merge_release` in `prRunSchema` for in-flight upgrade thread reconciliation.

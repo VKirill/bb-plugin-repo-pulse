@@ -738,13 +738,15 @@ describe("Maintainer takeover", () => {
 
     await idle("thr_1", "Правки верны\nREPO_PULSE_VERDICT: approve_auto");
     expect(f.mergeCalls).toEqual([{ sha: "sha_b", merge_method: "squash" }]);
-    // Non-LLM immediate release runner runs without spawning another LLM turn.
-    expect(await pr(h)).toMatchObject({
-      status: "done",
-      closed: true,
-      takeoverPending: false,
-      mergeCommitSha: "merged_sha_b",
-      releasedMergeSha: "merged_sha_b",
+    // Non-LLM immediate release runner runs in background without spawning another LLM turn.
+    await vi.waitFor(async () => {
+      expect(await pr(h)).toMatchObject({
+        status: "done",
+        closed: true,
+        takeoverPending: false,
+        mergeCommitSha: "merged_sha_b",
+        releasedMergeSha: "merged_sha_b",
+      });
     });
   });
 
@@ -873,12 +875,14 @@ describe("Maintainer takeover", () => {
     ];
     await idle("thr_2", "Все проверки прошли\nREPO_PULSE_RESULT: ready");
     expect(f.mergeCalls).toEqual([{ sha: "sha_a", merge_method: "squash" }]);
-    expect(await pr(h)).toMatchObject({
-      status: "done",
-      closed: true,
-      takeoverPending: false,
-      mergeCommitSha: "merged_sha_a",
-      releasedMergeSha: "merged_sha_a",
+    await vi.waitFor(async () => {
+      expect(await pr(h)).toMatchObject({
+        status: "done",
+        closed: true,
+        takeoverPending: false,
+        mergeCommitSha: "merged_sha_a",
+        releasedMergeSha: "merged_sha_a",
+      });
     });
     expect((await pr(h)).riskReasons ?? []).not.toContain("takeoverBlocked");
   });
@@ -904,12 +908,14 @@ describe("Maintainer takeover", () => {
     outputs.set("thr_2", "Готово после перезапуска\nREPO_PULSE_RESULT: ready");
     await h.harness.behavior.callRpc("list", null);
     expect(f.mergeCalls).toEqual([{ sha: "sha_a", merge_method: "squash" }]);
-    expect(await pr(h)).toMatchObject({
-      status: "done",
-      closed: true,
-      takeoverPending: false,
-      mergeCommitSha: "merged_sha_a",
-      releasedMergeSha: "merged_sha_a",
+    await vi.waitFor(async () => {
+      expect(await pr(h)).toMatchObject({
+        status: "done",
+        closed: true,
+        takeoverPending: false,
+        mergeCommitSha: "merged_sha_a",
+        releasedMergeSha: "merged_sha_a",
+      });
     });
   });
 

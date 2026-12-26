@@ -337,12 +337,29 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     );
   }
 
+  const repoMutationLocks = new Map<string, Promise<unknown>>();
+  const activeRepoMutations = new Set<string>();
+  const runWithRepoLock = <T>(repo: string, fn: () => Promise<T>): Promise<T> => {
+    const key = repo.toLowerCase();
+    const prev = repoMutationLocks.get(key) ?? Promise.resolve();
+    const exec = async () => {
+      activeRepoMutations.add(key);
+      try { return await fn(); } finally { activeRepoMutations.delete(key); }
+    };
+    const run = prev.then(exec, exec);
+    const clear = () => { if (repoMutationLocks.get(key) === tail) repoMutationLocks.delete(key); };
+    const tail = run.then(clear, clear);
+    repoMutationLocks.set(key, tail);
+    return run;
+  };
+
   const releaseService = createReleaseService({
     deps,
     put,
     publish,
     createGithub,
     persistGithub,
+    runWithRepoLock,
   });
 
   let prOrchestrator!: PrOrchestrator;
@@ -359,7 +376,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     consumeModelBudget,
     mergePrByCode: (item, options) =>
       prOrchestrator.mergePrByCode(item, options),
-    triggerRelease: (repo) => releaseService.triggerRelease(repo),
+    scheduleRelease: (repo) => releaseService.scheduleRelease(repo),
   });
   prOrchestrator = createPrOrchestrator({
     deps,
@@ -371,7 +388,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     repositoryBusy,
     checkModelBudget,
     prThreadRunner,
-    triggerRelease: (repo) => releaseService.triggerRelease(repo),
+    runWithRepoLock,
+    isRepoMutating: (repo) => activeRepoMutations.has(repo.toLowerCase()),
+    scheduleRelease: (repo) => releaseService.scheduleRelease(repo),
     isReleasing: (repo) => releaseService.isReleasing(repo),
   });
 

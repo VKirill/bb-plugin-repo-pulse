@@ -1,4 +1,6 @@
 import { summarizePrChecks } from "../../../checks/index";
+import { decideNextPrAction } from "../../../policy/index";
+import { activePhase } from "../../../review/index";
 import type { Config } from "../../../settings/index";
 import { githubItem, mergeItem, type Item } from "../../models/item";
 import { Github } from "../repositories/github-client";
@@ -483,6 +485,32 @@ export function createFastPollService(deps: FastPollServiceDependencies) {
       await deps.repository.saveAnonymousBudget(budget);
       await deps.repository.saveRateLimits(credential, api.limits);
       pollSignal.throwIfAborted();
+
+      if (!triggerAutomation) {
+        for (const item of deps.items.values()) {
+          if (
+            item.kind !== "pr" ||
+            item.sourceRepo === "get-bb/marketplace" ||
+            !watchedRepoSet.has(item.repo.toLowerCase())
+          )
+            continue;
+          const decision = decideNextPrAction({
+            item,
+            ignored: false,
+            active: activePhase(item.status),
+            config,
+          });
+          if (
+            (decision.kind === "post_merge_release" &&
+              !item.releaseFailedStep) ||
+            decision.kind === "author_reminder" ||
+            decision.kind === "maintainer_takeover"
+          ) {
+            triggerAutomation = true;
+            break;
+          }
+        }
+      }
 
       if (pendingUpdates.length > 0 || triggerAutomation) {
         await deps.commitUpdate(async () => {

@@ -7,6 +7,7 @@ export const releasePrEntrySchema = z.object({
   author: z.string(),
   mergeCommitSha: z.string().min(1),
   url: z.string().optional(),
+  commitMessages: z.array(z.string()).optional(),
 });
 export type ReleasePrEntry = z.infer<typeof releasePrEntrySchema>;
 

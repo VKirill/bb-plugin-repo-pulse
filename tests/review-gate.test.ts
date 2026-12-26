@@ -507,6 +507,8 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
       if (path === "/repos/owner/repo/pulls/7/files")
         return json([{ filename: "src/feature.ts", additions: 15, deletions: 2 }]);
       if (path === "/repos/owner/repo/pulls/7/reviews") return json([]);
+      if (method === "POST" && path === "/repos/owner/repo/issues/7/comments")
+        return json({ id: 901 });
       if (path === "/repos/owner/repo/issues/7/comments") return json([]);
       if (path === "/repos/owner/repo/actions/runs")
         return json({ total_count: 0, workflow_runs: [] });
@@ -669,17 +671,19 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
       ].join("\n"),
     });
 
-    // Server approves under closure_first with explicit approve_auto, merges via code squash merge, and runs the scripted non-LLM release runner (0 extra LLM prompts!).
+    // Server approves under closure_first with explicit approve_auto, merges via code squash merge, and runs the scripted non-LLM release runner in background (0 extra LLM prompts!).
     expect(mergeCalls).toBe(1);
     expect(prompts).toHaveLength(2);
 
-    const finalSnap = (await h.harness.behavior.callRpc("list", null)) as {
-      items: Item[];
-    };
-    const prFinal = finalSnap.items.find((i) => i.kind === "pr")!;
-    expect(prFinal.status).toBe("done");
-    expect(prFinal.releasedMergeSha).toBe("sha_merged_round2");
-    expect(prFinal.reviewFindings).toHaveLength(2);
-    expect(prFinal.reviewFindings!.every((f) => f.status === "resolved")).toBe(true);
+    await vi.waitFor(async () => {
+      const finalSnap = (await h.harness.behavior.callRpc("list", null)) as {
+        items: Item[];
+      };
+      const prFinal = finalSnap.items.find((i) => i.kind === "pr")!;
+      expect(prFinal.status).toBe("done");
+      expect(prFinal.releasedMergeSha).toBe("sha_merged_round2");
+      expect(prFinal.reviewFindings).toHaveLength(2);
+      expect(prFinal.reviewFindings!.every((f) => f.status === "resolved")).toBe(true);
+    });
   });
 });

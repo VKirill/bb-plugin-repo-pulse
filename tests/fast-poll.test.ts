@@ -629,6 +629,19 @@ describe("parallel PR review orchestrator", () => {
       setMeta: () => {},
       getScheduledAt: () => null,
       setScheduledAt: () => {},
+      fetcher: async (input, init) => {
+        const url = new URL(String(input));
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.pathname === "/repos/owner/repo")
+          return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+        if (method === "GET" && url.pathname.includes("/releases/tags/"))
+          return new Response("Not Found", { status: 404 });
+        if (method === "POST" && url.pathname.endsWith("/releases"))
+          return new Response(JSON.stringify({ id: 1, tag_name: "v1.0.1", html_url: "https://github.com/owner/repo/releases/tag/v1.0.1" }), { status: 201 });
+        if (method === "POST" && url.pathname.endsWith("/comments"))
+          return new Response(JSON.stringify({ id: 9 }), { status: 201 });
+        return new Response(JSON.stringify([]), { status: 200 });
+      },
       logger: {
         info: (m) => logs.push(m),
         warn: (m) => logs.push(m),
@@ -741,12 +754,229 @@ describe("parallel PR review orchestrator", () => {
     ]);
 
     await dispatch.runPrAutomation();
+    await dispatch.waitForReleaseIdle();
     expect(spawned).toHaveLength(0);
     const releaseCalls = hostCalls.filter((c) => c.method === "release");
     expect(releaseCalls).toHaveLength(1);
     expect(releaseCalls[0].input.prs.map((p: any) => p.number)).toEqual([
       20, 21,
     ]);
+  });
+
+  it("starts release in background without blocking runPrAutomation or waiting for another PR's fixer agent", async () => {
+    let releaseStarted!: () => void;
+    const startedPromise = new Promise<void>((r) => {
+      releaseStarted = r;
+    });
+    let unblockRelease!: () => void;
+    const releaseGate = new Promise<void>((r) => {
+      unblockRelease = r;
+    });
+
+    const mergedPr = makePrItem({
+      number: 49,
+      closed: true,
+      status: "waiting",
+      mergedAt: "2026-10-16T10:00:00Z",
+      mergeCommitSha: "merge_sha_49",
+    });
+    const fixerPr = makePrItem({
+      number: 51,
+      status: "implementing",
+      threadId: "thr_reviewer_51",
+      fixerThreadId: "thr_fixer_51",
+      lastTakeoverSha: "sha_51",
+    });
+
+    const { kv } = makeKv();
+    await kv.set("pr-run:thr_fixer_51", {
+      phase: "maintainer_takeover",
+      itemId: fixerPr.id,
+      headSha: "sha_51",
+    });
+    const items = new Map<string, Item>([
+      [mergedPr.id, mergedPr],
+      [fixerPr.id, fixerPr],
+    ]);
+    const config = configSchema.parse({
+      owner: "owner",
+      repositories: ["owner/repo"],
+      projectId: "project",
+      hostId: "host",
+      checkouts: { "owner/repo": "/tmp/repo" },
+      prAutomation: {
+        enabled: true,
+        autoReleaseOnMergedPr: true,
+      },
+    });
+    const hostCalls: string[] = [];
+    const dispatch = createDispatchService({
+      plugins: { list: async () => ({ plugins: [] }), callRpc: async () => ({}) } as any,
+      threads: {
+        get: async ({ threadId }: any) => ({
+          id: threadId,
+          status: threadId === "thr_fixer_51" ? "active" : "idle",
+        }),
+        spawn: async () => {
+          throw new Error("should not spawn");
+        },
+      } as any,
+      realtime: { publish: () => {} } as any,
+      host: {
+        call: async (method: string, input: any) => {
+          hostCalls.push(method);
+          if (method === "inspect") return { path: input.path };
+          if (method === "release") {
+            releaseStarted();
+            await releaseGate;
+            return {
+              status: "released",
+              version: "0.26.1",
+              tagName: "v0.26.1",
+              bump: "patch",
+              releaseSha: "rel_49",
+              changelogBody: "- fix (#49, @alice)",
+              releasedMergeShas: ["merge_sha_49"],
+              releasedPrNumbers: [49],
+            };
+          }
+          return { status: "running", pluginId: "repo", version: "0.26.1" };
+        },
+      } as any,
+      kv,
+      configRepo: {
+        saveConfig: async (c) => c,
+        resolveGithubToken: async () => "tok",
+      },
+      itemRepo: createItemRepository({ kv }),
+      projectFolders: {
+        list: async () => [
+          {
+            id: "sec_1",
+            kind: "folder",
+            name: "repo",
+            projectId: "project",
+            hostId: "host",
+            path: "/tmp/repo",
+          },
+        ],
+      } as any,
+      placementService: {} as any,
+      pollService: { poll: async () => ({} as any) },
+      items,
+      archivedRepos: new Set(),
+      lifecycle: new AbortController(),
+      getConfig: () => config,
+      setConfig: () => {},
+      getMeta: () => ({
+        lastCheck: null,
+        errors: [],
+        authenticated: true,
+        remaining: 5000,
+        limits: {},
+      }),
+      setMeta: () => {},
+      getScheduledAt: () => null,
+      setScheduledAt: () => {},
+      fetcher: async (input, init) => {
+        const url = new URL(String(input));
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.pathname === "/repos/owner/repo")
+          return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+        if (method === "GET" && url.pathname.includes("/releases/tags/"))
+          return new Response("Not Found", { status: 404 });
+        if (method === "POST" && url.pathname.endsWith("/releases"))
+          return new Response(
+            JSON.stringify({ id: 1, tag_name: "v0.26.1", html_url: "https://github.com/owner/repo/releases/tag/v0.26.1" }),
+            { status: 201 },
+          );
+        if (method === "GET" && url.pathname.endsWith("/comments"))
+          return new Response(JSON.stringify([]), { status: 200 });
+        if (method === "POST" && url.pathname.endsWith("/comments"))
+          return new Response(JSON.stringify({ id: 9 }), { status: 201 });
+        return new Response(JSON.stringify([]), { status: 200 });
+      },
+    });
+
+    // runPrAutomation returns immediately while release is still blocked in background!
+    await dispatch.runPrAutomation();
+    await startedPromise;
+    expect(hostCalls).toContain("release");
+    expect(items.get(mergedPr.id)?.status).toBe("waiting");
+
+    unblockRelease();
+    await dispatch.waitForReleaseIdle();
+    expect(items.get(mergedPr.id)).toMatchObject({
+      status: "done",
+      releasedMergeSha: "merge_sha_49",
+    });
+  });
+
+  it("fast-poll picks up persisted pending releases, 24h reminders, and 48h takeovers on 304 after restart", async () => {
+    const runWithItem = async (item: Item) => {
+      const { kv } = makeKv();
+      const repository = createItemRepository({ kv });
+      const items = new Map<string, Item>([[item.id, item]]);
+      const config = configSchema.parse({
+        owner: "owner",
+        repositories: ["owner/repo"],
+        projectId: "project",
+      });
+      await repository.setCache(
+        "/repos/owner/repo/pulls?state=open&sort=updated&direction=desc&per_page=30",
+        { etag: '"e1"', data: [] },
+      );
+      let onChangesCalls = 0;
+      const fastPoller = createFastPollService({
+        items,
+        archivedRepos: new Set(),
+        repository,
+        getConfig: () => config,
+        resolveGithubToken: async () => "tok",
+        commitUpdate: async (fn) => fn(),
+        onChanges: async () => {
+          onChangesCalls++;
+        },
+        fetcher: async () => new Response(null, { status: 304 }),
+      });
+      await fastPoller.fastPoll();
+      return onChangesCalls;
+    };
+
+    const pendingRelease = makePrItem({
+      number: 49,
+      closed: true,
+      status: "waiting",
+      mergedAt: "2026-10-16T10:00:00Z",
+      mergeCommitSha: "merge_sha_49",
+    });
+    expect(await runWithItem(pendingRelease)).toBe(1);
+
+    const failedRelease = {
+      ...pendingRelease,
+      releaseFailedStep: "test_bench",
+      releaseFailedError: "failed",
+    };
+    expect(await runWithItem(failedRelease)).toBe(0);
+
+    const due24h = makePrItem({
+      number: 50,
+      status: "waiting",
+      lastReviewedSha: "sha_50",
+      reviewVerdict: "request_changes",
+      waitingSince: new Date(Date.now() - 25 * 3_600_000).toISOString(),
+    });
+    expect(await runWithItem(due24h)).toBe(1);
+
+    const due48h = makePrItem({
+      number: 51,
+      status: "waiting",
+      lastReviewedSha: "sha_51",
+      reviewVerdict: "request_changes",
+      waitingSince: new Date(Date.now() - 49 * 3_600_000).toISOString(),
+      reminderSentForWaitingSince: new Date(Date.now() - 49 * 3_600_000).toISOString(),
+    });
+    expect(await runWithItem(due48h)).toBe(1);
   });
 
   it("ignores third-party checkouts outside config.owner when config.repositories is empty", async () => {

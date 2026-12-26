@@ -153,7 +153,7 @@ export type PrThreadRunnerContext = {
       triggerRelease?: boolean;
     },
   ): Promise<{ merged: boolean; reason?: string; item: Item }>;
-  triggerRelease(repo: string): Promise<unknown>;
+  scheduleRelease(repo: string): void;
 };
 
 export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
@@ -167,7 +167,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
     checkModelBudget,
     consumeModelBudget,
     mergePrByCode,
-    triggerRelease,
+    scheduleRelease,
   } = ctx;
 
   const prRunKey = (threadId: string) => "pr-run:" + threadId;
@@ -926,7 +926,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           config.prAutomation.autoReleaseAfterMerge ||
           config.prAutomation.autoReleaseOnMergedPr
         ) {
-          await triggerRelease(mergedItem.repo);
+          scheduleRelease(mergedItem.repo);
         }
         publish();
         return;

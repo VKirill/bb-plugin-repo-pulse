@@ -53,6 +53,14 @@ describe("release-handlers pure helpers", () => {
     expect(
       computeNextSemver("1.2.3", [{ title: "feature flag cleanup" }]),
     ).toEqual({ nextVersion: "1.2.4", bump: "patch" });
+    expect(
+      computeNextSemver("1.2.3", [
+        {
+          title: "Remember execution settings",
+          commitMessages: ["fix: edge case", "feat(draft): persist model"],
+        },
+      ]),
+    ).toEqual({ nextVersion: "1.3.0", bump: "minor" });
   });
 
   it("prepends CHANGELOG.md crediting every @author and #number", () => {
@@ -1041,5 +1049,408 @@ describe("server release-service", () => {
     expect(afterRecover.releasedMergeSha).toBe("merge_sha_1");
     expect(afterRecover.releaseFailedStep).toBeUndefined();
     expect(afterRecover.releaseFailedError).toBeUndefined();
+  });
+
+  it("idempotently completes GitHub Release, hub update, and thank-you comment on retry after tag already exists", async () => {
+    const calls: string[] = [];
+    let releaseExists = false;
+    let commentExists = false;
+    const hostCall = (async (method: string, input: any) => {
+      calls.push(`host:${method}`);
+      if (method === "inspect") return { path: input.path };
+      if (method === "release") {
+        return {
+          status: "already_released" as const,
+          tagName: "v1.2.0",
+          releasedMergeShas: ["merge_sha_1"],
+        };
+      }
+      if (method === "update_hub") {
+        return {
+          status: "running" as const,
+          pluginId: "repo",
+          version: input.expectedVersion,
+          alreadyCurrent: false,
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    }) as DispatchHostClient["call"];
+
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET" && url.pathname === "/repos/owner/repo") {
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      }
+      if (method === "GET" && url.pathname.endsWith("/commits")) {
+        return new Response(
+          JSON.stringify([{ commit: { message: "feat: add setting\n\ndetails" } }]),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url.pathname === "/repos/owner/repo/releases/tags/v1.2.0") {
+        if (!releaseExists) return new Response("Not Found", { status: 404 });
+        return new Response(
+          JSON.stringify({ id: 700, tag_name: "v1.2.0", html_url: "https://github.com/owner/repo/releases/tag/v1.2.0" }),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url.pathname === "/repos/owner/repo/releases") {
+        calls.push("github:createRelease");
+        releaseExists = true;
+        return new Response(
+          JSON.stringify({ id: 700, tag_name: "v1.2.0", html_url: "https://github.com/owner/repo/releases/tag/v1.2.0" }),
+          { status: 201 },
+        );
+      }
+      if (method === "GET" && url.pathname === "/repos/owner/repo/issues/1/comments") {
+        return new Response(
+          JSON.stringify(commentExists ? [{ id: 1, body: "Released in v1.2.0." }] : []),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url.pathname === "/repos/owner/repo/issues/1/comments") {
+        calls.push("github:comment");
+        commentExists = true;
+        return new Response(JSON.stringify({ id: 88 }), { status: 201 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    const pr1 = makeMergedPr(1);
+    const { service, items } = makeReleaseTestHarness({
+      hostCall,
+      fetcher,
+      items: [pr1],
+    });
+
+    const res = await service.retryRelease("owner/repo");
+    expect(res).toMatchObject({ status: "already_released", tagName: "v1.2.0" });
+    expect(calls).toEqual([
+      "host:inspect",
+      "host:release",
+      "github:createRelease",
+      "host:update_hub",
+      "github:comment",
+    ]);
+    expect(items.get(pr1.id)).toMatchObject({
+      status: "done",
+      releasedMergeSha: "merge_sha_1",
+    });
+
+    // Re-running with release + comment already present skips duplicate GitHub Release and comment.
+    calls.length = 0;
+    items.set(pr1.id, makeMergedPr(1));
+    await service.retryRelease("owner/repo");
+    expect(calls).toEqual(["host:inspect", "host:release", "host:update_hub"]);
+  });
+
+  it("tags an existing untagged chore(release) commit on main after test-bench without bumping version again", async () => {
+    const checkout = await makeTempDir("repo-pulse-untagged-");
+    const commands: Array<{ cmd: string; args: string[] }> = [];
+    let worktreePath = "";
+    const runner: CommandRunner = async (cmd, args): Promise<CommandResult> => {
+      commands.push({ cmd, args });
+      if (cmd === "git") {
+        if (args.includes("--show-toplevel"))
+          return { stdout: `${checkout}\n`, stderr: "", exitCode: 0 };
+        if (args.includes("remote.origin.url"))
+          return { stdout: "https://github.com/owner/repo.git\n", stderr: "", exitCode: 0 };
+        if (args.includes("tag") && args.includes("--contains"))
+          return { stdout: "", stderr: "", exitCode: 0 };
+        if (args.includes("rev-parse") && args.includes("origin/main"))
+          return { stdout: "untagged_release_sha\n", stderr: "", exitCode: 0 };
+        if (args.includes("worktree") && args.includes("add")) {
+          worktreePath = args[args.indexOf("--detach") + 1];
+          await mkdir(worktreePath, { recursive: true });
+          await writeFile(
+            path.join(worktreePath, "package.json"),
+            JSON.stringify({ name: "demo", version: "0.26.1" }),
+          );
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("log") && args.includes("--pretty=%s"))
+          return { stdout: "chore(release): v0.26.1\n", stderr: "", exitCode: 0 };
+        if (args.includes("tag") && args.includes("-l"))
+          return { stdout: "", stderr: "", exitCode: 0 };
+        if (args.includes("--is-ancestor"))
+          return { stdout: "", stderr: "", exitCode: 0 };
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      if (cmd === "test-bench") {
+        return {
+          stdout: JSON.stringify({
+            results: [
+              { target: "linux", steps: [{ name: "test", ok: true }] },
+              { target: "macos", steps: [{ name: "test", ok: true }] },
+              { target: "windows", steps: [{ name: "test", ok: true }] },
+            ],
+          }),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+
+    const handlers = createReleaseHandlers({ runCommand: runner });
+    const res = await handlers.release(
+      {
+        checkoutPath: checkout,
+        repo: "owner/repo",
+        defaultBranch: "main",
+        prs: [
+          {
+            number: 49,
+            title: "fix: draft settings",
+            author: "alice",
+            mergeCommitSha: "merge_sha_49",
+          },
+        ],
+        runTestBench: true,
+      },
+      { signal: new AbortController().signal },
+    );
+
+    expect(res).toMatchObject({
+      status: "released",
+      version: "0.26.1",
+      tagName: "v0.26.1",
+      bump: "patch",
+      releaseSha: "untagged_release_sha",
+    });
+    const benchIdx = commands.findIndex((c) => c.cmd === "test-bench");
+    const tagPushIdx = commands.findIndex(
+      (c) => c.cmd === "git" && c.args.includes("refs/tags/v0.26.1"),
+    );
+    expect(benchIdx).toBeGreaterThan(-1);
+    expect(tagPushIdx).toBeGreaterThan(benchIdx);
+    expect(commands.some((c) => c.cmd === "git" && c.args.includes("commit"))).toBe(false);
+    expect(
+      commands.some((c) => c.cmd === "git" && c.args.some((a) => a.includes("refs/heads/main"))),
+    ).toBe(false);
+  });
+
+  it("SKILL.md fix stage specifies bounded single internal check and single closure pass", async () => {
+    const skill = await readFile(
+      path.join(process.cwd(), "skills/repo-pulse/SKILL.md"),
+      "utf8",
+    );
+    expect(skill).toMatch(/at most one.*internal check/i);
+    expect(skill).toMatch(/at most one.*fix pass/i);
+    expect(skill).toMatch(/never expand PR scope/i);
+  });
+
+  it("does not stamp releaseFailedStep when lifecycle signal is aborted during plugin reload", async () => {
+    const lifecycle = new AbortController();
+    const hostCall = (async (method: string, input: any) => {
+      if (method === "inspect") return { path: input.path };
+      if (method === "release") {
+        lifecycle.abort();
+        throw new Error("Aborted");
+      }
+      throw new Error(`unexpected ${method}`);
+    }) as DispatchHostClient["call"];
+
+    const fetcher: typeof fetch = async () =>
+      new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+
+    const pr1 = makeMergedPr(1);
+    const items = new Map<string, Item>([[pr1.id, pr1]]);
+    const config = configSchema.parse({
+      owner: "owner",
+      repositories: ["owner/repo"],
+      projectId: "project",
+      hostId: "host",
+      checkouts: { "owner/repo": "/work/repo" },
+      prAutomation: { enabled: true, autoReleaseOnMergedPr: true },
+    });
+    const service = createReleaseService({
+      deps: {
+        host: { call: hostCall } as DispatchHostClient,
+        projectFolders: {
+          list: async () => [
+            {
+              id: "sec_1",
+              kind: "folder",
+              name: "repo",
+              projectId: "project",
+              hostId: "host",
+              path: "/work/repo",
+            },
+          ],
+        } as any,
+        items,
+        lifecycle,
+        getConfig: () => config,
+      } as DispatchServiceDependencies,
+      put: async (next) => {
+        items.set(next.id, next);
+      },
+      publish: () => {},
+      createGithub: async (signal) => ({
+        api: new Github(
+          "tok",
+          { get: async () => undefined, set: async () => {} },
+          fetcher,
+          undefined,
+          signal,
+        ),
+        budget: { used: 0, reset: Date.now() + 3_600_000 },
+        credential: "tok",
+      }),
+      persistGithub: async () => {},
+    });
+
+    const res = await service.triggerRelease("owner/repo");
+    expect(res).toMatchObject({ status: "failed", step: "release" });
+    expect(items.get(pr1.id)?.releaseFailedStep).toBeUndefined();
+    expect(items.get(pr1.id)?.releaseFailedError).toBeUndefined();
+    expect(items.get(pr1.id)?.status).toBe("waiting");
+  });
+
+  it("update_hub returns alreadyCurrent when hub already runs a newer version than expectedVersion", async () => {
+    const lockDir = await makeTempDir("repo-pulse-lock-");
+    const commands: string[][] = [];
+    const runner: CommandRunner = async (cmd, args): Promise<CommandResult> => {
+      commands.push([cmd, ...args]);
+      if (cmd === "bb" && args[0] === "plugin" && args[1] === "list") {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: "project-folders",
+              source: "git:https://github.com/owner/repo.git@semver:^0.27.0",
+              version: "0.27.0",
+              status: "running",
+              enabled: true,
+            },
+          ]),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (cmd === "bb" && args[0] === "automation") {
+        return { stdout: "", stderr: "not found", exitCode: 1 };
+      }
+      throw new Error(`unexpected command ${cmd} ${args.join(" ")}`);
+    };
+
+    const handlers = createReleaseHandlers({
+      runCommand: runner,
+      lockDir,
+      now: () => Date.UTC(2026, 11, 26, 10, 5, 0),
+    });
+    const res = await handlers.update_hub(
+      { repo: "owner/repo", expectedVersion: "0.26.1", bump: "patch" },
+      { signal: new AbortController().signal },
+    );
+
+    expect(res).toEqual({
+      status: "running",
+      pluginId: "project-folders",
+      version: "0.27.0",
+      alreadyCurrent: true,
+    });
+    expect(commands.some((c) => c.includes("update"))).toBe(false);
+  });
+
+  it("excludes failed PRs from automatic batches, rejects unpushed local tags, paginates commits, and requires release notice text for comment dedupe", async () => {
+    // 1. Unpushed local tag is deleted and re-tagged instead of returning already_released.
+    const checkout = await makeTempDir("repo-pulse-local-tag-");
+    const gitCalls: string[][] = [];
+    const runner: CommandRunner = async (cmd, args): Promise<CommandResult> => {
+      if (cmd === "git") {
+        gitCalls.push(args);
+        if (args.includes("--show-toplevel")) return { stdout: `${checkout}\n`, stderr: "", exitCode: 0 };
+        if (args.includes("remote.origin.url")) return { stdout: "https://github.com/owner/repo.git\n", stderr: "", exitCode: 0 };
+        if (args.includes("tag") && args.includes("--contains")) return { stdout: "v1.0.1\n", stderr: "", exitCode: 0 };
+        if (args.includes("ls-remote") && args.includes("--tags")) return { stdout: "", stderr: "", exitCode: 0 };
+        if (args.includes("rev-parse") && args.includes("origin/main")) return { stdout: "sha_rel\n", stderr: "", exitCode: 0 };
+        if (args.includes("worktree") && args.includes("add")) {
+          const wt = args[args.indexOf("--detach") + 1];
+          await mkdir(wt, { recursive: true });
+          await writeFile(path.join(wt, "package.json"), JSON.stringify({ name: "demo", version: "1.0.1" }));
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (args.includes("log") && args.includes("--pretty=%s")) return { stdout: "chore(release): v1.0.1\n", stderr: "", exitCode: 0 };
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+    const handlers = createReleaseHandlers({ runCommand: runner });
+    const tagRes = await handlers.release(
+      {
+        checkoutPath: checkout,
+        repo: "owner/repo",
+        defaultBranch: "main",
+        prs: [{ number: 1, title: "fix: a", author: "alice", mergeCommitSha: "m1" }],
+        runTestBench: false,
+      },
+      { signal: new AbortController().signal },
+    );
+    expect(tagRes).toMatchObject({ status: "released", tagName: "v1.0.1" });
+    expect(gitCalls.some((a) => a.includes("tag") && a.includes("-d") && a.includes("v1.0.1"))).toBe(true);
+
+    // 2. Auto batch skips failed PR #1, paginates >100 commits, and does not suppress comment on casual tag mention.
+    const failedPr = makeMergedPr(1, { releaseFailedStep: "update_hub", releaseFailedError: "err" });
+    const freshPr = makeMergedPr(2, { title: "Update settings" });
+    const receivedPrs: any[] = [];
+    const postedComments: string[] = [];
+    const hostCall = (async (method: string, input: any) => {
+      if (method === "inspect") return { path: input.path };
+      if (method === "release") {
+        receivedPrs.push(...input.prs);
+        return {
+          status: "released" as const,
+          version: "1.3.0",
+          tagName: "v1.3.0",
+          bump: "minor" as const,
+          releaseSha: "rel_130",
+          changelogBody: "- Update settings (#2, @contributor)",
+          releasedMergeShas: ["merge_sha_2"],
+          releasedPrNumbers: [2],
+        };
+      }
+      return { status: "running" as const, pluginId: "repo", version: "1.3.0" };
+    }) as DispatchHostClient["call"];
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET" && url.pathname === "/repos/owner/repo")
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      if (method === "GET" && url.pathname === "/repos/owner/repo/pulls/2/commits") {
+        const page = Number(url.searchParams.get("page") ?? "1");
+        if (page === 1) {
+          return new Response(
+            JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ commit: { message: `fix: item ${i}` } }))),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([{ commit: { message: "feat: commit 101" } }]), { status: 200 });
+      }
+      if (method === "GET" && url.pathname.includes("/releases/tags/"))
+        return new Response("Not Found", { status: 404 });
+      if (method === "POST" && url.pathname.endsWith("/releases"))
+        return new Response(JSON.stringify({ id: 5, tag_name: "v1.3.0", html_url: "https://github.com/owner/repo/releases/tag/v1.3.0" }), { status: 201 });
+      if (method === "GET" && url.pathname.endsWith("/comments"))
+        return new Response(JSON.stringify([{ id: 1, body: "Can we include this fix in v1.3.0?" }]), { status: 200 });
+      if (method === "POST" && url.pathname.endsWith("/comments")) {
+        postedComments.push(JSON.parse(String(init?.body ?? "{}")).body);
+        return new Response(JSON.stringify({ id: 9 }), { status: 201 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+    const { service, items } = makeReleaseTestHarness({
+      hostCall,
+      fetcher,
+      items: [failedPr, freshPr],
+    });
+    await service.triggerRelease("owner/repo");
+    expect(receivedPrs.map((p) => p.number)).toEqual([2]);
+    expect(receivedPrs[0].commitMessages).toContain("feat: commit 101");
+    expect(postedComments).toHaveLength(1);
+    expect(items.get(freshPr.id)?.status).toBe("done");
+    expect(items.get(failedPr.id)?.status).toBe("waiting");
+    expect(items.get(failedPr.id)?.releaseFailedStep).toBe("update_hub");
   });
 });

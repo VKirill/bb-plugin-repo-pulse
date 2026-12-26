@@ -524,9 +524,19 @@ describe("PR automation lifecycle", () => {
       expect(fixture.mergeCalls).toEqual([
         { sha: "sha_green_1", merge_method: "squash" },
       ]);
-      // No green_lane_merge or post_merge_release LLM prompt; non-LLM release runner executed immediately!
+      // No green_lane_merge or post_merge_release LLM prompt; non-LLM release runner executed in background!
       expect(spawnInputs(h)).toHaveLength(1);
       expect(sendInputs(h)).toHaveLength(0);
+      await vi.waitFor(async () => {
+        expect(await item(h)).toMatchObject({
+          status: "done",
+          closed: true,
+          reviewVerdict: "approve_auto",
+          lastReviewedSha: "sha_green_1",
+          mergeCommitSha: "merged_sha_green_1",
+          releasedMergeSha: "merged_sha_green_1",
+        });
+      });
       expect(
         (h as any).hostRpcCalls.some(
           (call: any) => call.method === "release",
@@ -539,15 +549,6 @@ describe("PR automation lifecycle", () => {
       ).toBe(true);
       expect(fixture.createdReleases).toHaveLength(1);
       expect(fixture.postedComments?.at(-1)).toContain("v0.2.1");
-
-      expect(await item(h)).toMatchObject({
-        status: "done",
-        closed: true,
-        reviewVerdict: "approve_auto",
-        lastReviewedSha: "sha_green_1",
-        mergeCommitSha: "merged_sha_green_1",
-        releasedMergeSha: "merged_sha_green_1",
-      });
       const logMessages = [
         ...spyMessages(infoSpy),
         ...spyMessages(warnSpy),
@@ -611,11 +612,13 @@ describe("PR automation lifecycle", () => {
         { sha: "sha_green_1", merge_method: "squash" },
       ]);
       expect(sendInputs(h)).toHaveLength(0);
-      expect(await item(h)).toMatchObject({
-        status: "done",
-        closed: true,
-        mergeCommitSha: "merged_sha_green_1",
-        releasedMergeSha: "merged_sha_green_1",
+      await vi.waitFor(async () => {
+        expect(await item(h)).toMatchObject({
+          status: "done",
+          closed: true,
+          mergeCommitSha: "merged_sha_green_1",
+          releasedMergeSha: "merged_sha_green_1",
+        });
       });
 
       const infoMessages = spyMessages(infoSpy);
@@ -1051,6 +1054,14 @@ describe("PR automation lifecycle", () => {
       await h.harness.behavior.callRpc("refresh", null);
 
       expect(sendInputs(h)).toHaveLength(0);
+      await vi.waitFor(async () => {
+        expect(await item(h)).toMatchObject({
+          status: "done",
+          closed: true,
+          mergeCommitSha: "merge_commit_abc1234",
+          releasedMergeSha: "merge_commit_abc1234",
+        });
+      });
       const releaseCallsAfterFirst = (h as any).hostRpcCalls.filter(
         (call: any) => call.method === "release",
       );
@@ -1058,12 +1069,6 @@ describe("PR automation lifecycle", () => {
       expect(releaseCallsAfterFirst[0].input.prs[0].mergeCommitSha).toBe(
         "merge_commit_abc1234",
       );
-      expect(await item(h)).toMatchObject({
-        status: "done",
-        closed: true,
-        mergeCommitSha: "merge_commit_abc1234",
-        releasedMergeSha: "merge_commit_abc1234",
-      });
 
       await h.harness.behavior.callRpc("refresh", null);
       expect(
@@ -1357,17 +1362,19 @@ describe("PR automation lifecycle", () => {
         { sha: "sha_unchanged_1", merge_method: "squash" },
       ]);
       expect(sendInputs(h)).toHaveLength(1);
+      await vi.waitFor(async () => {
+        expect(await item(h)).toMatchObject({
+          status: "done",
+          closed: true,
+          headSha: "sha_unchanged_1",
+          mergeCommitSha: "merged_sha_unchanged_1",
+          releasedMergeSha: "merged_sha_unchanged_1",
+          takeoverPending: false,
+        });
+      });
       expect(
         (h as any).hostRpcCalls.some((call: any) => call.method === "release"),
       ).toBe(true);
-      expect(await item(h)).toMatchObject({
-        status: "done",
-        closed: true,
-        headSha: "sha_unchanged_1",
-        mergeCommitSha: "merged_sha_unchanged_1",
-        releasedMergeSha: "merged_sha_unchanged_1",
-        takeoverPending: false,
-      });
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
