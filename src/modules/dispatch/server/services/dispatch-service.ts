@@ -90,12 +90,12 @@ export type DispatchHostClient = {
   call(
     method: "release",
     input: ReleaseHostInput,
-    options: { hostId: string; signal?: AbortSignal },
+    options: { hostId: string; signal?: AbortSignal; timeoutMs?: number },
   ): Promise<ReleaseHostOutput>;
   call(
     method: "update_hub",
     input: UpdateHubHostInput,
-    options: { hostId: string; signal?: AbortSignal },
+    options: { hostId: string; signal?: AbortSignal; timeoutMs?: number },
   ): Promise<UpdateHubHostOutput>;
 };
 

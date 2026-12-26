@@ -246,7 +246,7 @@ export function createReleaseService(ctx: ReleaseServiceContext) {
             prs: prsWithCommits,
             runTestBench: config.prAutomation.runTestBenchBeforeMerge,
           },
-          { hostId: route.hostId, signal: deps.lifecycle.signal },
+          { hostId: route.hostId, signal: deps.lifecycle.signal, timeoutMs: 25 * 60_000 },
         );
       } catch (error) {
         return stampFailure(
@@ -306,7 +306,7 @@ export function createReleaseService(ctx: ReleaseServiceContext) {
             bump,
             ...(route.projectId ? { projectId: route.projectId } : {}),
           },
-          { hostId: route.hostId, signal: deps.lifecycle.signal },
+          { hostId: route.hostId, signal: deps.lifecycle.signal, timeoutMs: 5 * 60_000 },
         );
         if (hubResult.status === "failed") {
           return stampFailure(
