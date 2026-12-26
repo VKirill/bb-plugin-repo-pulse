@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-repo-pulse",
-  "version": "0.11.7",
+  "version": "0.11.8",
   "type": "module",
   "engines": {
     "bb": ">=0.46",
@@ -10,7 +10,10 @@
     "name": "Repo Pulse",
     "description": "Track plugin issues, pull requests, reviews and failing checks; dispatch linked agents safely per repository.",
     "branding": {
-      "icon": "Activity"
+      "icon": "./assets/icon.svg",
+      "experimental_icons": {
+        "pulse": "./assets/icon.svg"
+      }
     },
     "server": "./server.ts",
     "app": "./app.tsx",

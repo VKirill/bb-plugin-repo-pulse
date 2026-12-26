@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.8 — 2026-12-26
+
+- Replace the unsupported `"Activity"` icon name (which fell back to BB's default `Zap` lightning bolt) with a dedicated monochrome SVG heartbeat-and-nodes icon (`./assets/icon.svg`, registered via `bb.branding.icon` and `bb.branding.experimental_icons.pulse` for `navPanel`).
+
 ## 0.11.7 — 2026-12-26
 
 - Start the normal 24h author-reminder and 48h `maintainer_takeover` countdown (2 rounds + 1 finalizing round) after a `reviewRoundLimit` author handoff instead of stalling permanently; reserve permanent stops until a new author commit strictly for exhausted takeover rounds (`takeoverRounds > maxTakeoverRounds`) or disallowed takeover (e.g. external protected paths). Backfill `waitingSince` on startup from the matching owner handoff comment's `created_at` without posting a duplicate comment (retrying cleanly on transient GitHub errors) and use the returned GitHub comment `created_at` for new handoffs.

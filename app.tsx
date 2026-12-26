@@ -1077,7 +1077,7 @@ export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "pulse",
     title: strings().title,
-    icon: "Activity",
+    icon: "repo-pulse/pulse",
     path: "pulse",
     component: Page,
     headerContent: Count,
