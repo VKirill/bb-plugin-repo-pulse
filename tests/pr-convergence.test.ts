@@ -2331,6 +2331,7 @@ describe("owner simple home screen decisions & legacy backfill", () => {
     expect(calls(reloaded, "threads.spawn")[0]).toMatchObject({
       visibility: "hidden",
       reasoningLevel: "low",
+      permissionMode: "full",
     });
     expect(String(calls(reloaded, "threads.spawn")[0].prompt)).toContain(
       "В режиме «Чаты» исчезнет возможность",

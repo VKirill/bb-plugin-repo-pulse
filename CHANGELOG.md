@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.2 — 2026-12-26
+
+- Use configured `config.permission` instead of hardcoded `"auto"` in hidden model prompts (`backfillLegacyOwnerSummaries` and `translateRejectReason`) so providers like `pi` that require `"full"` permission mode succeed, and advance backfill key to `owner-summary-backfill:v3` so cards skipped on `0.12.1` rebuild once on startup.
+
 ## 0.12.1 — 2026-12-26
 
 - Replace regex-based `parseLegacyOwnerSummary` with one short hidden model call (`owner-summary-backfill:v2`) using both the existing reviewer thread output and PR description to generate full `ownerSummary` (including `rejectReplyEn`); clear bad/incomplete summaries on failure so the UI honestly shows «Описание ещё не готово» and «Отклонить» requires entering a reason (`rejectReasonRequired`), and re-check live item state before every write so concurrent owner decisions are never overwritten.

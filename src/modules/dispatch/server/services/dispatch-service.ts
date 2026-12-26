@@ -768,7 +768,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     try {
       const thread = await deps.threads.spawn({
         projectId: config.projectId, visibility: "hidden", environment,
-        providerId: config.provider, model: config.model, reasoningLevel: "low", permissionMode: "auto",
+        providerId: config.provider, model: config.model, reasoningLevel: "low", permissionMode: config.permission,
         title, prompt,
       });
       threadId = thread.id;
@@ -1226,7 +1226,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     return toBudgetSummary(latest);
   }
 
-  const OWNER_SUMMARY_BACKFILL_KEY = "owner-summary-backfill:v2";
+  const OWNER_SUMMARY_BACKFILL_KEY = "owner-summary-backfill:v3";
   const OWNER_SUMMARY_BACKFILL_MAX = 500;
   let summaryBackfillProcessed: Set<string> | null = null;
   let summaryBackfillPromise: Promise<void> | null = null;
