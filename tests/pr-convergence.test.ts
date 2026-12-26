@@ -13,6 +13,7 @@ import {
   resumableTakeoverReason,
   reviewRoundLimitReached,
 } from "../src/modules/policy/index";
+import { buildAuthorHandoffComment } from "../src/modules/dispatch/server/services/github-actions-executor";
 import { prReviewPrompt } from "../src/modules/review/index";
 import { configSchema } from "../src/modules/settings/index";
 
@@ -411,11 +412,11 @@ describe("PR review convergence", () => {
     f.headSha = "sha_c";
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(3);
-    expect(prompts(h)[2]).toContain("Final round: do NOT post request_changes");
-    expect(prompts(h)[2]).toContain("REPO_PULSE_VERDICT: approve_auto | needs_owner");
-    await idle("thr_1", "Остались блокеры\nREPO_PULSE_VERDICT: needs_owner");
+    expect(prompts(h)[2]).toContain("Round: 3/3 (closure_first)");
+    expect(prompts(h)[2]).toContain("REPO_PULSE_VERDICT: approve_auto | request_changes | needs_owner");
+    await idle("thr_1", "## Blocking Findings\n- [regression] src/a.ts:1 — still broken\nREPO_PULSE_VERDICT: request_changes");
     expect(await pr(h)).toMatchObject({
-      status: "awaiting_decision",
+      status: "waiting",
       reviewRounds: 3,
     });
 
@@ -423,11 +424,19 @@ describe("PR review convergence", () => {
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(3);
     const current = await pr(h);
-    expect(current.status).toBe("awaiting_decision");
-    expect(current.riskReasons).toContain("reviewRoundLimit");
+    expect(current.status).toBe("waiting");
+    expect(current.roundLimitHandoffSha).toBe("sha_d");
+    expect(f.postedComments).toHaveLength(1);
+    expect(f.postedComments?.[0]).toContain("@external-contributor");
+    expect(f.postedComments?.[0]).toContain("still broken");
+
+    // Same headSha: zero further model runs and zero duplicate comments.
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(3);
+    expect(f.postedComments).toHaveLength(1);
   });
 
-  it("seeds the round count from change requests the owner already posted", async () => {
+  it("seeds the round count from change requests the owner already posted and hands off to author instead of awaiting_decision", async () => {
     begin();
     const ownerReview = (id: number) => ({
       id,
@@ -436,17 +445,30 @@ describe("PR review convergence", () => {
       submitted_at: "2026-10-15T00:00:00Z",
       html_url: `https://github.com/owner/repo/pull/7#pullrequestreview-${id}`,
     });
-    installFetch(
-      fixture({ reviews: [ownerReview(1), ownerReview(2), ownerReview(3)] }),
-    );
+    const f = fixture({ reviews: [ownerReview(1), ownerReview(2), ownerReview(3)] });
+    installFetch(f);
     const { h } = await setupHost();
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(0);
     expect(await pr(h)).toMatchObject({
-      status: "awaiting_decision",
+      status: "waiting",
       reviewRounds: 3,
+      roundLimitHandoffSha: "sha_a",
+    });
+    expect(f.postedComments).toHaveLength(1);
+
+    // Author pushes a new commit -> resets round counters (even though old GitHub reviews remain) and restarts normal review.
+    f.headSha = "sha_fresh";
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(1);
+    expect(prompts(h)[0]).toContain("Round: 1/3");
+    expect(await pr(h)).toMatchObject({
+      status: "analysis",
+      reviewRounds: 0,
+      takeoverRounds: 0,
+      roundResetBaseline: 3,
     });
   });
 
@@ -750,16 +772,16 @@ describe("Maintainer takeover", () => {
     });
   });
 
-  it("sends reviewer findings back to the fixer, then stops at the round limit (max 2)", async () => {
+  it("runs ONE finalizing round after maxTakeoverRounds (2), then hands off to author with zero further runs until a new commit resets counters", async () => {
     begin();
-    const f = fixture({ author: "owner", checks: [] });
+    const f = fixture({ author: "external-contributor", checks: [] });
     installFetch(f);
     const { h, idle } = await setupHost({ takeover: true, fixer: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
-    // Round 1 fixer pushes sha_b -> verifier finds issues -> fixer round 2 -> verifier finds issues -> stops at limit 2.
+    // Round 1 fixer -> reviewer finds issue -> Round 2 fixer -> reviewer finds issue -> ONE finalizing round.
     f.headSha = "sha_b";
     f.checks = [
       { name: "test (ubuntu)", status: "completed", conclusion: "success" },
@@ -767,19 +789,245 @@ describe("Maintainer takeover", () => {
       { name: "test (macos)", status: "completed", conclusion: "success" },
     ];
     await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
-    await idle("thr_1", "Найдена проблема\nREPO_PULSE_VERDICT: request_changes");
-    expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
-      "Round: 2/2",
-    );
+    await idle("thr_1", "## Blocking Findings\n- [regression] src/a.ts:10 — bad write\nREPO_PULSE_VERDICT: request_changes");
+    expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain("Round: 2/2");
+
     f.headSha = "sha_c";
     await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
+    const openId = (await pr(h)).reviewFindings.find((x: any) => x.status === "open").id;
+    await idle("thr_1", `## Previous Findings\n- [${openId}] still_blocking | still fails\nREPO_PULSE_VERDICT: request_changes`);
 
-    const sent = calls(h, "threads.send").length;
-    await idle("thr_1", "Опять ошибка\nREPO_PULSE_VERDICT: request_changes");
-    expect(calls(h, "threads.send")).toHaveLength(sent);
-    const current = await pr(h);
-    expect(current.status).toBe("awaiting_decision");
-    expect(current.riskReasons).toContain("takeoverRoundLimit");
+    // Finalizing fixer round launches ONCE.
+    const finalFixPrompt = String(calls(h, "threads.send").at(-1).input[0].text);
+    expect(finalFixPrompt).toContain("FINALIZING ROUND");
+    expect(finalFixPrompt).toContain(openId);
+    expect((await pr(h)).takeoverRounds).toBe(3);
+
+    f.headSha = "sha_final";
+    await idle("thr_2", "Попробовал убрать\nREPO_PULSE_RESULT: ready");
+    const finalReviewPrompt = String(calls(h, "threads.send").at(-1).input[0].text);
+    expect(finalReviewPrompt).toContain("FINALIZING REVIEW");
+
+    // Finalizing review rejects -> English comment to author, status=waiting, ZERO new model runs.
+    const sentBeforeReject = calls(h, "threads.send").length;
+    await idle("thr_1", `## Previous Findings\n- [${openId}] still_blocking | still reproduces\nREPO_PULSE_VERDICT: request_changes`);
+    expect(calls(h, "threads.send")).toHaveLength(sentBeforeReject);
+    const handedOff = await pr(h);
+    expect(handedOff.status).toBe("waiting");
+    expect(handedOff.roundLimitHandoffSha).toBe("sha_final");
+    expect(f.postedComments).toHaveLength(1);
+    expect(f.postedComments?.[0]).toContain("@external-contributor");
+    expect(f.postedComments?.[0]).toContain("bad write");
+
+    // Refresh without a new commit launches ZERO models and posts ZERO duplicate comments.
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(calls(h, "threads.send")).toHaveLength(sentBeforeReject);
+    expect(f.postedComments).toHaveLength(1);
+
+    // New author commit resets counters and restarts normal review.
+    f.headSha = "sha_author_new";
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(calls(h, "threads.send")).toHaveLength(sentBeforeReject + 1);
+    const restarted = await pr(h);
+    expect(restarted.takeoverRounds).toBe(0);
+    expect(restarted.reviewRounds).toBe(0);
+    expect(restarted.roundLimitHandoffSha).toBeUndefined();
+    expect(restarted.status).toBe("analysis");
+  });
+
+  it("merges and releases automatically when the finalizing round is approved", async () => {
+    begin();
+    const f = fixture({ author: "external-contributor", checks: [] });
+    installFetch(f);
+    const { h, idle } = await setupHost({ takeover: true, fixer: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    f.headSha = "sha_b";
+    f.checks = [
+      { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+      { name: "test (windows)", status: "completed", conclusion: "success" },
+      { name: "test (macos)", status: "completed", conclusion: "success" },
+    ];
+    await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
+    await idle("thr_1", "## Blocking Findings\n- [regression] src/a.ts:10 — bad write\nREPO_PULSE_VERDICT: request_changes");
+    f.headSha = "sha_c";
+    await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
+    const openId = (await pr(h)).reviewFindings.find((x: any) => x.status === "open").id;
+    await idle("thr_1", `## Previous Findings\n- [${openId}] still_blocking | still fails\nREPO_PULSE_VERDICT: request_changes`);
+
+    // Finalizing fixer fixes and pushes sha_final -> finalizing reviewer approves -> code merge + release.
+    f.headSha = "sha_final";
+    await idle("thr_2", "Убрал проблемную часть\nREPO_PULSE_RESULT: ready");
+    await idle("thr_1", `## Previous Findings\n- [${openId}] resolved | fixed cleanly\n## Blocking Findings\n- none\nREPO_PULSE_VERDICT: approve_auto`);
+
+    expect(f.mergeCalls).toEqual([{ sha: "sha_final", merge_method: "squash" }]);
+    const merged = await pr(h);
+    expect(merged.closed).toBe(true);
+    expect(merged.mergeCommitSha).toBe("merged_sha_final");
+  });
+
+  it("recovers a PR parked with takeoverRoundLimit once on startup and launches its finalizing round immediately", async () => {
+    begin();
+    const f = fixture({ author: "external-contributor", headSha: "sha_parked" });
+    installFetch(f);
+    const rows: Section[] = [
+      ...sections,
+      { id: "grp_pr", projectId: "project", parentId: "folder", name: "PR", path: "", hostId: "host", kind: "group" },
+    ];
+    const sentToFixer: string[] = [];
+    const thrStatus = new Map<string, string>();
+    const h = createFakePluginHost({
+      settings: { githubToken: "tok" },
+      experimental_callHostRpc: async (call: any) => ({ path: call.input.path }),
+      sdk: {
+        plugins: {
+          list: async () => ({ plugins: [] }),
+          callRpc: async (args: any) => {
+            if (args.method === "sections_list") return { sections: rows };
+            if (args.method === "thread_place") return { ok: true };
+            throw new Error(`unexpected RPC ${args.method}`);
+          },
+        },
+        threads: {
+          spawn: async () => ({ id: "thr_new" }) as any,
+          get: async (input: any) => makeThreadResponse({ id: input.threadId, status: (thrStatus.get(input.threadId) ?? "idle") as any, providerId: input.threadId === "thr_fix" ? "devin" : "claude-code" }),
+          output: async () => ({ output: "" }) as any,
+          send: async (input: any) => { thrStatus.set(input.threadId, "active"); sentToFixer.push(String(input.input[0].text)); return {} as any; },
+          stop: async () => ({}) as any,
+        },
+      },
+    } as any);
+    host = h;
+    await h.bb.storage.kv.set(
+      "config",
+      configSchema.parse({
+        owner: "owner",
+        projectId: "project",
+        hostId: "host",
+        repositories: ["owner/repo"],
+        checkouts: { "owner/repo": "/work/repo" },
+        marketplace: false,
+        fixerProvider: "devin",
+        fixerModel: "swe-2-1-medium",
+        prAutomation: { maintainerTakeover: true, maxTakeoverRounds: 2, maxReviewRounds: 3 },
+      }),
+    );
+    await h.bb.storage.kv.set("meta", { lastCheck: new Date().toISOString(), errors: [], authenticated: true, remaining: 4990 });
+    const parkedItem: Item = {
+      id: "owner/repo:pr:101",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "external-contributor",
+      title: "Add Windows drive selector",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T07:58:35Z",
+      fingerprint: "fp_parked",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_parked",
+      lastReviewedSha: "sha_parked",
+      lastTakeoverSha: "sha_prev",
+      prChecksState: "passing",
+      reviewVerdict: "request_changes",
+      reviewRounds: 5,
+      takeoverRounds: 2,
+      takeoverPending: false,
+      riskReasons: ["reviewNotApproved", "takeoverRoundLimit"],
+      reviewFindings: [
+        { id: "483e80cf8057", source: "regression", text: "wrong folder created on second machine", status: "open", introducedSha: "sha_parked" },
+      ],
+      threadId: "thr_rev",
+      fixerThreadId: "thr_fix",
+      prGroupId: "grp_pr",
+    };
+    await h.bb.storage.kv.set(`item:${parkedItem.id}`, parkedItem);
+
+    await plugin(h.bb);
+    await h.harness.behavior.runService("startup").done;
+
+    expect(sentToFixer).toHaveLength(1);
+    expect(sentToFixer[0]).toContain("FINALIZING ROUND");
+    expect(sentToFixer[0]).toContain("483e80cf8057");
+    const after = (await h.harness.behavior.callRpc("list", null) as any).items.find((i: any) => i.id === parkedItem.id);
+    expect(after.status).toBe("implementing");
+    expect(after.takeoverRounds).toBe(3);
+    expect(after.riskReasons).not.toContain("takeoverRoundLimit");
+    expect(await h.bb.storage.kv.get("round-limit-recovery:v1")).toEqual({ processedIds: [parkedItem.id] });
+
+    // One-time guard: running startup again does NOT re-recover the PR.
+    await h.harness.behavior.runService("startup").done;
+    expect(sentToFixer).toHaveLength(1);
+  });
+
+  it("hands off to author (not owner) when finalizing review omits previous finding [id], redacts paths/thread IDs, and resets counters even after transient comment HTTP 503", async () => {
+    begin();
+    const f = fixture({ author: "external-contributor", checks: [] });
+    let failFirstComment = true;
+    installFetch(f);
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if ((init?.method ?? "GET").toUpperCase() === "POST" && url.pathname.endsWith("/comments") && failFirstComment) {
+        failFirstComment = false;
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      return baseFetch(input, init);
+    };
+    const { h, idle } = await setupHost({ takeover: true, fixer: true });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    f.headSha = "sha_b";
+    f.checks = [
+      { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+      { name: "test (windows)", status: "completed", conclusion: "success" },
+      { name: "test (macos)", status: "completed", conclusion: "success" },
+    ];
+    await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
+    await idle("thr_1", "## Blocking Findings\n- [regression] C:\\Users\\Alice\\work\\private.ts and /tmp/repo-pulse-test/secret.ts thr_abc123\nREPO_PULSE_VERDICT: request_changes");
+    f.headSha = "sha_c";
+    await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
+    const openId = (await pr(h)).reviewFindings.find((x: any) => x.status === "open").id;
+    await idle("thr_1", `## Previous Findings\n- [${openId}] still_blocking | still fails\nREPO_PULSE_VERDICT: request_changes`);
+
+    // Finalizing round -> reviewer omits [id] and emits unstructured approve_auto -> blocked from merge, handed off (NOT awaiting_decision).
+    f.headSha = "sha_final";
+    await idle("thr_2", "Попробовал\nREPO_PULSE_RESULT: ready");
+    await idle("thr_1", "Looks good\nREPO_PULSE_VERDICT: approve_auto");
+
+    // First comment attempt got HTTP 503 -> waiting with takeoverRoundLimit marker, no merge, not awaiting_decision.
+    expect(f.mergeCalls ?? []).toHaveLength(0);
+    const after503 = await pr(h);
+    expect(after503.status).toBe("waiting");
+    expect(after503.riskReasons).toContain("takeoverRoundLimit");
+
+    // Next poll retries the comment with 0 model calls and redacts Windows, /tmp, /home paths and thread IDs.
+    const sendsBeforeRetry = calls(h, "threads.send").length;
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(calls(h, "threads.send")).toHaveLength(sendsBeforeRetry);
+    expect(f.postedComments).toHaveLength(1);
+    expect(f.postedComments?.[0]).not.toContain("C:\\Users\\Alice");
+    expect(f.postedComments?.[0]).not.toContain("/tmp/repo-pulse-test");
+    expect(f.postedComments?.[0]).not.toContain("thr_abc123");
+
+    const redactedCheckComment = buildAuthorHandoffComment({
+      author: "external-contributor",
+      headSha: "sha_final",
+      reason: "takeoverRoundLimit",
+      failedCheckNames: ["ci /home/alice/private/ci.ts thr_internal456"],
+    });
+    expect(redactedCheckComment).not.toContain("/home/alice/private");
+    expect(redactedCheckComment).not.toContain("thr_internal456");
+
+    // Also verify mergeItem resets counters immediately after HTTP 503 even before retry succeeds.
+    const resetFrom503 = mergeItem(after503, { ...after503, headSha: "sha_after_503", fingerprint: "fp_after_503", reviewRounds: 4 });
+    expect(resetFrom503.takeoverRounds).toBe(0);
+    expect(resetFrom503.reviewRounds).toBe(0);
+    expect(resetFrom503.status).toBe("new");
   });
 
   it("warns when a takeover gate block has no matching REPO_PULSE_RESULT", async () => {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.4 — 2026-12-26
+
+- After `maxTakeoverRounds`, Repo Pulse now runs ONE finalizing round instead of parking in `awaiting_decision`: the fixer receives only open blocking findings (fix directly, or remove the offending part if a fix is large/risky without touching anything else), and the finalizing reviewer checks only closure of those `[id]` findings plus reproduced data-loss/security/core-flow defects in new lines.
+- Approved finalizing rounds proceed directly to deterministic 5-guard code squash merge and immediate release; rejected finalizing rounds and `reviewRoundLimit` (when fixer takeover is unavailable) post ONE sanitized English handoff comment to the author with remaining blockers, set status `waiting` with zero further model runs on that `headSha`, and reset round counters (`reviewRounds`, `takeoverRounds`, with GitHub baseline tracking) when the author pushes a new commit.
+- Reserved `awaiting_decision` / `needs_owner` strictly for external protected paths, plugin-fit questions, unfixable security threats, or missing access — never round limits.
+- Added one-time startup recovery (`round-limit-recovery:v1`) so PRs already parked with `takeoverRoundLimit` or `reviewRoundLimit` automatically transition to the new rule immediately on startup.
+
 ## 0.11.3 — 2026-12-26
 
 - Removed unused `prMainFixPrompt`, `prGreenLaneMergePrompt`, `prMaintainerMergePrompt`, and their exclusive `aif-prompts.ts` branches while keeping legacy KV read compatibility (`pr-run` phases, `riskLane`, legacy settings).

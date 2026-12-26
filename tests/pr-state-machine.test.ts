@@ -259,6 +259,7 @@ describe("decideNextPrAction", () => {
         fromFailure: true,
         rereviewPatch: {},
         takeoverRounds: 0,
+        finalizing: false,
       });
 
       expect(
@@ -499,6 +500,7 @@ describe("decideNextPrAction", () => {
         fromFailure: false,
         rereviewPatch: {},
         takeoverRounds: 0,
+        finalizing: false,
       });
     });
 
@@ -604,30 +606,91 @@ describe("decideNextPrAction", () => {
       ).toEqual({ kind: "skip", reason: "protectedPaths" });
     });
 
-    it("parks on takeover round limit with default maxTakeoverRounds=2", () => {
+    it("runs ONE finalizing round at maxTakeoverRounds=2, hands off to author afterwards, and skips until new commit", () => {
       const defaultConfig = makeConfig({ maintainerTakeover: true });
       expect(defaultConfig.prAutomation.maxTakeoverRounds).toBe(2);
-      const item = makePr({
+      const atLimit = makePr({
         author: "owner",
         prChecksState: "failing",
         takeoverRounds: 2,
       });
       expect(
         decideNextPrAction({
-          item,
+          item: atLimit,
           ignored: false,
           active: false,
           config: defaultConfig,
         }),
       ).toEqual({
-        kind: "park_takeover_round_limit",
+        kind: "maintainer_takeover",
         headSha: "abcdef1234567890",
+        reason: "checksFailing",
+        fromFailure: true,
         rereviewPatch: {},
         takeoverRounds: 2,
+        finalizing: true,
+      });
+
+      const afterFinal = makePr({
+        author: "owner",
+        prChecksState: "failing",
+        takeoverRounds: 3,
+      });
+      expect(
+        decideNextPrAction({
+          item: afterFinal,
+          ignored: false,
+          active: false,
+          config: defaultConfig,
+        }),
+      ).toEqual({
+        kind: "handoff_author",
+        headSha: "abcdef1234567890",
+        reason: "takeoverRoundLimit",
+        rereviewPatch: {},
+      });
+
+      const handedOff = makePr({
+        author: "owner",
+        prChecksState: "failing",
+        takeoverRounds: 3,
+        roundLimitHandoffSha: "abcdef1234567890",
+        status: "waiting",
+      });
+      expect(
+        decideNextPrAction({
+          item: handedOff,
+          ignored: false,
+          active: false,
+          config: defaultConfig,
+        }),
+      ).toEqual({
+        kind: "skip",
+        reason: "roundLimitHandoff",
+      });
+
+      const failedFinalPending = makePr({
+        takeoverPending: true,
+        status: "waiting",
+        prChecksState: "failing",
+        takeoverRounds: 3,
+      });
+      expect(
+        decideNextPrAction({
+          item: failedFinalPending,
+          ignored: false,
+          active: false,
+          config: defaultConfig,
+        }),
+      ).toEqual({
+        kind: "handoff_author",
+        headSha: "abcdef1234567890",
+        reason: "takeoverRoundLimit",
+        rereviewPatch: {},
       });
     });
 
-    it("parks on review round limit when takeover is disabled", () => {
+    it("hands off to author on review round limit when takeover is disabled (never awaiting_decision)", () => {
       const item = makePr({ reviewRounds: 3, prChecksState: "passing" });
       expect(
         decideNextPrAction({
@@ -640,8 +703,9 @@ describe("decideNextPrAction", () => {
           }),
         }),
       ).toEqual({
-        kind: "park_review_round_limit",
+        kind: "handoff_author",
         headSha: "abcdef1234567890",
+        reason: "reviewRoundLimit",
         rereviewPatch: {},
       });
     });

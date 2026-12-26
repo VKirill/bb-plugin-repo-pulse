@@ -72,6 +72,8 @@ export const itemSchema = z.object({
   reminderSentForWaitingSince: z.string().optional(),
   authorRequestedTakeover: z.boolean().optional(),
   ownerApprovedMergeSha: z.string().optional(),
+  roundLimitHandoffSha: z.string().optional(),
+  roundResetBaseline: z.number().int().nonnegative().optional(),
   releaseFailedStep: z.string().optional(),
   releaseFailedError: z.string().optional(),
 });
@@ -121,10 +123,10 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
       previous.reviewVerdict === "request_changes") ||
       (previous.lastFeedbackSha === incoming.headSha &&
         incoming.prChecksState === "failing"));
-  const reviewRounds =
-    previous.reviewRounds !== undefined || incoming.reviewRounds !== undefined
-      ? Math.max(previous.reviewRounds ?? 0, incoming.reviewRounds ?? 0)
-      : undefined;
+  const resetRounds = prHeadUpdated && (!!previous.roundLimitHandoffSha || (previous.riskReasons ?? []).some((r) => r === "takeoverRoundLimit" || r === "reviewRoundLimit")) && !previous.takeoverPending && !["running", "analysis", "implementing"].includes(previous.status);
+  const roundResetBaseline = resetRounds ? (incoming.reviewRounds ?? 0) : previous.roundResetBaseline;
+  const incomingRounds = incoming.reviewRounds !== undefined ? Math.max(0, incoming.reviewRounds - (roundResetBaseline ?? 0)) : undefined;
+  const reviewRounds = resetRounds ? 0 : previous.reviewRounds !== undefined || incomingRounds !== undefined ? Math.max(previous.reviewRounds ?? 0, incomingRounds ?? 0) : undefined;
   const mergedAt = incoming.mergedAt ?? previous.mergedAt;
   const mergeCommitSha = incoming.mergeCommitSha ?? previous.mergeCommitSha;
   const releasedMergeSha =
@@ -238,9 +240,7 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     ...(previous.lastFixSha !== undefined
       ? { lastFixSha: previous.lastFixSha }
       : {}),
-    ...(previous.lastTakeoverSha !== undefined
-      ? { lastTakeoverSha: previous.lastTakeoverSha }
-      : {}),
+    ...(!resetRounds && previous.lastTakeoverSha !== undefined ? { lastTakeoverSha: previous.lastTakeoverSha } : {}),
     ...(previous.escalationRereviewSha !== undefined
       ? { escalationRereviewSha: previous.escalationRereviewSha }
       : {}),
@@ -250,9 +250,9 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     ...(previous.takeoverPending !== undefined
       ? { takeoverPending: previous.takeoverPending }
       : {}),
-    ...(previous.takeoverRounds !== undefined
-      ? { takeoverRounds: previous.takeoverRounds }
-      : {}),
+    ...(resetRounds ? { takeoverRounds: 0 } : previous.takeoverRounds !== undefined ? { takeoverRounds: previous.takeoverRounds } : {}),
+    ...(roundResetBaseline !== undefined ? { roundResetBaseline } : {}),
+    ...(!resetRounds && previous.roundLimitHandoffSha ? { roundLimitHandoffSha: previous.roundLimitHandoffSha } : {}),
     ...(previous.reviewFindings !== undefined
       ? { reviewFindings: previous.reviewFindings }
       : {}),
@@ -306,7 +306,9 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
         ? "muted"
         : ["running", "analysis", "implementing"].includes(previous.status)
           ? previous.status
-          : previous.status === "awaiting_decision"
+          : resetRounds
+            ? "new"
+            : previous.status === "awaiting_decision"
             ? prHeadUpdated
               ? "new"
               : "awaiting_decision"

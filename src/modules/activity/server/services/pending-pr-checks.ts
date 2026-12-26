@@ -51,6 +51,7 @@ const isInWorkPendingPr = (
     item.closed ||
     item.isDraft ||
     !item.headSha ||
+    item.roundLimitHandoffSha === item.headSha ||
     ["done", "rejected", "muted", "marketplace_waiting", "maintainer_waiting"].includes(
       item.status,
     )

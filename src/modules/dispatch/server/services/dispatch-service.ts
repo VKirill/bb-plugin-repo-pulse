@@ -375,6 +375,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     consumeModelBudget,
     mergePrByCode: (item, options) =>
       prOrchestrator.mergePrByCode(item, options),
+    handoffToAuthor: (item, headSha, reason) => prOrchestrator.handoffToAuthor(item, headSha, reason),
     scheduleRelease: (repo) => releaseService.scheduleRelease(repo),
   });
   prOrchestrator = createPrOrchestrator({
@@ -434,6 +435,12 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     for (const repo of repos) {
       releaseService.scheduleRelease(repo);
     }
+  }
+
+  async function resumeRoundLimitParkedPrs() {
+    if (!deps.getConfig().prAutomation.enabled) return;
+    const recovered = await prOrchestrator.recoverRoundLimitParkedPrs();
+    if (recovered.size > 0) await prOrchestrator.runPrAutomation({ onlyItemIds: recovered });
   }
 
   async function scan() {
@@ -1021,6 +1028,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     pollPendingPrChecks: (serviceSignal?: AbortSignal) =>
       pendingPrChecks.pollPendingPrChecks(serviceSignal),
     resumePendingReleases,
+    resumeRoundLimitParkedPrs,
     runPrAutomation: prOrchestrator.runPrAutomation,
     triggerRelease: releaseService.triggerRelease,
     retryRelease,

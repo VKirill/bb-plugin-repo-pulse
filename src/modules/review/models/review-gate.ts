@@ -429,19 +429,16 @@ export function evaluateReviewGate(input: {
     };
   }
 
-  const finalRoundExhausted =
-    input.round >= Math.max(1, input.maxRounds) && !input.maintainerTakeover;
   return {
     parserMode: "structured",
     effectiveRoundMode,
-    verdict: finalRoundExhausted ? "needs_owner" : "request_changes",
+    verdict: "request_changes",
     findings,
     openCount,
     resolvedCount,
     newBlockingCount,
     downgradedToAdvisories,
     advisories,
-    ...(finalRoundExhausted ? { reason: "finalRoundRemainingBlockers" } : {}),
   };
 }
 

@@ -132,6 +132,7 @@ export function registerDispatchHandlers({
           }
           if (config.prAutomation.enabled) {
             dispatchService.resumePendingReleases();
+            await dispatchService.resumeRoundLimitParkedPrs();
           }
         });
       } catch (error) {

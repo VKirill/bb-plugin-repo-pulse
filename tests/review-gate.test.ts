@@ -262,8 +262,8 @@ describe("AI Factory structured review contract & closure-first gate", () => {
 
     expect(finalRound.parserMode).toBe("structured");
     expect(finalRound.openCount).toBe(0);
-    expect(finalRound.verdict).toBe("needs_owner");
-    expect(finalRound.reason).toBe("finalRoundRemainingBlockers");
+    expect(finalRound.verdict).toBe("request_changes");
+    expect(finalRound.reason).toBeUndefined();
 
     const finalRoundTakeover = evaluateReviewGate({
       text: ["## Blocking Findings", "- none"].join("\n"),

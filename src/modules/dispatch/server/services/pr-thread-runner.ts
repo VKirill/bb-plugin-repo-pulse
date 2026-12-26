@@ -153,6 +153,7 @@ export type PrThreadRunnerContext = {
       triggerRelease?: boolean;
     },
   ): Promise<{ merged: boolean; reason?: string; item: Item }>;
+  handoffToAuthor(item: Item, headSha: string, reason: "takeoverRoundLimit" | "reviewRoundLimit"): Promise<void>;
   scheduleRelease(repo: string): void;
 };
 
@@ -167,6 +168,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
     checkModelBudget,
     consumeModelBudget,
     mergePrByCode,
+    handoffToAuthor,
     scheduleRelease,
   } = ctx;
 
@@ -519,24 +521,11 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
       return;
     }
     const rounds = item.takeoverRounds ?? 0;
-    if (rounds >= config.prAutomation.maxTakeoverRounds) {
-      await put({
-        ...item,
-        ...input.patch,
-        status: "awaiting_decision",
-        takeoverPending: false,
-        riskReasons: [
-          ...input.riskReasons.filter(
-            (reason) => reason !== "takeoverRoundLimit",
-          ),
-          "takeoverRoundLimit",
-        ],
-      });
-      deps.logger?.info?.(
-        `[orchestrator] Takeover round limit reached: ${item.repo} #${item.number} rounds=${rounds}/${config.prAutomation.maxTakeoverRounds} sha=${shortSha(input.headSha)}`,
-      );
+    if (rounds > config.prAutomation.maxTakeoverRounds) {
+      await handoffToAuthor(candidate, input.headSha, "takeoverRoundLimit");
       return;
     }
+    const finalizing = rounds === config.prAutomation.maxTakeoverRounds;
     const findings = input.patch.reviewFindings ?? item.reviewFindings;
     const budget = await checkModelBudget();
     if (budget.paused) {
@@ -573,6 +562,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           reviewerThreadId: item.threadId,
           round: rounds + 1,
           maxRounds: config.prAutomation.maxTakeoverRounds,
+          finalizing,
         }),
     });
   }
@@ -741,6 +731,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             reviewerThreadId: item.threadId,
             round: item.takeoverRounds ?? 1,
             maxRounds: config.prAutomation.maxTakeoverRounds,
+            finalizing: (item.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds,
           }),
       });
       return;
@@ -793,6 +784,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             ...(item.takeoverPending && item.lastTakeoverSha
               ? { maintainerFixesSince: item.lastTakeoverSha }
               : {}),
+            finalizing: Boolean(item.takeoverPending) && (item.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds,
           }),
       });
       return;
@@ -1066,6 +1058,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
                 (finding) => finding.status === "open",
               ),
               maintainerFixesSince: updated.lastTakeoverSha,
+              finalizing: (updated.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds,
             }),
         });
       }
@@ -1191,7 +1184,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             !externalProtected &&
             !hasTakeoverVetoReason(preRisk.reasons),
         });
-        const verdict = gate.verdict;
+        const verdict = gate.reason === "unverifiedPreviousFindings" && item.takeoverPending && (item.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds ? "request_changes" : gate.verdict;
         if (!verdict) {
           if (
             await handleUnfinishedPrPhase(
@@ -1375,7 +1368,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             deps.logger?.warn?.(
               `[dispatch] PR auto-merge skipped: ${item.repo} #${item.number} reasons=${effectiveReasons.join(",") || "unparsedVerdict"}`,
             );
-          await put({ ...item, ...baseFields, status: "awaiting_decision" });
+          await put({ ...item, ...baseFields, status: "awaiting_decision", ...(item.takeoverPending ? { takeoverPending: false } : {}) });
         }
         publish();
         return;

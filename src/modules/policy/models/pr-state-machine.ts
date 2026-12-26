@@ -44,17 +44,7 @@ export type PrNextAction =
       riskReasons: string[];
     }
   | { kind: "post_merge_release"; mergeCommitSha: string }
-  | {
-      kind: "park_review_round_limit";
-      headSha?: string;
-      rereviewPatch: Partial<Item>;
-    }
-  | {
-      kind: "park_takeover_round_limit";
-      headSha: string;
-      rereviewPatch: Partial<Item>;
-      takeoverRounds: number;
-    }
+  | { kind: "handoff_author"; headSha: string; reason: "takeoverRoundLimit" | "reviewRoundLimit"; rereviewPatch: Partial<Item> }
   | {
       kind: "maintainer_takeover";
       headSha: string;
@@ -62,6 +52,7 @@ export type PrNextAction =
       fromFailure: boolean;
       rereviewPatch: Partial<Item>;
       takeoverRounds: number;
+      finalizing: boolean;
     }
   | {
       kind: "review";
@@ -112,6 +103,7 @@ export function decideNextPrAction(
   }
 
   if (item.closed) return { kind: "skip" };
+  if (item.roundLimitHandoffSha && item.roundLimitHandoffSha === item.headSha) return { kind: "skip", reason: "roundLimitHandoff" };
 
   if (
     item.takeoverPending &&
@@ -124,6 +116,8 @@ export function decideNextPrAction(
   ) {
     const action = pendingTakeoverAction(item);
     if (action === "wait") return { kind: "skip" };
+    if (action === "refix" && (item.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds)
+      return { kind: "handoff_author", headSha: item.headSha!, reason: "takeoverRoundLimit", rereviewPatch: {} };
     const liveRisk = evaluatePrRisk({
       author: item.author,
       owner: config.owner,
@@ -165,24 +159,10 @@ export function decideNextPrAction(
     reason: TakeoverReason,
     fromFailure: boolean,
     rereviewPatch: Partial<Item> = {},
-  ): PrNextAction => {
-    if (takeoverRounds >= config.prAutomation.maxTakeoverRounds) {
-      return {
-        kind: "park_takeover_round_limit",
-        headSha,
-        rereviewPatch,
-        takeoverRounds,
-      };
-    }
-    return {
-      kind: "maintainer_takeover",
-      headSha,
-      reason,
-      fromFailure,
-      rereviewPatch,
-      takeoverRounds,
-    };
-  };
+  ): PrNextAction =>
+    takeoverRounds > config.prAutomation.maxTakeoverRounds
+      ? { kind: "handoff_author", headSha, reason: "takeoverRoundLimit", rereviewPatch }
+      : { kind: "maintainer_takeover", headSha, reason, fromFailure, rereviewPatch, takeoverRounds, finalizing: takeoverRounds === config.prAutomation.maxTakeoverRounds };
 
   const policyRisk = evaluatePrRisk({
     author: item.author,
@@ -291,14 +271,9 @@ export function decideNextPrAction(
     )
   ) {
     if (reviewRoundLimitReached(item.reviewRounds, config.prAutomation)) {
-      if (takeoverAllowed) {
-        return tryTakeover("reviewRoundLimit", false);
-      }
-      return {
-        kind: "park_review_round_limit",
-        headSha,
-        rereviewPatch: {},
-      };
+      return takeoverAllowed
+        ? tryTakeover("reviewRoundLimit", false)
+        : { kind: "handoff_author", headSha, reason: "reviewRoundLimit", rereviewPatch: {} };
     }
     return {
       kind: "review",
@@ -320,6 +295,10 @@ export function decideNextPrAction(
     (conflicted || (failingChecks && !item.checksAwaitingApproval));
 
   if (waitingAfterReview || waitingAfterScreening) {
+    if (takeoverRounds > config.prAutomation.maxTakeoverRounds)
+      return { kind: "handoff_author", headSha, reason: "takeoverRoundLimit", rereviewPatch: {} };
+    if (!takeoverAllowed && reviewRoundLimitReached(item.reviewRounds, config.prAutomation))
+      return { kind: "handoff_author", headSha, reason: "reviewRoundLimit", rereviewPatch: {} };
     if (
       item.lastTakeoverSha === headSha ||
       (item.riskReasons ?? []).includes("takeoverBlocked")
@@ -368,6 +347,8 @@ export function decideNextPrAction(
         (item.reviewRounds ?? 0) >= 2
       ) {
         triggerReason = "minorFix";
+      } else if (takeoverRounds >= config.prAutomation.maxTakeoverRounds) {
+        triggerReason = "blockingFindings";
       }
 
       if (triggerReason) {

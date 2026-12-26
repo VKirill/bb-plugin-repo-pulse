@@ -18,6 +18,7 @@ import type { ModelBudgetStatus } from "../repositories/budget-repository";
 import type { DispatchServiceDependencies } from "./dispatch-service";
 import {
   executeCodeSquashMerge,
+  postAuthorHandoffComment,
   postAuthorReminder,
   postScreeningComment,
 } from "./github-actions-executor";
@@ -42,6 +43,7 @@ const REPO_WRITER_PHASES = new Set<PrPhase>([
 ]);
 
 const LEGACY_TAKEOVER_RECOVERY_KEY = "legacy-takeover-recovery:v1";
+const ROUND_LIMIT_RECOVERY_KEY = "round-limit-recovery:v1";
 
 type LegacyTakeoverRecoveryState = {
   initializedAt: string;
@@ -445,6 +447,53 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     if (changed) publish();
   }
 
+  async function handoffToAuthor(item: Item, headSha: string, reason: "takeoverRoundLimit" | "reviewRoundLimit", github?: () => Promise<GithubSession>) {
+    const cleanReasons = (item.riskReasons ?? []).filter((r) => r !== "takeoverRoundLimit" && r !== "reviewRoundLimit");
+    const { waitingSince: _w, ...base } = item;
+    if (item.roundLimitHandoffSha === headSha) {
+      await put({ ...base, status: "waiting", takeoverPending: false, riskReasons: cleanReasons });
+      return publish();
+    }
+    let owned: GithubSession | null = null;
+    try {
+      const session = github ? await github() : (owned = await createGithub(deps.lifecycle.signal));
+      await postAuthorHandoffComment(session.api, { ...item, headSha }, reason);
+      await put({ ...base, status: "waiting", takeoverPending: false, roundLimitHandoffSha: headSha, riskReasons: cleanReasons });
+      deps.logger?.info?.(`[orchestrator] Handed PR back to author after round limit: ${item.repo} #${item.number} reason=${reason} sha=${shortSha(headSha)}`);
+    } catch (error) {
+      await put({ ...item, status: "waiting", takeoverPending: false, riskReasons: [...cleanReasons, reason] });
+      deps.logger?.error?.(`[orchestrator] Author handoff comment failed: ${item.repo} #${item.number} reason=${errorMessage(error)}`);
+    } finally {
+      publish();
+      if (owned) try { await persistGithub(owned); } catch {}
+    }
+  }
+
+  async function recoverRoundLimitParkedPrs(): Promise<Set<string>> {
+    const maxRounds = deps.getConfig().prAutomation.maxTakeoverRounds;
+    const recovered = new Set<string>();
+    const stored = await deps.kv.get<{ processedIds?: string[] }>(ROUND_LIMIT_RECOVERY_KEY);
+    const processed = new Set(Array.isArray(stored?.processedIds) ? stored.processedIds : []);
+    for (const item of [...deps.items.values()]) {
+      if (processed.has(item.id) || item.kind !== "pr" || item.sourceRepo === "get-bb/marketplace" || item.closed || item.decision || item.status !== "awaiting_decision" || !(item.riskReasons ?? []).some((r) => r === "takeoverRoundLimit" || r === "reviewRoundLimit")) continue;
+      let busy = false;
+      for (const tid of itemThreadIds(item)) {
+        try { if (isActiveThread((await deps.threads.get({ threadId: tid })).status)) { busy = true; break; } } catch {}
+      }
+      if (busy) continue;
+      const { roundLimitHandoffSha: _h, lastTakeoverSha, ...base } = item;
+      await put({ ...base, ...(lastTakeoverSha && lastTakeoverSha !== item.headSha ? { lastTakeoverSha } : {}), ...(item.reviewVerdict === "needs_owner" ? { reviewVerdict: "request_changes" as const } : {}), status: "waiting", takeoverPending: false, takeoverRounds: Math.min(item.takeoverRounds ?? 0, maxRounds), riskReasons: (item.riskReasons ?? []).filter((r) => r !== "takeoverRoundLimit" && r !== "reviewRoundLimit") });
+      processed.add(item.id);
+      recovered.add(item.id);
+      deps.logger?.info?.(`[orchestrator] Recovered round-limit parked PR once: ${item.repo} #${item.number} sha=${shortSha(item.headSha ?? "unknown")}`);
+    }
+    if (recovered.size > 0) {
+      await deps.kv.set(ROUND_LIMIT_RECOVERY_KEY, { processedIds: [...processed] });
+      publish();
+    }
+    return recovered;
+  }
+
   async function runPrAutomation(options?: {
     onlyItemIds?: ReadonlySet<string>;
   }) {
@@ -469,6 +518,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
 
     try {
       await recoverLegacyTakeoverBlockedPrs(github);
+      await recoverRoundLimitParkedPrs();
       const dispatchedItemIds = new Set<string>();
       const writerRepos = new Set<string>();
 
@@ -616,43 +666,10 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
           continue;
         }
 
-        if (decision.kind === "park_review_round_limit") {
-          await put({
-            ...item,
-            ...decision.rereviewPatch,
-            status: "awaiting_decision",
-            riskReasons: [
-              ...(item.riskReasons ?? []).filter(
-                (reason) => reason !== "reviewRoundLimit",
-              ),
-              "reviewRoundLimit",
-            ],
-          });
-          publish();
-          deps.logger?.info?.(
-            `[orchestrator] Review round limit reached: ${item.repo} #${item.number} rounds=${item.reviewRounds ?? 0}/${config.prAutomation.maxReviewRounds} sha=${shortSha(decision.headSha ?? "unknown")}`,
-          );
-          continue;
-        }
-
-        if (decision.kind === "park_takeover_round_limit") {
+        if (decision.kind === "handoff_author") {
           if (await itemBusy(item)) continue;
-          await put({
-            ...item,
-            ...decision.rereviewPatch,
-            status: "awaiting_decision",
-            takeoverPending: false,
-            riskReasons: [
-              ...(item.riskReasons ?? []).filter(
-                (reason) => reason !== "takeoverRoundLimit",
-              ),
-              "takeoverRoundLimit",
-            ],
-          });
-          publish();
-          deps.logger?.info?.(
-            `[orchestrator] Takeover round limit reached: ${item.repo} #${item.number} rounds=${decision.takeoverRounds}/${config.prAutomation.maxTakeoverRounds} sha=${shortSha(decision.headSha)}`,
-          );
+          await handoffToAuthor({ ...item, ...decision.rereviewPatch }, decision.headSha, decision.reason, github);
+          dispatchedItemIds.add(item.id);
           continue;
         }
 
@@ -725,6 +742,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
                       (finding) => finding.status === "open",
                     ),
                     maintainerFixesSince: item.lastTakeoverSha,
+                    finalizing: (item.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds,
                   }),
               });
               activeReviewCount++;
@@ -800,6 +818,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
                 reviewerThreadId: item.threadId,
                 round: decision.takeoverRounds + 1,
                 maxRounds: config.prAutomation.maxTakeoverRounds,
+                finalizing: decision.finalizing,
               }),
               route: readyRoute,
               prGroupId: prGroup.id,
@@ -886,6 +905,8 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
 
   return {
     recoverLegacyTakeoverBlockedPrs,
+    recoverRoundLimitParkedPrs,
+    handoffToAuthor,
     closeResolvedPrDiscussions,
     markDiscussionHandled,
     mergePrByCode,
