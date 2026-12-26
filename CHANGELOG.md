@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.2 — 2026-12-26
+
+- Keep temporary release worktrees on detached `HEAD` (pushing `HEAD:refs/heads/repo-pulse/release-vX.Y.Z` without `git checkout -B`) so a stale worktree left behind by a killed previous run never blocks retry with `'repo-pulse/release-...' is already used by worktree`.
+
 ## 0.11.1 — 2026-12-26
 
 - Run post-merge releases and `retry-release` in the background outside `queue.run` and `fastCommitQueue`, sharing a single per-repository mutation lock with `mergePrByCode` without being blocked by another PR's fixer agent (`maintainer_takeover`).

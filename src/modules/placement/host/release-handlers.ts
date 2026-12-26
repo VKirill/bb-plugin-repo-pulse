@@ -729,20 +729,6 @@ export function createReleaseHandlers(
           tagName = `v${nextVersion}`;
           tempBranch = `repo-pulse/release-${tagName}`;
 
-          const checkoutBranch = await runCommand(
-            "git",
-            ["-C", tempDir, "checkout", "-B", tempBranch],
-            { timeoutMs: 15_000, signal },
-          );
-          if (checkoutBranch.exitCode !== 0) {
-            return {
-              status: "failed",
-              step: "worktree",
-              retryable: true,
-              error: commandErrorText(checkoutBranch, "git checkout temp branch failed"),
-            };
-          }
-
           const pkgUpdate = await updatePackageJsonVersions(tempDir, nextVersion);
           updatedLockfile = pkgUpdate.updatedLockfile;
 
@@ -868,7 +854,6 @@ export function createReleaseHandlers(
             "-C",
             tempDir,
             "push",
-            "-u",
             "origin",
             `HEAD:refs/heads/${tempBranch}`,
             "--force",
