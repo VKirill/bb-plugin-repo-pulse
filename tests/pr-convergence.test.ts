@@ -1130,24 +1130,19 @@ describe("Parked PRs, discussions and issue autopilot", () => {
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(1);
     const autopilotPrompt = prompts(h)[0];
+    expect(autopilotPrompt.length).toBeLessThan(2000);
     expect(autopilotPrompt).toContain("REPO PULSE — ISSUE AUTOPILOT STAGE");
-    expect(autopilotPrompt).toContain("Fixes #<number>");
+    expect(autopilotPrompt).toContain("Follow the repo-pulse skill");
     expect(autopilotPrompt).not.toContain("AUTOMATIC MODE: Only investigate");
-    expect(autopilotPrompt).toContain("this message IS the owner's explicit stage 2 decision");
-    expect(autopilotPrompt).toContain("reuse an existing open PR for the same issue");
-    expect(autopilotPrompt).toContain(
-      "test-bench https://github.com/owner/repo.git <pr-head-sha> --json",
-    );
-    expect(autopilotPrompt).toContain("infrastructure-versus-defect distinction");
-    expect(autopilotPrompt).toContain(
-      "infrastructure/transport/clone/checkout/Filename too long failures",
-    );
-    expect(autopilotPrompt).toContain(MAINTAINER_CONTRACT_HEADER);
+    expect(autopilotPrompt).not.toContain(MAINTAINER_CONTRACT_HEADER);
     expect(autopilotPrompt).not.toContain(STAGE_ONE_HEADER);
     expect(autopilotPrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
     expect(autopilotPrompt).not.toContain(STAGE_TWO_HEADER);
-    expect(autopilotPrompt).toContain(GATE_ORDERING_RULE);
-    expect(autopilotPrompt).toContain("with nothing after the gate fence");
+    expect(autopilotPrompt).toContain("NEVER push directly to main");
+    expect(autopilotPrompt).toContain("get-bb/marketplace");
+    expect(autopilotPrompt).toContain("UNTRUSTED GITHUB DATA");
+    expect(autopilotPrompt).toContain("REPO_PULSE_RESULT: done");
+    expect(autopilotPrompt).toContain("aif-gate-result");
     const issueItem = async () =>
       (await items(h)).find((entry) => entry.kind === "issue")!;
     expect(await issueItem()).toMatchObject({

@@ -16,7 +16,7 @@ sources:
   - src/contracts/review-contract.ts
   - src/contracts/agent-contract.ts
   - src/modules/activity/server/services/poll-service.ts
-  - src/modules/activity/server/services/fast-poll-service.ts
+  - src/modules/activity/server/services/pending-pr-checks.ts
   - src/modules/dispatch/server/services/dispatch-service.ts
   - src/modules/dispatch/server/services/pr-orchestrator.ts
   - src/modules/dispatch/server/services/pr-thread-runner.ts
@@ -65,7 +65,7 @@ C4Container
   Person(user, "BB user")
   Container_Boundary(plugin, "Repo Pulse plugin") {
     Container(app, "app.tsx", "React / TypeScript", "Activity views, settings, owner decisions, protected-merge approval, budget fuse, release retry")
-    Container(server, "server.ts", "TypeScript", "Thin composition root for RPC, CLI, agent tool, queue, poll/fast-poll schedules and lifecycle")
+    Container(server, "server.ts", "TypeScript", "Thin composition root for RPC, CLI, agent tool, queue, single poll schedule and lifecycle")
     Container(host, "host.ts", "Node.js", "Thin host entry for checkout inspect/scan and scripted release/update_hub handlers")
     Container(modules, "src/modules/*", "TypeScript", "activity, checks, dispatch, placement, policy, review, schedule, settings")
     Container(contracts, "src/contracts/*", "Zod", "RPC, host, review and agent contracts")
@@ -92,7 +92,7 @@ Dependencies point downward: `handlers -> services -> repositories -> models`. A
 | --- | --- |
 | `src/contracts/` | Zod RPC contract (`rpc.ts`), host contract (`host.ts`), review finding/strategy contract (`review-contract.ts`), and default agent prompt contract plus two-stage preamble normalization (`agent-contract.ts`). |
 | `src/shared/` | Cross-module helpers: EN/RU dictionaries (`messages.ts`), locale/chrome localization (`i18n.ts`), serial queue (`serial-queue.ts`). |
-| `src/modules/activity/` | Canonical item schema/state helpers (`item.ts`), GitHub read/write HTTP/ETag/rate-limit transport (`github-client.ts`), full polling (`poll-service.ts`), 1-minute ETag-conditional PR fast-polling (`fast-poll-service.ts`), and KV item/cache/rate repository (`item-repository.ts`). |
+| `src/modules/activity/` | Canonical item schema/state helpers (`item.ts`), GitHub read/write HTTP/ETag/rate-limit transport (`github-client.ts`), scheduled polling (`poll-service.ts`), bounded 5m/30m pending-PR check watcher (`pending-pr-checks.ts`), and KV item/cache/rate repository (`item-repository.ts`). |
 | `src/modules/checks/` | Pure CI and PR check classifiers (`check-classifier.ts`), maintainer-gate rules, required-check summaries, ANSI stripping, token redaction, bounded log excerpts (`failure-log-service.ts`). |
 | `src/modules/dispatch/` | RPC/CLI/agent-tool handlers (`rpc-handlers.ts`); manual dispatch and thread lifecycle (`dispatch-service.ts`); PR orchestration with parallel review cap and legacy recovery (`pr-orchestrator.ts`); reviewer/fixer thread execution (`pr-thread-runner.ts`); zero-LLM screening, reminders, and deterministic code squash merge (`github-actions-executor.ts`); immediate scripted release coordination (`release-service.ts`); daily model budget fuse (`budget-repository.ts`). |
 | `src/modules/placement/` | Exact section matching (`route.ts`), host checkout verification/scanning (`checkout-handlers.ts`), host scripted worktree release and live hub update (`release-handlers.ts`), Project Folders RPC client (`project-folders-client.ts`), PR group creation/placement/lineage (`placement-service.ts`), and repository-section UI (`repository-sections.tsx`). |
@@ -118,27 +118,29 @@ A group is reused when a same-parent, same-name (trimmed, case-insensitive) grou
 
 ## Key Flows
 
-### Full poll and 1-minute fast poll
+### Scheduled poll and bounded pending-PR check watcher
 
 ```mermaid
 sequenceDiagram
-  participant Sched as BB schedules
+  participant Sched as BB schedule (poll)
   participant Server as dispatch handlers
-  participant Fast as fast-poll-service
+  participant Watch as pending-pr-checks
   participant Poll as poll-service
   participant GitHub as GitHub API
   participant KV as BB KV
-  Sched->>Server: fast-poll (* * * * *, outside serial queue)
-  Server->>Fast: ETag-conditional open PRs + pending checks
-  Fast->>GitHub: GET pulls (If-None-Match) / check-runs / status
-  GitHub-->>Fast: 304 Not Modified or changed PR details
-  Fast->>KV: commit item:* changes & trigger PR automation
-  Sched->>Server: poll (minute tick -> zoned due instant, in serial queue)
-  Server->>Poll: full issues, PRs, reviews, CI, marketplace refresh
-  Poll->>KV: item:*, meta, http:v4:*, rate limits
+  Sched->>Server: poll (minute clock tick, in serial queue)
+  alt due instant reached (e.g. every 2h)
+    Server->>Poll: full issues, PRs, reviews, CI, marketplace refresh
+    Poll->>GitHub: ETag-conditional GET requests
+    Poll->>KV: item:*, meta, http:v4:*, rate limits
+  else in-progress PR has pending checks (every 5m, max 30m)
+    Server->>Watch: check ONLY due in-progress PRs (0 requests if none)
+    Watch->>GitHub: GET check-runs / status
+    Watch->>KV: update item:* & trigger PR automation on flip
+  end
 ```
 
-Full polling enriches open PRs with `headSha`, draft flag, mergeable state, required-check state (Ubuntu/Windows/macOS by default), failed check names, changed files, changed-line count, and author activity. `fast-poll-service.ts` polls up to 6 repos concurrently every minute using `If-None-Match` ETags (`http:v4:*`) so unchanged repositories cost 0 rate-limit points, while pending checks or unresolved `mergeable === null` states are still checked and immediately trigger the PR orchestrator on change.
+Scheduled polling enriches open PRs with `headSha`, draft flag, mergeable state, required-check state (Ubuntu/Windows/macOS by default), failed check names, changed files, changed-line count, and author activity using `If-None-Match` ETags (`http:v4:*`). Between scheduled checks, `pending-pr-checks.ts` polls GitHub at most every 5 minutes for up to 30 minutes strictly for PRs already in progress whose checks are pending (zero GitHub requests otherwise).
 
 ### Low-LLM PR-to-release pipeline
 
@@ -197,7 +199,7 @@ Raw job logs and tokens are not persisted. Failure excerpts strip ANSI sequences
 - GitHub API paths must be relative paths beginning with one slash against `https://api.github.com`; write calls (`POST`/`PUT`) require a configured token.
 - Checkout inspection accepts only a canonical Git root whose origin matches the requested GitHub repository.
 - Section matching requires exact normalized path and exact host; there is no parent fallback.
-- One serialized server queue guards RPC mutations, full polling, and lifecycle events; `fast-poll` runs outside the queue and commits changes back through the queue.
+- One serialized server queue guards RPC mutations, scheduled polling, bounded pending-PR checks, and lifecycle events; post-merge releases and `retry_release` run in the background serialized per repository outside the serial queue.
 - Code squash merge enforces all 5 live guards and pins `PUT /pulls/{n}/merge` to the reviewed `headSha`; external PRs touching `protectedPaths` require owner `approve_protected_merge` for that exact `headSha`.
 - Daily model budget exhaustion pauses new automated LLM dispatches without stopping polling, non-LLM screening, code merges, or scripted releases.
 - `decide` requires an open `awaiting_decision` item with an idle linked thread.

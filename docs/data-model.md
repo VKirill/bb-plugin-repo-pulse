@@ -60,7 +60,7 @@ Purpose: plugin settings, agent selection, repository routing, and PR pipeline c
 | `automatic` | Enables automatic analysis launches after refresh. |
 | `marketplace` | Enables marketplace polling. |
 | `prompt` | Agent contract template with `{{...}}` interpolation keys (max 50,000 chars). |
-| `prAutomation.enabled` | Master switch for PR enrichment, fast-poll, screening, review, code merge, and scripted release (default `true`). |
+| `prAutomation.enabled` | Master switch for PR enrichment, bounded pending-PR checks, screening, review, code merge, and scripted release (default `true`). |
 | `prAutomation.prGroupName` | Child group name inside each repository section (default `PR`, 1–120 chars). |
 | `prAutomation.autoReviewOnGreen` | Run AI Factory review when checks pass (default `true`). |
 | `prAutomation.reviewWhenNoChecks` | Also run AI Factory review when a repo has zero CI checks (default `true`). |

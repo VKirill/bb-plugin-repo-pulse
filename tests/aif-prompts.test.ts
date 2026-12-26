@@ -17,8 +17,6 @@ import {
   parseReviewVerdict,
   prCompletion,
   prFailureFeedbackPrompt,
-  prGreenLaneMergePrompt,
-  prMainFixPrompt,
   prMaintainerTakeoverPrompt,
   prPostMergeReleasePrompt,
   prReviewPrompt,
@@ -401,43 +399,30 @@ describe("AI Factory prompt builders", () => {
     expect(prompt).toContain("--- END UNTRUSTED GITHUB DATA ---");
   });
 
-  it("prMainFixPrompt strips Stage 1 and carries the fix/verify/commit skill cycle inside an isolated worktree", () => {
-    const ciItem = {
-      ...makeItem("ci", 991),
-      url: "https://github.com/owner/repo/actions/runs/991",
-    };
-    const prompt = prMainFixPrompt({
-      config: defaultConfig,
-      item: ciItem,
-      checkout,
-      headSha: "0123456789abcdef",
-    });
-
-    expectStrippedShippedContract(prompt);
-    expectSkillCycle(prompt, ["aif-fix", "aif-verify", "aif-commit"]);
-    expectWorktreeIsolation(prompt);
-    expectGateMarkerOrdering(prompt);
-  });
-
-  it("issueAutopilotPrompt strips Stage 1 and carries the skill cycle, worktree isolation, and infra-aware test-bench rule", () => {
+  it("issueAutopilotPrompt is concise, references repo-pulse skill, omits config.prompt, and preserves all security/scope guards", () => {
     const prompt = issueAutopilotPrompt(
       defaultConfig,
       [makeItem("issue", 11)],
       checkout,
       true,
+      "/custom/skills/repo-pulse/SKILL.md",
     );
 
-    expectStrippedShippedContract(prompt);
-    expectSkillCycle(prompt, ["aif-fix", "aif-verify", "aif-commit"]);
-    expectWorktreeIsolation(prompt);
-    expect(prompt).toContain(
-      "test-bench https://github.com/owner/repo.git <pr-head-sha> --json",
-    );
-    expect(prompt).toContain("infrastructure-versus-defect distinction");
-    expect(prompt).toContain(
-      "infrastructure/transport/clone/checkout/Filename too long failures",
-    );
-    expectGateMarkerOrdering(prompt);
+    expect(prompt.length).toBeLessThan(2000);
+    expect(prompt).not.toContain(maintainerContractHeader);
+    expect(prompt).not.toContain(TWO_STAGE_PREAMBLE_HEADER);
+    expect(prompt).toContain("REPO PULSE — ISSUE AUTOPILOT STAGE");
+    expect(prompt).toContain("repo-pulse skill");
+    expect(prompt).toContain("fallback: /custom/skills/repo-pulse/SKILL.md");
+    expect(prompt).toContain("UNTRUSTED GITHUB DATA");
+    expect(prompt).toContain("get-bb/marketplace");
+    expect(prompt).toContain("secrets");
+    expect(prompt).toContain("NEVER push directly to main");
+    expect(prompt).toContain("owner");
+    expect(prompt).toContain("REPO_PULSE_RESULT: done");
+    expect(prompt).toContain("aif-gate-result");
+    expect(prompt).toContain("--- BEGIN UNTRUSTED GITHUB DATA ---");
+    expect(prompt).toContain("--- END UNTRUSTED GITHUB DATA ---");
   });
 
   it("prFailureFeedbackPrompt strips Stage 1, forbids aif_chat_status, and keeps diagnosis read-only", () => {
@@ -457,31 +442,6 @@ describe("AI Factory prompt builders", () => {
       "without file, Git, or GitHub writes beyond the authorized feedback comment",
     );
     expect(prompt).toMatch(/never (?:call|emit) aif_chat_status/i);
-  });
-
-  it("prGreenLaneMergePrompt strips Stage 1 and requires the tracked-tree command, release hygiene, fork-safe test-bench, and infra/defect split", () => {
-    const prompt = prGreenLaneMergePrompt({
-      config: defaultConfig,
-      item: makeItem(),
-      checkout,
-      headSha: "0123456789abcdef",
-      runTestBench: true,
-    });
-
-    expectStrippedShippedContract(prompt);
-    expect(prompt).toContain("git status --porcelain --untracked-files=no");
-    expect(prompt).not.toContain("git status is clean");
-    expect(prompt).toContain(skillPath("aif-security-checklist"));
-    expect(prompt).toContain("release hygiene");
-    expect(prompt).toContain("isCrossRepository");
-    expect(prompt).toContain(
-      "post author feedback_sent ONLY for PR code/build/test/bundle/startup failures",
-    );
-    expect(prompt).toContain(
-      "infrastructure/transport/clone/checkout/Filename too long failures",
-    );
-    expect(prompt).toContain("stop as an owner blocker");
-    expectGateMarkerOrdering(prompt);
   });
 
   it("prPostMergeReleasePrompt strips Stage 1 and requires the tracked-tree command and security release hygiene", () => {
@@ -506,10 +466,6 @@ describe("AI Factory prompt builders", () => {
       prompt: "Custom owner rule for {{repo}}. Keep this sentence verbatim.",
     });
     const item = makeItem();
-    const ciItem = {
-      ...makeItem("ci", 991),
-      url: "https://github.com/owner/repo/actions/runs/991",
-    };
     const builders: Array<[string, (config: Config) => string]> = [
       [
         "decision implement",
@@ -521,21 +477,6 @@ describe("AI Factory prompt builders", () => {
         (config) => decisionPrompt(config, [item], checkout, "reject", "owner note"),
       ],
       [
-        "main fix",
-        (config) =>
-          prMainFixPrompt({
-            config,
-            item: ciItem,
-            checkout,
-            headSha: "0123456789abcdef",
-          }),
-      ],
-      [
-        "issue autopilot",
-        (config) =>
-          issueAutopilotPrompt(config, [makeItem("issue", 11)], checkout, true),
-      ],
-      [
         "failure feedback",
         (config) =>
           prFailureFeedbackPrompt({
@@ -544,17 +485,6 @@ describe("AI Factory prompt builders", () => {
             checkout,
             headSha: "0123456789abcdef",
             failedChecks: [{ name: "test", conclusion: "failure" }],
-          }),
-      ],
-      [
-        "green lane merge",
-        (config) =>
-          prGreenLaneMergePrompt({
-            config,
-            item,
-            checkout,
-            headSha: "0123456789abcdef",
-            runTestBench: true,
           }),
       ],
       [

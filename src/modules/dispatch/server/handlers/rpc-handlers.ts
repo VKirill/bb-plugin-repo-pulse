@@ -99,34 +99,40 @@ export function registerDispatchHandlers({
     );
 
   // SDK cron is server-local and has no timezone option. Its durable minute tick
-  // only checks our zoned due instant; GitHub is contacted solely when due.
+  // checks our zoned due instant (normal poll, e.g. every 2h) and only polls
+  // GitHub between scheduled checks for an in-progress PR with pending checks
+  // (at most every 5m for 30m). Zero GitHub requests otherwise.
   bb.background.schedule("poll", "* * * * *", () =>
     queue.run(async () => {
       const config = getConfig();
+      if (!config.projectId) return;
       const scheduledAt = getScheduledAt();
-      if (config.projectId && scheduledAt && Date.now() >= Date.parse(scheduledAt))
+      if (scheduledAt && Date.now() >= Date.parse(scheduledAt)) {
         await dispatchService.refresh();
+        return;
+      }
+      if (config.prAutomation.enabled) {
+        await dispatchService.pollPendingPrChecks();
+      }
     }),
   );
-
-  // Lightweight 1-minute PR fast-poll runs outside the serial queue so a slow
-  // full refresh never blocks fast check/PR detection.
-  bb.background.schedule("fast-poll", "* * * * *", async () => {
-    if (getConfig().projectId) await dispatchService.fastPoll();
-  });
 
   bb.background.service("startup", {
     async start(signal) {
       try {
         await queue.run(async () => {
           const config = getConfig();
+          if (signal.aborted || !config.projectId) return;
           if (
-            !signal.aborted &&
-            config.projectId &&
             config.schedule.mode !== "off" &&
             startupDue(getMeta().lastCheck, Date.now())
-          )
+          ) {
             await dispatchService.refresh(signal);
+            return;
+          }
+          if (config.prAutomation.enabled) {
+            dispatchService.resumePendingReleases();
+          }
         });
       } catch (error) {
         if (!signal.aborted) throw error;

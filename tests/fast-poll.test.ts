@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeThreadResponse,
@@ -6,8 +6,10 @@ import {
 import plugin from "../server";
 import type { Item } from "../src/modules/activity/index";
 import {
-  createFastPollService,
   createItemRepository,
+  createPendingPrChecksWatcher,
+  PENDING_CHECK_INTERVAL_MS,
+  PENDING_CHECK_MAX_WINDOW_MS,
 } from "../src/modules/activity/server/index";
 import { createDispatchService } from "../src/modules/dispatch/server/index";
 import {
@@ -21,6 +23,7 @@ const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  vi.useRealTimers();
 });
 
 function makeKv() {
@@ -64,433 +67,274 @@ function makePrItem(overrides: Partial<Item> & { number: number }): Item {
   };
 }
 
-describe("fast-poll service", () => {
-  it("uses 1 ETag request per repo and skips PR detail fetches on 304 Not Modified", async () => {
+describe("pending PR checks watcher (5m cadence, 30m cap)", () => {
+  it("makes zero GitHub requests when no in-work PR has pending checks (including untouched new PRs)", async () => {
     const { kv } = makeKv();
     const repository = createItemRepository({ kv });
-    const items = new Map<string, Item>();
-    const config = configSchema.parse({
-      owner: "owner",
-      repositories: ["owner/repo"],
-      projectId: "project",
-    });
-
-    const requests: Array<{ path: string; ifNoneMatch?: string | null }> = [];
-    let pollListCalls = 0;
-
-    const fetcher: typeof fetch = async (input, init) => {
-      const url = new URL(String(input));
-      const path = url.pathname + url.search;
-      const headers = new Headers(init?.headers);
-      requests.push({ path, ifNoneMatch: headers.get("if-none-match") });
-
-      if (url.pathname === "/repos/owner/repo/pulls") {
-        pollListCalls++;
-        if (pollListCalls === 2) return new Response(null, { status: 304 });
-        return new Response(
-          JSON.stringify([
-            {
-              id: 10,
-              number: 10,
-              title: "PR #10",
-              state: "open",
-              draft: false,
-              user: { login: "owner" },
-              html_url: "https://github.com/owner/repo/pull/10",
-              updated_at: "2026-10-16T08:00:00Z",
-              head: { sha: "sha_10" },
-            },
-          ]),
-          { status: 200, headers: { ETag: '"pulls-etag-1"' } },
-        );
-      }
-      if (url.pathname === "/repos/owner/repo/pulls/10")
-        return new Response(
-          JSON.stringify({
-            id: 10,
-            number: 10,
-            state: "open",
-            draft: false,
-            mergeable: true,
-            mergeable_state: "clean",
-            head: { sha: "sha_10" },
-          }),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/pulls/10/files")
-        return new Response(
-          JSON.stringify([{ filename: "src/a.ts", additions: 5, deletions: 1 }]),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/commits/sha_10/check-runs")
-        return new Response(
-          JSON.stringify({
-            check_runs: [
-              { name: "test (ubuntu)", status: "completed", conclusion: "success" },
-              { name: "test (windows)", status: "completed", conclusion: "success" },
-              { name: "test (macos)", status: "completed", conclusion: "success" },
-            ],
-          }),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/commits/sha_10/status")
-        return new Response(JSON.stringify({ state: "success" }), { status: 200 });
-      if (url.pathname === "/repos/owner/repo/pulls/10/reviews")
-        return new Response(JSON.stringify([]), { status: 200 });
-      return new Response("not found", { status: 404 });
-    };
-
-    const logs: string[] = [];
-    const fastPoller = createFastPollService({
-      items,
-      archivedRepos: new Set(),
-      repository,
-      getConfig: () => config,
-      resolveGithubToken: async () => "tok",
-      commitUpdate: async (fn) => fn(),
-      fetcher,
-      logger: { info: (m) => logs.push(m) },
-    });
-
-    const first = await fastPoller.fastPoll();
-    expect(first.repos).toBe(1);
-    expect(first.cacheHits304).toBe(0);
-    expect(first.changedPrs).toBe(1);
-    expect(items.get("owner/repo:pr:10")?.headSha).toBe("sha_10");
-
-    requests.length = 0;
-    const second = await fastPoller.fastPoll();
-    expect(second.repos).toBe(1);
-    expect(second.cacheHits304).toBe(1);
-    expect(second.changedPrs).toBe(0);
-    expect(requests).toHaveLength(1);
-    expect(requests[0].ifNoneMatch).toBe('"pulls-etag-1"');
-    expect(logs.some((l) => l.includes("[fast-poll]") && l.includes("cacheHits304=1"))).toBe(true);
-  });
-
-  it("fetches details ONLY for changed PRs on 200 response, leaving unchanged PRs untouched", async () => {
-    const { kv } = makeKv();
-    const repository = createItemRepository({ kv });
-    const unchanged = makePrItem({
+    const untouchedPending = makePrItem({
       number: 1,
-      headSha: "sha_1",
-      updated: "2026-10-16T08:00:00Z",
+      status: "new",
+      prChecksState: "pending",
+    });
+    const workedPassing = makePrItem({
+      number: 2,
+      status: "waiting",
+      threadId: "thr_2",
       prChecksState: "passing",
     });
-    const toChange = makePrItem({
-      number: 2,
-      headSha: "sha_2_old",
-      updated: "2026-10-16T08:00:00Z",
-      prChecksState: "passing",
+    const donePending = makePrItem({
+      number: 3,
+      status: "done",
+      threadId: "thr_3",
+      prChecksState: "pending",
+    });
+    const rejectedPending = makePrItem({
+      number: 4,
+      status: "rejected",
+      threadId: "thr_4",
+      prChecksState: "pending",
+    });
+    const mutedPending = makePrItem({
+      number: 5,
+      status: "muted",
+      threadId: "thr_5",
+      prChecksState: "pending",
     });
     const items = new Map<string, Item>([
-      [unchanged.id, unchanged],
-      [toChange.id, toChange],
+      [untouchedPending.id, untouchedPending],
+      [workedPassing.id, workedPassing],
+      [donePending.id, donePending],
+      [rejectedPending.id, rejectedPending],
+      [mutedPending.id, mutedPending],
     ]);
     const config = configSchema.parse({
       owner: "owner",
       repositories: ["owner/repo"],
       projectId: "project",
     });
-
-    const requestedPaths: string[] = [];
-    const fetcher: typeof fetch = async (input) => {
-      const url = new URL(String(input));
-      requestedPaths.push(url.pathname);
-      if (url.pathname === "/repos/owner/repo/pulls")
-        return new Response(
-          JSON.stringify([
-            {
-              id: 1,
-              number: 1,
-              title: "PR #1",
-              state: "open",
-              draft: false,
-              user: { login: "owner" },
-              html_url: "https://github.com/owner/repo/pull/1",
-              updated_at: "2026-10-16T08:00:00Z",
-              head: { sha: "sha_1" },
-            },
-            {
-              id: 2,
-              number: 2,
-              title: "PR #2",
-              state: "open",
-              draft: false,
-              user: { login: "owner" },
-              html_url: "https://github.com/owner/repo/pull/2",
-              updated_at: "2026-10-16T09:00:00Z",
-              head: { sha: "sha_2_new" },
-            },
-          ]),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/pulls/2")
-        return new Response(
-          JSON.stringify({
-            id: 2,
-            number: 2,
-            state: "open",
-            draft: false,
-            mergeable: true,
-            mergeable_state: "clean",
-            head: { sha: "sha_2_new" },
-          }),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/pulls/2/files")
-        return new Response(
-          JSON.stringify([{ filename: "src/b.ts", additions: 3, deletions: 0 }]),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/commits/sha_2_new/check-runs")
-        return new Response(
-          JSON.stringify({
-            check_runs: [
-              { name: "test (ubuntu)", status: "completed", conclusion: "success" },
-              { name: "test (windows)", status: "completed", conclusion: "success" },
-              { name: "test (macos)", status: "completed", conclusion: "success" },
-            ],
-          }),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/commits/sha_2_new/status")
-        return new Response(JSON.stringify({ state: "success" }), { status: 200 });
-      if (url.pathname === "/repos/owner/repo/pulls/2/reviews")
-        return new Response(JSON.stringify([]), { status: 200 });
-      return new Response("not found", { status: 404 });
-    };
-
-    const fastPoller = createFastPollService({
+    let fetchCalls = 0;
+    let now = 1_000_000;
+    const watcher = createPendingPrChecksWatcher({
       items,
       archivedRepos: new Set(),
       repository,
       getConfig: () => config,
       resolveGithubToken: async () => "tok",
-      commitUpdate: async (fn) => fn(),
-      fetcher,
+      now: () => now,
+      fetcher: async () => {
+        fetchCalls++;
+        return new Response("{}", { status: 200 });
+      },
     });
 
-    const result = await fastPoller.fastPoll();
-    expect(result.changedPrs).toBe(1);
-    expect(items.get(toChange.id)?.headSha).toBe("sha_2_new");
-    expect(requestedPaths.some((p) => p.includes("/pulls/1"))).toBe(false);
-    expect(requestedPaths.some((p) => p.includes("/pulls/2"))).toBe(true);
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 0, changed: 0 });
+    now += PENDING_CHECK_INTERVAL_MS * 2;
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 0, changed: 0 });
+    expect(fetchCalls).toBe(0);
   });
 
-  it("polls pending checks even on 304 and triggers review when checks flip pending -> passing", async () => {
+  it("polls an in-work pending PR every 5 minutes, stops after 30 minutes, and triggers automation when checks pass", async () => {
     const { kv } = makeKv();
     const repository = createItemRepository({ kv });
-    const pendingPr = makePrItem({
-      number: 5,
-      headSha: "sha_5",
+    const inWorkPr = makePrItem({
+      number: 10,
+      status: "waiting",
+      threadId: "thr_10",
+      takeoverPending: true,
       prChecksState: "pending",
-      status: "new",
     });
-    const items = new Map<string, Item>([[pendingPr.id, pendingPr]]);
+    const items = new Map<string, Item>([[inWorkPr.id, inWorkPr]]);
     const config = configSchema.parse({
       owner: "owner",
       repositories: ["owner/repo"],
       projectId: "project",
+      prAutomation: { enabled: true, requiredChecks: [] },
     });
 
-    // Seed ETag cache for the PR list so fastPoll gets 304 immediately
-    await repository.setCache(
-      "/repos/owner/repo/pulls?state=open&sort=updated&direction=desc&per_page=30",
-      { etag: '"etag-5"', data: [] },
-    );
+    let now = 10_000_000;
+    let conclusion: "in_progress" | "success" = "in_progress";
+    let fetchCalls = 0;
+    const triggeredSets: string[][] = [];
+    const makeWatcher = () =>
+      createPendingPrChecksWatcher({
+        items,
+        archivedRepos: new Set(),
+        repository,
+        kv,
+        getConfig: () => config,
+        resolveGithubToken: async () => "tok",
+        now: () => now,
+        onChanges: async (changedIds) => {
+          triggeredSets.push([...changedIds]);
+        },
+        fetcher: async (input) => {
+          fetchCalls++;
+          const url = new URL(String(input));
+          if (url.pathname.endsWith("/check-runs")) {
+            return new Response(
+              JSON.stringify({
+                check_runs: [
+                  {
+                    name: "ci",
+                    status: conclusion === "success" ? "completed" : "in_progress",
+                    conclusion: conclusion === "success" ? "success" : null,
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.pathname.endsWith("/status")) {
+            return new Response(JSON.stringify({ state: "pending", statuses: [] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+        },
+      });
+    let watcher = makeWatcher();
 
-    let onChangesCalled = 0;
-    const fetcher: typeof fetch = async (input) => {
-      const url = new URL(String(input));
-      if (url.pathname === "/repos/owner/repo/pulls")
-        return new Response(null, { status: 304 });
-      if (url.pathname === "/repos/owner/repo/commits/sha_5/check-runs")
-        return new Response(
-          JSON.stringify({
-            check_runs: [
-              { name: "test (ubuntu)", status: "completed", conclusion: "success" },
-              { name: "test (windows)", status: "completed", conclusion: "success" },
-              { name: "test (macos)", status: "completed", conclusion: "success" },
-            ],
-          }),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/commits/sha_5/status")
-        return new Response(JSON.stringify({ state: "success" }), { status: 200 });
-      return new Response("not found", { status: 404 });
-    };
+    // t=0: registers watch window, makes 0 requests.
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 0, changed: 0 });
+    expect(fetchCalls).toBe(0);
 
-    const fastPoller = createFastPollService({
-      items,
-      archivedRepos: new Set(),
-      repository,
-      getConfig: () => config,
-      resolveGithubToken: async () => "tok",
-      commitUpdate: async (fn) => fn(),
-      onChanges: async () => {
-        onChangesCalled++;
-      },
-      fetcher,
-    });
+    // t=4m: before 5m interval, still 0 requests.
+    now += 4 * 60_000;
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 0, changed: 0 });
+    expect(fetchCalls).toBe(0);
 
-    const result = await fastPoller.fastPoll();
-    expect(result.cacheHits304).toBe(1);
-    expect(result.pendingChecksChecked).toBe(1);
-    expect(items.get(pendingPr.id)?.prChecksState).toBe("passing");
-    expect(onChangesCalled).toBe(1);
+    // t=5m: first check runs.
+    now += 60_000;
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 1, changed: 0 });
+    const callsAfterFirst = fetchCalls;
+    expect(callsAfterFirst).toBeGreaterThan(0);
+
+    // t=31m: beyond 30m cap even after reload (fresh watcher reading KV), still 0 extra requests.
+    now = 10_000_000 + PENDING_CHECK_MAX_WINDOW_MS + 60_000;
+    watcher = makeWatcher();
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 0, changed: 0 });
+    now += PENDING_CHECK_INTERVAL_MS;
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 0, changed: 0 });
+    expect(fetchCalls).toBe(callsAfterFirst);
+
+    // New headSha starts a fresh 30m watch window and flips pending -> passing -> scoped onChanges(changedIds)!
+    items.set(inWorkPr.id, { ...inWorkPr, headSha: "sha_10_new", prChecksState: "pending" });
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 0, changed: 0 });
+    now += PENDING_CHECK_INTERVAL_MS;
+    conclusion = "success";
+    expect(await watcher.pollPendingPrChecks()).toEqual({ checked: 1, changed: 1 });
+    expect(items.get(inWorkPr.id)?.prChecksState).toBe("passing");
+    expect(triggeredSets).toEqual([[inWorkPr.id]]);
   });
 
-  it("does NOT wait for an in-flight slow full poll", async () => {
-    let releaseFullPoll!: () => void;
-    const fullPollBlocked = new Promise<void>((resolve) => {
-      releaseFullPoll = resolve;
-    });
-    let fullPollStarted!: () => void;
-    const fullPollIsRunning = new Promise<void>((resolve) => {
-      fullPollStarted = resolve;
-    });
+  it("resumes pending releases on startup and preserves frequent nextCheck across reload with zero GitHub poll requests", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-26T10:30:00Z"));
+    let fetchCalls = 0;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/repos/owner/repo" && method === "GET")
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      if (url.pathname.includes("/pulls/") && url.pathname.endsWith("/commits"))
+        return new Response(JSON.stringify([]), { status: 200 });
+      if (url.pathname.includes("/releases/tags/"))
+        return new Response("Not Found", { status: 404 });
+      if (method === "POST" && url.pathname.endsWith("/releases"))
+        return new Response(JSON.stringify({ id: 1, tag_name: "v1.0.1", html_url: "https://github.com/owner/repo/releases/tag/v1.0.1" }), { status: 201 });
+      if (url.pathname.endsWith("/comments") && method === "GET")
+        return new Response(JSON.stringify([]), { status: 200 });
+      if (url.pathname.endsWith("/comments") && method === "POST")
+        return new Response(JSON.stringify({ id: 2 }), { status: 201 });
+      fetchCalls++;
+      return new Response(JSON.stringify([]), { status: 200 });
+    };
 
-    let spawnedCount = 0;
+    const releaseCalls: string[] = [];
     const h = createFakePluginHost({
-      pluginId: "repo-pulse",
-      experimental_callHostRpc: async (call: any) =>
-        call.method === "scan"
-          ? { "owner/repo": "/work/repo" }
-          : { path: call.input.path },
+      settings: { githubToken: "tok" },
+      experimental_callHostRpc: async (call: any) => {
+        if (call.method === "inspect") return { path: call.input.path };
+        if (call.method === "release") {
+          releaseCalls.push(call.input.repo);
+          return {
+            status: "released",
+            version: "1.0.1",
+            tagName: "v1.0.1",
+            bump: "patch",
+            releaseSha: "rel_1",
+            changelogBody: "- fix (#49, @alice)",
+            releasedMergeShas: ["merge_sha_49"],
+            releasedPrNumbers: [49],
+          };
+        }
+        return { status: "running", pluginId: "repo", version: "1.0.1" };
+      },
       sdk: {
         plugins: {
           list: async () => ({ plugins: [] }),
-          callRpc: async (args: any) => {
-            if (args.method === "sections_list")
-              return {
-                sections: [
-                  {
-                    id: "folder",
-                    projectId: "project",
-                    hostId: "host",
-                    name: "repo",
-                    parentId: null,
-                    path: "/work/repo",
-                    kind: "folder",
-                  },
-                  {
-                    id: "pr-group",
-                    projectId: "project",
-                    hostId: "host",
-                    name: "PR",
-                    parentId: "folder",
-                    path: "/work/repo",
-                    kind: "group",
-                  },
-                ],
-              };
-            return { ok: true };
-          },
+          callRpc: async () => ({
+            sections: [
+              {
+                id: "sec_1",
+                kind: "folder",
+                name: "repo",
+                projectId: "project",
+                hostId: "host",
+                path: "/work/repo",
+              },
+            ],
+          }),
         },
         threads: {
-          spawn: async () => {
-            spawnedCount++;
-            return { id: `thr_fast_${spawnedCount}` } as any;
-          },
-          get: async ({ threadId }: { threadId: string }) =>
-            makeThreadResponse({ id: threadId, status: "active" }),
+          get: async ({ threadId }: any) => makeThreadResponse({ id: threadId, status: "idle" }),
         },
       },
-    });
+    } as any);
 
-    await plugin(h.bb);
-    await h.harness.behavior.callRpc(
-      "save_config",
+    await h.bb.storage.kv.set(
+      "config",
       configSchema.parse({
         owner: "owner",
         repositories: ["owner/repo"],
         projectId: "project",
         hostId: "host",
         checkouts: { "owner/repo": "/work/repo" },
+        intervalMinutes: 120,
+        schedule: { mode: "frequent" },
+        marketplace: false,
       }),
     );
-
-    // Seed a pending PR so fast-poll can flip it to passing and trigger review
-    const pendingPr = makePrItem({
-      number: 9,
-      headSha: "sha_9",
-      prChecksState: "pending",
-      status: "new",
+    await h.bb.storage.kv.set("meta", {
+      lastCheck: "2026-12-26T10:00:00.000Z",
+      errors: [],
+      authenticated: true,
+      remaining: 4990,
     });
-    await h.bb.storage.kv.set("item:" + pendingPr.id, pendingPr);
-    const reloaded = await h.harness.lifecycle.reload(plugin);
+    const pendingPr = makePrItem({
+      number: 49,
+      closed: true,
+      status: "waiting",
+      mergedAt: "2026-12-26T10:05:00.000Z",
+      mergeCommitSha: "merge_sha_49",
+    });
+    await h.bb.storage.kv.set(`item:${pendingPr.id}`, pendingPr);
 
-    globalThis.fetch = async (input) => {
-      const url = new URL(String(input));
-      // Full poll calls /repos/owner/repo first — block it on deferred promise!
-      if (url.pathname === "/repos/owner/repo") {
-        fullPollStarted();
-        await fullPollBlocked;
-        return new Response(
-          JSON.stringify({ default_branch: "main", archived: false }),
-          { status: 200 },
-        );
-      }
-      if (url.pathname === "/repos/owner/repo/issues")
-        return new Response(JSON.stringify([]), { status: 200 });
-      if (url.pathname === "/repos/owner/repo/pulls")
-        return new Response(
-          JSON.stringify([
-            {
-              id: 9,
-              number: 9,
-              title: "PR #9",
-              state: "open",
-              draft: false,
-              user: { login: "owner" },
-              html_url: "https://github.com/owner/repo/pull/9",
-              updated_at: "2026-10-16T08:00:00Z",
-              head: { sha: "sha_9" },
-            },
-          ]),
-          { status: 200, headers: { ETag: '"fast-9"' } },
-        );
-      if (url.pathname === "/repos/owner/repo/commits/sha_9/check-runs")
-        return new Response(
-          JSON.stringify({
-            check_runs: [
-              { name: "test (ubuntu)", status: "completed", conclusion: "success" },
-              { name: "test (windows)", status: "completed", conclusion: "success" },
-              { name: "test (macos)", status: "completed", conclusion: "success" },
-            ],
-          }),
-          { status: 200 },
-        );
-      if (url.pathname === "/repos/owner/repo/commits/sha_9/status")
-        return new Response(JSON.stringify({ state: "success" }), { status: 200 });
-      return new Response(JSON.stringify([]), { status: 200 });
-    };
+    await plugin(h.bb);
+    try {
+      // Real nextCheck is lastCheck (10:00) + 120m = 12:00 (not 10:30 + 120m = 12:30).
+      const snap = (await h.harness.behavior.callRpc("list", null)) as any;
+      expect(snap.nextCheck).toBe("2026-12-26T12:00:00.000Z");
 
-    // Start slow full poll (do NOT await)
-    const slowRefreshPromise = reloaded.harness.behavior.callRpc(
-      "refresh",
-      null,
-    );
-    await fullPollIsRunning;
-
-    // Trigger fast-poll schedule while full poll is still blocked!
-    const fastSchedule = reloaded.harness.registrations.schedules.find(
-      (s) => s.name === "fast-poll",
-    );
-    expect(fastSchedule).toBeDefined();
-    let fastFinished = false;
-    await reloaded.harness.behavior.runSchedule("fast-poll");
-    fastFinished = true;
-
-    // Fast-poll completed AND dispatched review while slowRefreshPromise is STILL pending!
-    expect(fastFinished).toBe(true);
-    expect(spawnedCount).toBe(1);
-
-    // Now unblock full poll and clean up
-    releaseFullPoll();
-    await slowRefreshPromise;
-    await reloaded.harness.lifecycle.dispose();
+      // Startup resumes pending release immediately without running a GitHub repo poll!
+      await h.harness.behavior.runService("startup").done;
+      await vi.waitFor(async () => {
+        const after = (await h.harness.behavior.callRpc("list", null)) as any;
+        expect(after.items[0].status).toBe("done");
+      });
+      expect(releaseCalls).toEqual(["owner/repo"]);
+      expect(fetchCalls).toBe(0);
+    } finally {
+      await h.harness.lifecycle.dispose();
+    }
   });
 });
 
@@ -669,7 +513,6 @@ describe("parallel PR review orchestrator", () => {
 
     await dispatch.runPrAutomation();
 
-    // PRs #2, #3, #4 dispatched concurrently; #5 deferred due to 3-review cap
     expect(spawned).toHaveLength(3);
     expect(spawned.map((s) => s.metadata.phase)).toEqual([
       "review",
@@ -686,7 +529,6 @@ describe("parallel PR review orchestrator", () => {
       ),
     ).toBe(true);
 
-    // Free one review slot (PR #2 completes and is resolved)
     const pr2ThreadId = items.get(pr2.id)!.threadId!;
     threadStatuses.set(pr2ThreadId, "idle");
     items.set(pr2.id, {
@@ -697,7 +539,6 @@ describe("parallel PR review orchestrator", () => {
       reviewVerdict: "approve_auto",
     });
 
-    // Now PR #5 dispatches into the freed slot
     await dispatch.runPrAutomation();
     expect(spawned).toHaveLength(4);
     expect(spawned[3].metadata.phase).toBe("review");
@@ -898,7 +739,6 @@ describe("parallel PR review orchestrator", () => {
       },
     });
 
-    // runPrAutomation returns immediately while release is still blocked in background!
     await dispatch.runPrAutomation();
     await startedPromise;
     expect(hostCalls).toContain("release");
@@ -910,117 +750,5 @@ describe("parallel PR review orchestrator", () => {
       status: "done",
       releasedMergeSha: "merge_sha_49",
     });
-  });
-
-  it("fast-poll picks up persisted pending releases, 24h reminders, and 48h takeovers on 304 after restart", async () => {
-    const runWithItem = async (item: Item) => {
-      const { kv } = makeKv();
-      const repository = createItemRepository({ kv });
-      const items = new Map<string, Item>([[item.id, item]]);
-      const config = configSchema.parse({
-        owner: "owner",
-        repositories: ["owner/repo"],
-        projectId: "project",
-      });
-      await repository.setCache(
-        "/repos/owner/repo/pulls?state=open&sort=updated&direction=desc&per_page=30",
-        { etag: '"e1"', data: [] },
-      );
-      let onChangesCalls = 0;
-      const fastPoller = createFastPollService({
-        items,
-        archivedRepos: new Set(),
-        repository,
-        getConfig: () => config,
-        resolveGithubToken: async () => "tok",
-        commitUpdate: async (fn) => fn(),
-        onChanges: async () => {
-          onChangesCalls++;
-        },
-        fetcher: async () => new Response(null, { status: 304 }),
-      });
-      await fastPoller.fastPoll();
-      return onChangesCalls;
-    };
-
-    const pendingRelease = makePrItem({
-      number: 49,
-      closed: true,
-      status: "waiting",
-      mergedAt: "2026-10-16T10:00:00Z",
-      mergeCommitSha: "merge_sha_49",
-    });
-    expect(await runWithItem(pendingRelease)).toBe(1);
-
-    const failedRelease = {
-      ...pendingRelease,
-      releaseFailedStep: "test_bench",
-      releaseFailedError: "failed",
-    };
-    expect(await runWithItem(failedRelease)).toBe(0);
-
-    const due24h = makePrItem({
-      number: 50,
-      status: "waiting",
-      lastReviewedSha: "sha_50",
-      reviewVerdict: "request_changes",
-      waitingSince: new Date(Date.now() - 25 * 3_600_000).toISOString(),
-    });
-    expect(await runWithItem(due24h)).toBe(1);
-
-    const due48h = makePrItem({
-      number: 51,
-      status: "waiting",
-      lastReviewedSha: "sha_51",
-      reviewVerdict: "request_changes",
-      waitingSince: new Date(Date.now() - 49 * 3_600_000).toISOString(),
-      reminderSentForWaitingSince: new Date(Date.now() - 49 * 3_600_000).toISOString(),
-    });
-    expect(await runWithItem(due48h)).toBe(1);
-  });
-
-  it("ignores third-party checkouts outside config.owner when config.repositories is empty", async () => {
-    const { kv } = makeKv();
-    const repository = createItemRepository({ kv });
-    const items = new Map<string, Item>();
-    const config = configSchema.parse({
-      owner: "VKirill",
-      repositories: [],
-      checkouts: {
-        "VKirill/bb-plugin-project-folders": "/tmp/project-folders",
-        "vercel-labs/agent-desktop": "/tmp/agent-desktop",
-        "browser-use/jev-ultrafast": "/tmp/jev-ultrafast",
-      },
-      projectId: "project",
-    });
-
-    const requestedRepos: string[] = [];
-    const fetcher: typeof fetch = async (input) => {
-      const url = new URL(String(input));
-      requestedRepos.push(url.pathname);
-      if (url.pathname === "/repos/VKirill/bb-plugin-project-folders/pulls") {
-        return new Response(JSON.stringify([]), {
-          status: 200,
-          headers: { ETag: '"pf-etag"' },
-        });
-      }
-      return new Response("unexpected third-party fetch", { status: 500 });
-    };
-
-    const fastPoller = createFastPollService({
-      items,
-      archivedRepos: new Set(),
-      repository,
-      getConfig: () => config,
-      resolveGithubToken: async () => "tok",
-      commitUpdate: async (fn) => fn(),
-      fetcher,
-    });
-
-    const res = await fastPoller.fastPoll();
-    expect(res.repos).toBe(1);
-    expect(requestedRepos).toEqual([
-      "/repos/VKirill/bb-plugin-project-folders/pulls",
-    ]);
   });
 });

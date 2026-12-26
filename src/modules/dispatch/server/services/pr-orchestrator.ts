@@ -445,7 +445,9 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     if (changed) publish();
   }
 
-  async function runPrAutomation() {
+  async function runPrAutomation(options?: {
+    onlyItemIds?: ReadonlySet<string>;
+  }) {
     const config = deps.getConfig();
     if (!config.prAutomation.enabled) return;
     let rows: Section[];
@@ -539,7 +541,9 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
       }
 
       const candidates = [...deps.items.values()].filter(
-        isPrAutomationCandidate,
+        (item) =>
+          isPrAutomationCandidate(item) &&
+          (!options?.onlyItemIds || options.onlyItemIds.has(item.id)),
       );
       await closeResolvedPrDiscussions();
       for (const item of candidates) {

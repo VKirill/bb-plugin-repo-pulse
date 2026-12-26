@@ -4,7 +4,7 @@
 
 ## Project Overview
 
-BB plugin that monitors GitHub issues, pull requests, reviews, checks, and marketplace PRs, then runs a low-LLM PR-to-release pipeline and dispatches linked BB agent threads per repository. It places PR work in native `<plugin> -> PR` Project Folders groups, tracks recursive PR subthreads, performs 1-minute conditional PR fast-polling, runs non-LLM screening, dispatches up to 3 parallel AI Factory reviews, executes deterministic code-driven squash merges, and immediately publishes scripted worktree releases with pre-tag 3-OS `test-bench` verification.
+BB plugin that monitors GitHub issues, pull requests, reviews, checks, and marketplace PRs, then runs a low-LLM PR-to-release pipeline and dispatches linked BB agent threads per repository. It places PR work in native `<plugin> -> PR` Project Folders groups, tracks recursive PR subthreads, polls GitHub on a single configured schedule (e.g. every 2 hours) with a bounded 5-minute/30-minute check watcher only for in-progress PRs, runs non-LLM screening, dispatches up to 3 parallel AI Factory reviews, executes deterministic code-driven squash merges, and immediately publishes scripted worktree releases with pre-tag 3-OS `test-bench` verification.
 
 ## Tech Stack
 
@@ -27,7 +27,7 @@ bb-plugin-repo-pulse/
 │   ├── contracts/          # Zod RPC/host/review contracts and default agent prompt contract
 │   ├── shared/             # EN/RU messages, localization, serial queue
 │   └── modules/
-│       ├── activity/       # Item model, GitHub read/write transport, full & 1-min fast-poll services, KV item/cache/rate repository
+│       ├── activity/       # Item model, GitHub read/write transport, scheduled poll & bounded 5m/30m pending-PR watcher, KV item/cache/rate repository
 │       ├── checks/         # Check classifiers, maintainer gate, redacted bounded failure excerpts
 │       ├── dispatch/       # RPC/CLI/agent-tool handlers; dispatch, pr-orchestrator, pr-thread-runner, github-actions-executor, release-service, budget-repository
 │       ├── placement/      # Route matching, host checkout & release/hub-update handlers, Project Folders client/service, section UI
@@ -46,10 +46,10 @@ bb-plugin-repo-pulse/
 
 | File | Purpose |
 | --- | --- |
-| `server.ts` | Thin composition root: creates repositories/services, registers typed RPC (`rpcContract`), `bb repo-pulse` CLI, `repo_pulse_list` agent tool, serialized polling/dispatch queue, minute-tick `poll` and `fast-poll` schedules, thread events, KV-backed state |
+| `server.ts` | Thin composition root: creates repositories/services, registers typed RPC (`rpcContract`), `bb repo-pulse` CLI, `repo_pulse_list` agent tool, serialized polling/dispatch queue, single `poll` schedule, startup release resume, thread events, KV-backed state |
 | `app.tsx` | Activity views, filters, owner decisions, protected-path merge approval, daily model budget pill/resume banner, release failure banner with «Повторить выпуск», settings, repository-section and PR-group readiness UI |
 | `host.ts` | Thin host entry wiring `hostContract` to checkout handlers (`inspect`, `scan`) and scripted release handlers (`release`, `update_hub`) |
-| `src/modules/activity/server/services/fast-poll-service.ts` | Lightweight 1-minute ETag-conditional PR & pending-check poller running outside the serial queue |
+| `src/modules/activity/server/services/pending-pr-checks.ts` | Bounded 5-minute (max 30-minute) check watcher for PRs already in progress with pending GitHub checks (zero requests otherwise) |
 | `src/modules/policy/models/pr-state-machine.ts` | Pure state machine (`decideNextPrAction`) selecting screening, review, author reminder, gated fixer takeover, or post-merge release |
 | `src/modules/dispatch/server/services/pr-orchestrator.ts` | Orchestrates PR lifecycle across repos, enforces `MAX_PARALLEL_REVIEWS = 3`, serializes per-repo code merges, and runs one-shot `legacy-takeover-recovery:v1` |
 | `src/modules/dispatch/server/services/pr-thread-runner.ts` | Spawns/continues reviewer and fixer threads, tracks `pr-run:*` / `pr-retry:*`, parses verdicts/findings, and bridges to code merge or release |
@@ -76,7 +76,7 @@ Production installs on the live BB hub come **only from GitHub** (`bb plugin ins
 - **Exact checkout & section identity:** launch revalidates canonical Git root + matching GitHub origin (`src/modules/placement/host/checkout-handlers.ts`) and requires an exact same-host Project Folders section match (`src/modules/placement/models/route.ts`, no parent fallback). If root-thread placement fails, the spawned thread is stopped immediately.
 - **PR group & lineage:** PR/marketplace threads use the configured PR child group (default `PR`) inside the repository section. `group_create` is reused/created through Project Folders, `thread_place` moves the root thread, and `pr-thread:<threadId>` lineage plus `thread.created` recursively places child/grandchild subthreads in the same group.
 - **Low-LLM PR-to-release pipeline:**
-  - **1-minute fast poll:** `fast-poll-service.ts` checks open PRs with ETag conditional requests (304 hits) and pending checks outside the serial queue.
+  - **Scheduled polling + bounded pending-PR check watcher:** `poll` runs on the configured schedule (`intervalMinutes`, e.g. 2h) using ETag conditional requests; between scheduled polls, `pending-pr-checks.ts` checks ONLY PRs already in progress whose GitHub checks are pending (every 5 minutes, max 30 minutes; zero GitHub requests otherwise). Local transitions (agent done -> next step, merge -> release, startup pending release resume) run immediately.
   - **Non-LLM screening (0 model calls):** draft PRs, merge conflicts, and failing external PR checks receive one deterministic English comment per `headSha` via `github-actions-executor.ts` without spawning an LLM thread.
   - **Parallel AI Factory reviews (<= 3):** up to `MAX_PARALLEL_REVIEWS = 3` concurrent PR reviews run across repositories; re-reviews use `closure_first` convergence with tracked `[id]` findings.
   - **Author-first wait & gated takeover:** after `request_changes` or screening comments, Repo Pulse waits for the author, sends one non-LLM reminder at `authorReminderHours` (default 24h), and triggers fixer takeover only on owner PRs, explicit `@repo-pulse takeover` / request phrases, `authorTakeoverHours` (default 48h), `maxReviewRounds` (default 3), or a single minor code finding after 2 rounds (max `maxTakeoverRounds = 2`).

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.3 — 2026-12-26
+
+- Removed unused `prMainFixPrompt`, `prGreenLaneMergePrompt`, `prMaintainerMergePrompt`, and their exclusive `aif-prompts.ts` branches while keeping legacy KV read compatibility (`pr-run` phases, `riskLane`, legacy settings).
+- Shrunk `issueAutopilotPrompt` (~20,964 → ~1,150 chars) to concise facts + `skills/repo-pulse/SKILL.md` reference while moving standing issue autopilot rules and all security/worktree/owner-decision prohibitions once into `SKILL.md`.
+- Replaced the 1-minute full-repo `fast-poll` schedule with a single scheduled `poll` (e.g. every `intervalMinutes = 120`, preserving real `nextCheck` across reloads) plus a KV-persisted 5-minute/30-minute bounded pending-check watcher strictly for in-progress PRs (zero GitHub requests otherwise), scoped automation triggers per changed PR, and immediate startup resume of pending releases.
+- Fixed narrow-viewport (420 px) PR badge wrapping, added the «Конфликт с основной веткой» / `"Merge conflict with base branch"` badge for conflicted PRs, and aligned the EN/RU mode caption between analysis-first and automated PR pipeline modes.
+
 ## 0.11.2 — 2026-12-26
 
 - Keep temporary release worktrees on detached `HEAD` (pushing `HEAD:refs/heads/repo-pulse/release-vX.Y.Z` without `git checkout -B`) so a stale worktree left behind by a killed previous run never blocks retry with `'repo-pulse/release-...' is already used by worktree`.

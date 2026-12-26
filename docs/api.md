@@ -14,13 +14,13 @@ sources:
   - src/contracts/host.ts
   - src/modules/dispatch/server/handlers/rpc-handlers.ts
   - src/modules/activity/server/repositories/github-client.ts
-  - src/modules/activity/server/services/fast-poll-service.ts
+  - src/modules/activity/server/services/pending-pr-checks.ts
   - src/modules/placement/host/checkout-handlers.ts
   - src/modules/placement/host/release-handlers.ts
 ---
 # Plugin API and commands
 
-TL;DR: Repo Pulse exposes typed BB RPC methods to its app, a BB CLI command group, an agent read tool, background schedules (`poll` and `fast-poll`), and host RPC methods (`inspect`, `scan`, `release`, `update_hub`); GitHub requests (both read and write) are outbound calls made by the server (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/contracts/host.ts`).
+TL;DR: Repo Pulse exposes typed BB RPC methods to its app, a BB CLI command group, an agent read tool, a single background schedule (`poll`), and host RPC methods (`inspect`, `scan`, `release`, `update_hub`); GitHub requests (both read and write) are outbound calls made by the server (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/contracts/host.ts`).
 
 ## Purpose
 
@@ -28,7 +28,7 @@ Reference the plugin's callable operations, background schedules, host handlers,
 
 ## How it works
 
-The server builds `rpcContract` from Zod input/output schemas and registers handlers in `registerDispatchHandlers` (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). The app calls methods through BB's `useRpc`; CLI commands and the `repo_pulse_list` agent tool are registered alongside the RPC contract. Runtime handlers serialize mutations through the shared serial queue, except `config` (direct read) and `fast-poll` (which runs outside the queue and commits item updates back through the queue).
+The server builds `rpcContract` from Zod input/output schemas and registers handlers in `registerDispatchHandlers` (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). The app calls methods through BB's `useRpc`; CLI commands and the `repo_pulse_list` agent tool are registered alongside the RPC contract. Runtime handlers serialize mutations through the shared serial queue, except `config` (direct read) and `retry_release` / background releases (serialized per repository outside the serial queue).
 
 ## Business rules
 
@@ -81,7 +81,7 @@ BB mediates authorization for plugin RPC; this contract defines no per-method us
 | Name | Schedule / Trigger | Queue behavior | Purpose |
 |---|---|---|---|
 | `poll` | `* * * * *` (checks zoned due instant) | Inside serial queue | Full GitHub refresh (issues, PRs, reviews, CI, marketplace) when due (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `fast-poll` | `* * * * *` (every minute) | Outside serial queue (commits changes via queue) | ETag-conditional open PR check across watched repos + pending check/mergeable polling (`src/modules/activity/server/services/fast-poll-service.ts`) |
+| `poll` (between scheduled checks) | Every 5m (max 30m per PR) | Serial queue (no-op with 0 GitHub requests when idle) | Bounded pending-check watcher ONLY for PRs already in progress with pending checks (`src/modules/activity/server/services/pending-pr-checks.ts`) |
 | `startup` | Plugin startup service | Inside serial queue | Runs a full refresh on startup when `schedule.mode !== "off"` and `startupDue` is true (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
 
 ### Host RPC
@@ -103,7 +103,7 @@ The server issues outbound requests exclusively through `Github` (`src/modules/a
 
 | Path | Caller | Purpose | Auth |
 |---|---|---|---|
-| `GET /repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page=30` | Fast poller (`getConditional`) | Conditional ETag poll for open PR changes (`src/modules/activity/server/services/fast-poll-service.ts`) | Optional bearer token |
+| `GET /repos/{repo}/commits/{sha}/check-runs` | Scheduled poll & bounded pending-PR watcher | Check status for open PRs and in-progress pending PRs (`src/modules/activity/server/services/pending-pr-checks.ts`) | Optional bearer token |
 | `GET /search/issues?q=repo:get-bb/marketplace...` | Full poller | Find owner's open marketplace PRs (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
 | `GET /repos/{repo}/issues?state=open` | Full poller | Collect open issues and PR records (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
 | `GET /repos/{repo}/pulls/{number}` | Poller / Fast poller / Merge executor | Load PR metadata (`head.sha`, `draft`, `mergeable`, `merged`, `merge_commit_sha`) | Optional bearer token |

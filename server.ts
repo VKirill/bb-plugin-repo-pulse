@@ -39,10 +39,15 @@ export default async function plugin(bb: BbPluginApi) {
   const items = await itemRepo.loadItems();
   const archivedRepos = await itemRepo.loadArchivedRepos();
   let meta = await itemRepo.loadMeta();
+  const lastCheckMs = meta.lastCheck ? Date.parse(meta.lastCheck) : NaN;
+  const scheduleAnchor =
+    config.schedule.mode === "frequent" && Number.isFinite(lastCheckMs)
+      ? lastCheckMs
+      : Date.now();
   let scheduledAt = nextCheck(
     config.schedule,
     config.intervalMinutes,
-    Date.now(),
+    scheduleAnchor,
   );
 
   const host = bb.hosts.experimental_client({ contract: hostContract });

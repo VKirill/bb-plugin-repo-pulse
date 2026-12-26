@@ -51,7 +51,7 @@ The `prAutomation` object is validated by `prAutomationSchema`. The UI exposes t
 
 | Field | Default | UI control | Effect |
 | --- | --- | --- | --- |
-| `enabled` | `true` | Switch | Master switch for PR enrichment, 1-minute fast-poll, non-LLM screening, review, code merge, and scripted release. |
+| `enabled` | `true` | Switch | Master switch for PR enrichment, bounded pending-PR checks, non-LLM screening, review, code merge, and scripted release. |
 | `autoReviewOnGreen` | `true` | Switch | Runs AI Factory review when checks pass (up to 3 parallel reviews). |
 | `reviewWhenNoChecks` | `true` | Switch | Also runs AI Factory review when a repository has zero CI checks. |
 | `autoFeedbackOnFailure` | `true` | Switch | Posts one non-LLM English screening comment per `headSha` when external checks fail. |

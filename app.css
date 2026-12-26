@@ -196,6 +196,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    max-width: 100%;
     padding: 2px 8px;
     border-radius: 9999px;
     font-size: 12px;
@@ -222,4 +223,5 @@
   .rp-items table, .rp-items tbody { display: block; width: 100%; }
   .rp-items tr { display: flex; flex-direction: column; width: 100%; }
   .rp-items td { width: 100%; min-width: 0; max-width: none; }
+  .rp-pill { white-space: normal; overflow-wrap: anywhere; }
 }

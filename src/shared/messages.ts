@@ -9,6 +9,8 @@ export const en = {
     "Review the analysis and choose Implement or Decline in its linked thread.",
   analysisHint:
     "Agents analyze first. Code and public actions wait for your decision.",
+  autoModeHint:
+    "Automatic mode: screening, review, merge, and release run by plugin rules; disputed or protected changes wait for your decision.",
   maintainer_waiting: "Waiting for maintainer label",
   gateEvidenceUnavailable:
     "Could not verify the failed check log; it still needs attention.",
@@ -177,6 +179,7 @@ export const en = {
   prChecksPending: "Checks pending",
   prChecksNone: "No CI checks",
   prChecksAwaitingApproval: "Checks await approval",
+  prMergeConflict: "Merge conflict with base branch",
   verdictApproveAuto: "Review: approved",
   verdictRequestChanges: "Review: changes requested",
   verdictNeedsOwner: "Review: needs owner",
@@ -207,6 +210,8 @@ export const ru: Record<keyof typeof en, string> = {
     "Прочитайте анализ и выберите «Внедрить» или «Отклонить» в связанном треде.",
   analysisHint:
     "Сначала агент анализирует. Изменения и публичные действия — после вашего решения.",
+  autoModeHint:
+    "Автоматический режим: отбор, ревью, слияние и выпуск идут по правилам плагина; спорные и защищённые изменения ждут вашего решения.",
   maintainer_waiting: "Ждёт метку сопровождающего",
   gateEvidenceUnavailable:
     "Не удалось проверить лог ошибки; пункт по-прежнему требует внимания.",
@@ -375,6 +380,7 @@ export const ru: Record<keyof typeof en, string> = {
   prChecksPending: "Проверки идут",
   prChecksNone: "Без проверок CI",
   prChecksAwaitingApproval: "Проверки ждут одобрения",
+  prMergeConflict: "Конфликт с основной веткой",
   verdictApproveAuto: "Ревью: одобрено",
   verdictRequestChanges: "Ревью: нужны правки",
   verdictNeedsOwner: "Ревью: нужен владелец",

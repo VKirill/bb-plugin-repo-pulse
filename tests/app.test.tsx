@@ -4,7 +4,7 @@ import { fireEvent, waitFor } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { configSchema } from "../src/modules/settings/index";
 import { toast } from "sonner";
-import { ru } from "../src/shared/messages";
+import { en, ru } from "../src/shared/messages";
 it("renders Russian analysis-first BB and blocks bulk dispatch in launch preview", async () => {
   document.documentElement.lang = "en";
   document.documentElement.setAttribute("data-pk-lang", "ru");
@@ -32,7 +32,7 @@ it("renders Russian analysis-first BB and blocks bulk dispatch in launch preview
     expect((batch as HTMLButtonElement).disabled).toBe(false);
     expect(slot.getByRole("heading", { name: ru.title })).toBeTruthy();
     expect(slot.queryByRole("switch", { name: ru.reportOnly })).toBeNull();
-    expect(slot.getByText(ru.analysisHint)).toBeTruthy();
+    expect(slot.getByText(ru.autoModeHint)).toBeTruthy();
     fireEvent.click(slot.getByRole("switch", { name: ru.dryMode }));
     expect((batch as HTMLButtonElement).disabled).toBe(true);
     expect(
@@ -823,5 +823,88 @@ it("renders failed release banner and Retry release button on repository header 
     slot.lifecycle.unmount();
     toastSuccess.mockRestore();
     document.documentElement.lang = "en";
+  }
+});
+
+it("shows conflict badge with wrapping pills and mode-specific captions in RU and EN", async () => {
+  const conflictedItem = {
+    id: "VKirill/plugin:pr:51",
+    repo: "VKirill/plugin",
+    kind: "pr",
+    number: 51,
+    author: "alice",
+    title: "Conflicted PR",
+    url: "https://github.com/VKirill/plugin/pull/51",
+    updated: "2026-12-26T00:00:00Z",
+    fingerprint: "fp-51",
+    status: "waiting",
+    closed: false,
+    mergeable: false,
+    mergeableState: "dirty",
+    prChecksState: "passing",
+  };
+
+  // RU manual / analysis-only mode (even if automatic=true while prAutomation.enabled=false)
+  document.documentElement.lang = "ru";
+  const app = await loadPluginApp(() => import("../app"));
+  const manualSlot = renderSlot(
+    app.navPanels[0],
+    { subPath: "" },
+    {
+      rpc: {
+        list: () => ({
+          items: [conflictedItem],
+          count: 1,
+          lastCheck: null,
+          errors: [],
+          authenticated: true,
+          remaining: 100,
+        }),
+        config: () =>
+          configSchema.parse({
+            automatic: true,
+            prAutomation: { enabled: false },
+          }),
+        routes: () => ({ sections: [], routes: [] }),
+      },
+    },
+  );
+  try {
+    await manualSlot.findByText(ru.analysisHint);
+    const conflictPill = await manualSlot.findByText(ru.prMergeConflict);
+    expect(conflictPill.parentElement?.className).toContain("flex-wrap");
+  } finally {
+    manualSlot.lifecycle.unmount();
+  }
+
+  // EN automatic mode
+  document.documentElement.lang = "en";
+  const autoSlot = renderSlot(
+    app.navPanels[0],
+    { subPath: "" },
+    {
+      rpc: {
+        list: () => ({
+          items: [conflictedItem],
+          count: 1,
+          lastCheck: null,
+          errors: [],
+          authenticated: true,
+          remaining: 100,
+        }),
+        config: () =>
+          configSchema.parse({
+            automatic: false,
+            prAutomation: { enabled: true },
+          }),
+        routes: () => ({ sections: [], routes: [] }),
+      },
+    },
+  );
+  try {
+    await autoSlot.findByText(en.autoModeHint);
+    expect(await autoSlot.findByText(en.prMergeConflict)).toBeTruthy();
+  } finally {
+    autoSlot.lifecycle.unmount();
   }
 });

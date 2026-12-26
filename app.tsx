@@ -13,6 +13,7 @@ import { activePhase } from "./src/modules/review/index";
 import {
   actionable,
   isBot,
+  isPrConflicted,
   type Item,
   type RateLimits,
 } from "./src/modules/activity/index";
@@ -738,7 +739,9 @@ function Page() {
             <Label htmlFor="rp-dry">{t.dryMode}</Label>
           </div>
         </div>
-        <p className="text-xs text-muted-foreground">{t.analysisHint}</p>
+        <p className="text-xs text-muted-foreground">
+          {config?.prAutomation.enabled ? t.autoModeHint : t.analysisHint}
+        </p>
         {data === null ? (
           <Skeleton className="h-32 w-full" />
         ) : repos.length === 0 ? (
@@ -808,7 +811,7 @@ function Page() {
                     {repoItems.map((item) => (
                         <TableRow key={item.id}>
                           <TableCell className="min-w-48 max-w-xl whitespace-normal">
-                            <div className="flex items-center gap-2 mb-1">
+                            <div className="flex flex-wrap items-center gap-1.5 mb-1 min-w-0">
                               <span className="rp-pill rp-pill-neutral">
                                 {t[kindKeys[item.kind]]}
                               </span>
@@ -820,6 +823,13 @@ function Page() {
                                   ? t.checksFailed
                                   : statusLabel(item, t)}
                               </span>
+                              {item.kind === "pr" &&
+                                !item.closed &&
+                                isPrConflicted(item) && (
+                                  <span className="rp-pill rp-pill-danger">
+                                    {t.prMergeConflict}
+                                  </span>
+                                )}
                               {item.kind === "pr" && item.prChecksState && (
                                 <span
                                   className={`rp-pill ${prCheckPills[item.prChecksState].className}`}

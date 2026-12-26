@@ -10,7 +10,7 @@ sources:
   - host.ts
   - server.ts
   - src/contracts/agent-contract.ts
-  - src/modules/activity/server/services/fast-poll-service.ts
+  - src/modules/activity/server/services/pending-pr-checks.ts
   - src/modules/dispatch/server/services/dispatch-service.ts
   - src/modules/dispatch/server/services/github-actions-executor.ts
   - src/modules/dispatch/server/services/pr-orchestrator.ts
@@ -137,11 +137,11 @@ TL;DR: Launch and release depend on exact checkout and section identity, code sq
 
 **Workaround:** Configure a scan root with direct checkout children or set checkout paths explicitly.
 
-### `poll` vs `fast-poll` scheduling
+### Scheduled `poll` vs bounded pending-PR check watcher
 
-**Problem:** Full `poll` uses a minute tick against a computed zoned instant inside the serial queue, while `fast-poll` runs every minute outside the serial queue (`src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/modules/activity/server/services/fast-poll-service.ts`).
+**Problem:** Full `poll` uses a minute clock tick against a computed zoned due instant (e.g. every `intervalMinutes = 120`) inside the serial queue, while `pending-pr-checks.ts` only polls GitHub between scheduled checks for PRs already in progress whose checks are pending (every 5 minutes, max 30 minutes) (`src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/modules/activity/server/services/pending-pr-checks.ts`).
 
-**Risk:** A reload does not imply an immediate full poll, and `fast-poll` only tracks open PRs and pending checks (not new issues or marketplace PRs).
+**Risk:** A reload does not imply an immediate full poll (though `startup` immediately resumes pending releases without hitting GitHub for repo listing), and brand-new untouched PRs wait for the next scheduled check.
 
 **Workaround:** Use the displayed next check and the manual refresh action for an immediate full poll.
 

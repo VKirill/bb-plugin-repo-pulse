@@ -11,7 +11,6 @@ import {
   createReviewFindingId,
   evaluateReviewGate,
   parseStructuredReviewOutput,
-  prGreenLaneMergePrompt,
   prReviewPrompt,
 } from "../src/modules/review/index";
 import { configSchema } from "../src/modules/settings/index";
@@ -355,7 +354,7 @@ describe("AI Factory structured review contract & closure-first gate", () => {
     expect(merged.reviewFindings?.[0]?.id).toBe("abc123def456");
   });
 
-  it("injects open finding IDs into prReviewPrompt and stale-review dismissal into prGreenLaneMergePrompt", () => {
+  it("injects open finding IDs into prReviewPrompt", () => {
     const config = configSchema.parse({});
     const item: Item = {
       id: "owner/repo:pr:1",
@@ -398,16 +397,6 @@ describe("AI Factory structured review contract & closure-first gate", () => {
     expect(reviewPrompt).toContain("## Previous Findings");
     expect(reviewPrompt).toContain("[abc123def456] [code] Missing guard");
     expect(reviewPrompt).toContain("closure_first");
-
-    const mergePrompt = prGreenLaneMergePrompt({
-      config,
-      item,
-      checkout: "/work/repo",
-      headSha: "sha_2",
-      runTestBench: true,
-    });
-    expect(mergePrompt).toContain("dismiss any earlier CHANGES_REQUESTED review");
-    expect(mergePrompt).toContain("--match-head-commit sha_2");
   });
 });
 

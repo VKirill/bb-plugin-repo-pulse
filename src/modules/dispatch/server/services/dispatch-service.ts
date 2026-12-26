@@ -8,13 +8,12 @@ import {
   type Item,
 } from "../../../activity/index";
 import {
-  createFastPollService,
+  createPendingPrChecksWatcher,
   Github,
   type ActivityMeta,
   type ItemRepository,
   type PollPluginInventory,
 } from "../../../activity/server/index";
-import { createSerialQueue } from "../../../../shared/serial-queue";
 import {
   findPrGroup,
   normalizedPath,
@@ -394,29 +393,48 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     isReleasing: (repo) => releaseService.isReleasing(repo),
   });
 
-  const fastCommitQueue = createSerialQueue({
-    error: (message) => deps.logger?.error?.(message),
-  });
-  const fastPollService = createFastPollService({
+  const pendingPrChecks = createPendingPrChecksWatcher({
     items: deps.items,
     archivedRepos: deps.archivedRepos,
     repository: deps.itemRepo,
+    kv: deps.kv,
     getConfig: deps.getConfig,
     resolveGithubToken: () => deps.configRepo.resolveGithubToken(),
     isWatching: watching,
-    commitUpdate: (fn) =>
-      fastCommitQueue.run(async () => {
-        await fn();
-        publish();
-      }),
-    onChanges: async () => {
+    publish,
+    onChanges: async (changedIds) => {
       if (deps.getConfig().prAutomation.enabled)
-        await prOrchestrator.runPrAutomation();
+        await prOrchestrator.runPrAutomation({ onlyItemIds: changedIds });
     },
     fetcher: deps.fetcher,
     lifecycleSignal: deps.lifecycle.signal,
     logger: deps.logger,
   });
+
+  function resumePendingReleases() {
+    const config = deps.getConfig();
+    if (!config.prAutomation.enabled || !config.prAutomation.autoReleaseOnMergedPr)
+      return;
+    const repos = new Set<string>();
+    for (const item of deps.items.values()) {
+      if (
+        item.kind === "pr" &&
+        item.sourceRepo !== "get-bb/marketplace" &&
+        item.closed &&
+        !!item.mergedAt &&
+        !!item.mergeCommitSha &&
+        item.releasedMergeSha !== item.mergeCommitSha &&
+        !["done", "muted", "rejected", "awaiting_decision"].includes(item.status) &&
+        !item.releaseFailedStep &&
+        watching(item.repo)
+      ) {
+        repos.add(item.repo);
+      }
+    }
+    for (const repo of repos) {
+      releaseService.scheduleRelease(repo);
+    }
+  }
 
   async function scan() {
     const config = deps.getConfig();
@@ -1000,8 +1018,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     decideUnlocked,
     batchUnlocked,
     refresh,
-    fastPoll: (serviceSignal?: AbortSignal) =>
-      fastPollService.fastPoll(serviceSignal),
+    pollPendingPrChecks: (serviceSignal?: AbortSignal) =>
+      pendingPrChecks.pollPendingPrChecks(serviceSignal),
+    resumePendingReleases,
     runPrAutomation: prOrchestrator.runPrAutomation,
     triggerRelease: releaseService.triggerRelease,
     retryRelease,

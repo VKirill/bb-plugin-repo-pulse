@@ -27,7 +27,7 @@ sources:
 ---
 # Agent analysis and dispatch
 
-TL;DR: Repo Pulse supports two coordinated workflows. The manual workflow starts an analysis-only thread and continues only after an explicit owner decision. The automated PR-to-release pipeline minimizes LLM calls: 1-minute fast-polling feeds a pure state machine (`pr-state-machine.ts`) that screens drafts/conflicts/failing checks with 0 LLM calls, runs up to 3 parallel AI Factory reviews, waits for authors before gated fixer takeover, executes deterministic code squash merges pinned to `headSha`, and immediately publishes scripted worktree releases with pre-tag 3-OS `test-bench`.
+TL;DR: Repo Pulse supports two coordinated workflows. The manual workflow starts an analysis-only thread and continues only after an explicit owner decision. The automated PR-to-release pipeline minimizes LLM calls: scheduled ETag polling (plus a bounded 5m/30m check watcher for in-progress PRs) feeds a pure state machine (`pr-state-machine.ts`) that screens drafts/conflicts/failing checks with 0 LLM calls, runs up to 3 parallel AI Factory reviews, waits for authors before gated fixer takeover, executes deterministic code squash merges pinned to `headSha`, and immediately publishes background scripted worktree releases with pre-tag 3-OS `test-bench`.
 
 ## Purpose
 
@@ -62,7 +62,7 @@ Route, busy, missing-item, missing-thread, and spawn failures return errors. A s
 
 ## Automated PR-to-release pipeline
 
-Automation runs after every full refresh and whenever `fast-poll-service.ts` detects PR or check changes, provided `prAutomation.enabled` is true. Candidates (`isPrAutomationCandidate`) are non-marketplace-source PRs that are not muted, done, or rejected (including closed merged PRs pending post-merge release). For each candidate, `decideNextPrAction` (`src/modules/policy/models/pr-state-machine.ts`) deterministically selects the next step.
+Automation runs after every scheduled refresh and whenever `pending-pr-checks.ts` detects check completion for an in-progress PR, provided `prAutomation.enabled` is true. Candidates (`isPrAutomationCandidate`) are non-marketplace-source PRs that are not muted, done, or rejected (including closed merged PRs pending post-merge release). For each candidate, `decideNextPrAction` (`src/modules/policy/models/pr-state-machine.ts`) deterministically selects the next step.
 
 ### 1. Non-LLM screening (0 model calls)
 

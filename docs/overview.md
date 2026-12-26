@@ -13,19 +13,19 @@ sources:
   - host.ts
   - src/contracts/rpc.ts
   - src/contracts/host.ts
-  - src/modules/activity/server/services/fast-poll-service.ts
+  - src/modules/activity/server/services/pending-pr-checks.ts
   - src/modules/dispatch/server/services/pr-orchestrator.ts
   - src/modules/dispatch/server/services/release-service.ts
 ---
 # Repo Pulse Overview
 
-TL;DR: Repo Pulse is a BB plugin that monitors GitHub activity across configured plugin repositories, runs a low-LLM PR-to-release pipeline (1-minute ETag fast-poll, zero-LLM screening, up to 3 parallel AI Factory reviews, deterministic code squash merge, and immediate scripted worktree release with pre-tag 3-OS `test-bench`), and supports manual analysis-first agent dispatch (`package.json`, `src/contracts/rpc.ts`, `src/contracts/host.ts`).
+TL;DR: Repo Pulse is a BB plugin that monitors GitHub activity across configured plugin repositories, runs a low-LLM PR-to-release pipeline (scheduled ETag polling + bounded 5m/30m pending-check watcher for in-progress PRs, zero-LLM screening, up to 3 parallel AI Factory reviews, deterministic code squash merge, and immediate background scripted worktree release with pre-tag 3-OS `test-bench`), and supports manual analysis-first agent dispatch (`package.json`, `src/contracts/rpc.ts`, `src/contracts/host.ts`).
 
 ## What it is
 
 The plugin registers three thin BB entry points in `package.json`: `server.ts`, `app.tsx`, and `host.ts`, backed by Structured Modules under `src/modules/` (no root legacy shims).
 
-- **Server (`server.ts` + `src/modules/`):** runs scheduled full GitHub polling and 1-minute conditional PR fast-polling, stores state in BB KV, enforces a daily LLM budget fuse (`dailyModelRunsLimit = 20`), orchestrates parallel PR reviews and gated fixer takeovers, executes deterministic 5-guard code squash merges, coordinates immediate scripted releases, and exposes typed RPC, CLI (`bb repo-pulse`), and the `repo_pulse_list` agent tool.
+- **Server (`server.ts` + `src/modules/`):** runs scheduled GitHub polling (e.g. every 2h) and a bounded 5m/30m pending-check watcher for in-progress PRs only, stores state in BB KV, enforces a daily LLM budget fuse (`dailyModelRunsLimit = 20`), orchestrates parallel PR reviews and gated fixer takeovers, executes deterministic 5-guard code squash merges, coordinates immediate background scripted releases, and exposes typed RPC, CLI (`bb repo-pulse`), and the `repo_pulse_list` agent tool.
 - **App (`app.tsx`):** renders the live snapshot, filters, daily budget pill/resume banner, per-repository release failure banner with **Retry release** («Повторить выпуск»), protected-path **Approve merge** button, owner decision controls, settings, and repository-section / PR-group readiness UI.
 - **Host (`host.ts`):** validates canonical Git checkouts (`inspect`), scans immediate checkout directories (`scan`), executes isolated temporary-worktree releases with pre-tag 3-OS `test-bench` (`release`), and updates the live BB hub plugin (`update_hub`).
 

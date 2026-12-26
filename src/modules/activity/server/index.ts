@@ -15,9 +15,13 @@ export type {
   PollService,
   PollServiceDependencies,
 } from "./services/poll-service";
-export { createFastPollService } from "./services/fast-poll-service";
+export {
+  createPendingPrChecksWatcher,
+  PENDING_CHECK_INTERVAL_MS,
+  PENDING_CHECK_MAX_WINDOW_MS,
+} from "./services/pending-pr-checks";
 export type {
-  FastPollResult,
-  FastPollService,
-  FastPollServiceDependencies,
-} from "./services/fast-poll-service";
+  PendingPrChecksDependencies,
+  PendingPrChecksResult,
+  PendingPrChecksWatcher,
+} from "./services/pending-pr-checks";

@@ -94,7 +94,6 @@ describe("native scheduled polling lifecycle", () => {
     try {
       expect(h.harness.registrations.schedules.map((s) => s.name)).toEqual([
         "poll",
-        "fast-poll",
       ]);
       await h.harness.behavior.runService("startup").done;
       h = await h.harness.lifecycle.reload(plugin);
