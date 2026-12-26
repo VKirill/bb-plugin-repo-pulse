@@ -593,4 +593,12 @@ describe("AI Factory prompt builders", () => {
       expect(prompt, name).not.toContain(TWO_STAGE_PREAMBLE_HEADER);
     }
   });
+
+  it("SKILL.md owner-summary rules require main user-facing action, concrete choice/consequence, and middle-ground option", () => {
+    const skill = readFileSync("skills/repo-pulse/SKILL.md", "utf8");
+    expect(skill).toContain("main user-facing action");
+    expect(skill).toContain("concrete choice and user-facing consequence");
+    expect(skill).toContain("middle-ground");
+    expect(skill).toContain("не принимать автоматически");
+  });
 });

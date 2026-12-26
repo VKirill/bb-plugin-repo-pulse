@@ -25,7 +25,8 @@ export type {
 } from "./models/review-gate";
 export {
   describeProtectedPathsRisk,
-  parseLegacyOwnerSummary,
+  isHollowRecommendationReason,
+  isQualityOwnerSummary,
   parseOwnerSummary,
   parseTranslatedRejectReply,
 } from "./models/owner-summary";

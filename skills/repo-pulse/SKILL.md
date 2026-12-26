@@ -27,12 +27,12 @@ Single authoritative reference for Repo Pulse automated PR stages, manual analys
   - **Severity & escalation:** Reserve `request_changes` for real blocking defects introduced by the PR (wrong behavior, data loss, security flaw, broken build/tests, architecture violation). Reserve `needs_owner` **strictly** for: external protected paths, doubt whether the plugin needs the feature, an unfixable security threat, or missing access — **never** for round limits or policy/lane signals (`checksAwaitingApproval`, `diffTooLarge`, `untrustedAuthor`).
 - **Author feedback:** When verdict is `request_changes` — unless maintainer takeover is active, it is a finalizing round, or the PR is escalated to `needs_owner` — post all blocking findings in **ONE** polite, actionable English PR review comment referencing `headSha`.
 - **Owner summary (`owner-summary` block):** Whenever emitting `REPO_PULSE_VERDICT: needs_owner` **or** when external protected paths apply, emit **ONE** compact fenced ```` ```owner-summary ```` JSON block immediately before `REPO_PULSE_VERDICT:` with keys:
-  - `whatChangesRu`, `whatChangesEn` — 1–2 plain sentences of what changes for users (zero jargon `PR`, `CI`, `checkout`, `ревью`, `блокер`, `коммит` in RU).
-  - `whyAskRu`, `whyAskEn` — plain reason why the owner is asked.
+  - `whatChangesRu`, `whatChangesEn` — 1–2 plain sentences stating the **main user-facing action** (adding, changing, or removing something — never vague or backwards; zero jargon `PR`, `CI`, `checkout`, `ревью`, `блокер`, `коммит` in RU).
+  - `whyAskRu`, `whyAskEn` — the **concrete choice and user-facing consequence** for the owner.
   - `recommendation` — `"accept"` or `"reject"`.
-  - `recommendationReasonRu`, `recommendationReasonEn` — 1–2 plain sentences why.
-  - `rejectReasonRu` — short plain Russian reason shown to the owner in the Reject dialog.
-  - `rejectReplyEn` — polite, self-contained English reply to `@author` ready to post on GitHub if the owner clicks Reject (no secrets, paths, or thread IDs).
+  - `recommendationReasonRu`, `recommendationReasonEn` — 1–2 plain sentences with the concrete reason (never empty, never just a PR number, never `"не принимать автоматически"`; if a middle-ground or partial option exists, name it here).
+  - `rejectReasonRu` — short plain Russian reason shown to the owner in the Reject dialog (same quality bar as `recommendationReasonRu`).
+  - `rejectReplyEn` — polite, self-contained English reply to `@author` ready to post on GitHub if the owner clicks Reject; if a middle-ground option exists, politely ask the author about it here (no secrets, paths, or thread IDs).
 - **Verdict line:** `approve_auto` is permitted only with zero blockers and passing `/aif-review` + `/aif-security-checklist` gates (`blocking: false`, no `status: "fail"`). End with a standalone line:
   `REPO_PULSE_VERDICT: approve_auto | request_changes | needs_owner`
   immediately before any final fenced `aif-gate-result` block (nothing after the gate fence).

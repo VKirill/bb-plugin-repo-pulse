@@ -1185,6 +1185,21 @@ it("shows honest missing-summary fallback instead of raw English PR title", asyn
     expect(within(card).getByText("Описание ещё не готово")).toBeTruthy();
     expect(within(card).queryByText(rawTitle)).toBeNull();
     expect(document.body.textContent ?? "").not.toMatch(FORBIDDEN_MAIN_RU_RE);
+
+    // Clicking Reject when description is not ready requires entering a reason (empty textarea + disabled send)
+    fireEvent.click(within(card).getByRole("button", { name: ru.ownerReject }));
+    const textarea = (await slot.findByLabelText(
+      ru.rejectReasonLabel,
+    )) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("");
+    const sendBtn = slot.getByRole("button", {
+      name: ru.rejectSendAndClose,
+    }) as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(true);
+    fireEvent.change(textarea, {
+      target: { value: "Сейчас эта функция не нужна в этом плагине." },
+    });
+    expect(sendBtn.disabled).toBe(false);
   } finally {
     slot.lifecycle.unmount();
     document.documentElement.lang = "en";

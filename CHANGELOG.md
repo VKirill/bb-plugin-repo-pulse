@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.1 — 2026-12-26
+
+- Replace regex-based `parseLegacyOwnerSummary` with one short hidden model call (`owner-summary-backfill:v2`) using both the existing reviewer thread output and PR description to generate full `ownerSummary` (including `rejectReplyEn`); clear bad/incomplete summaries on failure so the UI honestly shows «Описание ещё не готово» and «Отклонить» requires entering a reason (`rejectReasonRequired`), and re-check live item state before every write so concurrent owner decisions are never overwritten.
+- Add a strict quality gate (`isQualityOwnerSummary` + `parseOwnerSummary`) for all owner summaries (new and backfilled), rejecting empty/hollow reasons, PR-number-only advice, or `"не принимать автоматически"` boilerplate, and update `skills/repo-pulse/SKILL.md` to require main user-facing action, concrete choice/consequence, and naming any middle-ground option in both advice and `rejectReplyEn`.
+
 ## 0.12.0 — 2026-12-26
 
 - **Simple owner home screen (RU + EN, desktop & 420 px):** Show only items awaiting an explicit owner decision (`needsOwnerDecision`, excluding CI check errors and active automated PRs), with friendly plugin names, plain-language user impact, reason for asking (including plain-language protected-file risk), system recommendation, at most 2 primary buttons («Принять» / «Отклонить»), honest «Описание ещё не готово» fallback, calm empty state with automated counter, live post-action status strip persisted across reloads (`ownerActedAt`, `releasedVersion`, `releasedAt`), and collapsed «Подробнее» technical tools.

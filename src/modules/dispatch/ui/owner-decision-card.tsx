@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { UrlLink } from "@get-bb/plugin-sdk/app";
 import type { Item } from "../../activity/index";
-import { describeProtectedPathsRisk } from "../../review/index";
+import {
+  describeProtectedPathsRisk,
+  isQualityOwnerSummary,
+} from "../../review/index";
 import type { Locale, en } from "../../../shared/i18n";
 import { Button } from "@/components/ui/button";
 
@@ -49,7 +52,9 @@ export function OwnerDecisionCard({
 }: OwnerDecisionCardProps) {
   const [expanded, setExpanded] = useState(false);
 
-  const summary = item.ownerSummary;
+  const summary = isQualityOwnerSummary(item.ownerSummary)
+    ? item.ownerSummary
+    : undefined;
   const whatChanges = summary
     ? locale === "ru"
       ? summary.whatChangesRu

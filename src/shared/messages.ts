@@ -228,6 +228,7 @@ export const en = {
   rejectDialogDescription:
     "Review or edit the reason below. The author will receive a polite reply in English, and the proposal will be closed.",
   rejectReasonLabel: "Reason for declining",
+  rejectReasonPlaceholder: "Describe the reason for declining…",
   rejectEditTranslateHint:
     "If you edit the text, the system will translate your wording into English before sending.",
   rejectDefaultReason:
@@ -485,6 +486,7 @@ export const ru: Record<keyof typeof en, string> = {
   rejectDialogDescription:
     "Проверьте или поправьте причину ниже. Автор получит вежливый ответ на английском, а предложение закроется.",
   rejectReasonLabel: "Причина отказа (на русском)",
+  rejectReasonPlaceholder: "Напишите причину отказа на русском…",
   rejectEditTranslateHint:
     "Если поправите текст, система переведёт его на английский перед отправкой.",
   rejectDefaultReason:

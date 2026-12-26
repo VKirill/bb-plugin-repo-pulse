@@ -28,13 +28,13 @@ import {
   activePhase,
   analysisPrompt,
   decisionPrompt,
+  isQualityOwnerSummary,
   issueAutopilotPrompt,
-  parseLegacyOwnerSummary,
+  parseOwnerSummary,
   parseTranslatedRejectReply,
   type Decision,
 } from "../../../review/index";
 import { hasExternalProtectedPaths } from "../../../policy/index";
-import { en, ru } from "../../../../shared/messages";
 import { nextCheck } from "../../../schedule/index";
 import type { Config } from "../../../settings/index";
 import {
@@ -51,7 +51,7 @@ import type {
   UpdateHubHostOutput,
 } from "../../../../contracts/host";
 import {
-  buildDefaultRejectReplyEn,
+  buildOwnerSummaryBackfillPrompt,
   buildRejectTranslatePrompt,
   executeOwnerReject,
 } from "./github-actions-executor";
@@ -755,101 +755,74 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     };
   }
 
-  async function translateRejectReason(
-    reasonRu: string,
-    item: Item,
-  ): Promise<string> {
+  async function runHiddenModelPrompt(title: string, prompt: string, errorCode: string, label: string): Promise<string> {
     const config = deps.getConfig();
     if (!config.projectId) {
-      deps.logger?.warn?.(
-        `[dispatch] Reject translation aborted (missing projectId): ${item.repo} #${item.number}`,
-      );
-      throw Error("rejectTranslateFailed");
+      deps.logger?.warn?.(`[dispatch] ${title} aborted (missing projectId): ${label}`);
+      throw Error(errorCode);
     }
-    deps.logger?.info?.(
-      `[dispatch] Translating owner reject reason to English: ${item.repo} #${item.number}`,
-    );
     const environment = config.hostId
-      ? ({
-          type: "host",
-          hostId: config.hostId,
-          workspace: { type: "unmanaged", path: null },
-        } as const)
+      ? ({ type: "host", hostId: config.hostId, workspace: { type: "unmanaged", path: null } } as const)
       : ({ type: "project-default" } as const);
     let threadId: string | undefined;
     try {
       const thread = await deps.threads.spawn({
-        projectId: config.projectId,
-        visibility: "hidden",
-        environment,
-        providerId: config.provider,
-        model: config.model,
-        reasoningLevel: "low",
-        permissionMode: "auto",
-        title: "Repo Pulse translate rejection",
-        prompt: buildRejectTranslatePrompt({
-          reasonRu,
-          author: item.author,
-          repo: item.repo,
-          number: item.number,
-          title: item.title,
-          kind: item.kind,
-        }),
+        projectId: config.projectId, visibility: "hidden", environment,
+        providerId: config.provider, model: config.model, reasoningLevel: "low", permissionMode: "auto",
+        title, prompt,
       });
       threadId = thread.id;
       if (typeof deps.threads.wait === "function") {
         try {
-          await deps.threads.wait({
-            threadId: thread.id,
-            status: "idle",
-            timeoutMs: 90_000,
-            signal: deps.lifecycle.signal,
-          });
+          await deps.threads.wait({ threadId: thread.id, status: "idle", timeoutMs: 90_000, signal: deps.lifecycle.signal });
         } catch (waitError) {
-          deps.logger?.warn?.(
-            `[dispatch] Reject translation wait ended early: ${item.repo} #${item.number} thread=${thread.id} reason=${errorMessage(waitError, "waitFailed")}`,
-          );
+          deps.logger?.warn?.(`[dispatch] ${title} wait ended early: ${label} thread=${thread.id} reason=${errorMessage(waitError, "waitFailed")}`);
         }
       }
-      const state = await deps.threads.get({ threadId: thread.id });
-      const status = String(state.status);
-      if (
-        status === "failed" ||
-        status === "error" ||
-        isActiveThread(status)
-      ) {
-        deps.logger?.warn?.(
-          `[dispatch] Reject translation thread did not reach idle: ${item.repo} #${item.number} thread=${thread.id} status=${status}`,
-        );
-        throw Error("rejectTranslateFailed");
+      const status = String((await deps.threads.get({ threadId: thread.id })).status);
+      if (status === "failed" || status === "error" || isActiveThread(status)) {
+        deps.logger?.warn?.(`[dispatch] ${title} thread did not reach idle: ${label} thread=${thread.id} status=${status}`);
+        throw Error(errorCode);
       }
-      const { output } = await deps.threads.output({ threadId: thread.id });
-      const translated = parseTranslatedRejectReply(output);
-      if (!translated) {
-        deps.logger?.warn?.(
-          `[dispatch] Reject translation output failed validation: ${item.repo} #${item.number} thread=${thread.id}`,
-        );
-        throw Error("rejectTranslateFailed");
-      }
-      deps.logger?.info?.(
-        `[dispatch] Translated owner reject reason to English: ${item.repo} #${item.number} thread=${thread.id}`,
-      );
-      return translated;
+      return (await deps.threads.output({ threadId: thread.id })).output ?? "";
     } catch (error) {
-      if (error instanceof Error && error.message === "rejectTranslateFailed") {
-        throw error;
-      }
+      if (error instanceof Error && error.message === errorCode) throw error;
+      deps.logger?.warn?.(`[dispatch] ${title} failed: ${label} reason=${errorMessage(error, errorCode)}`);
+      throw Error(errorCode);
+    } finally {
+      if (threadId) try { await deps.threads.archive?.({ threadId }); } catch {}
+    }
+  }
+
+  async function translateRejectReason(
+    reasonRu: string,
+    item: Item,
+  ): Promise<string> {
+    const label = `${item.repo} #${item.number}`;
+    deps.logger?.info?.(
+      `[dispatch] Translating owner reject reason to English: ${label}`,
+    );
+    const output = await runHiddenModelPrompt(
+      "Repo Pulse translate rejection",
+      buildRejectTranslatePrompt({
+        reasonRu,
+        author: item.author,
+        repo: item.repo,
+        number: item.number,
+        title: item.title,
+        kind: item.kind,
+      }),
+      "rejectTranslateFailed",
+      label,
+    );
+    const translated = parseTranslatedRejectReply(output);
+    if (!translated) {
       deps.logger?.warn?.(
-        `[dispatch] Reject translation failed: ${item.repo} #${item.number} reason=${errorMessage(error, "rejectTranslateFailed")}`,
+        `[dispatch] Reject translation output failed validation: ${label}`,
       );
       throw Error("rejectTranslateFailed");
-    } finally {
-      if (threadId) {
-        try {
-          await deps.threads.archive?.({ threadId });
-        } catch {}
-      }
     }
+    return translated;
   }
 
   const isPrPipelineItem = (item: Item, config: Config) =>
@@ -972,11 +945,14 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
 
       const norm = (s: string) => s.replace(/\s+/g, " ").trim();
       const trimmedNote = note.trim();
+      const readySummary = isQualityOwnerSummary(item.ownerSummary)
+        ? item.ownerSummary
+        : undefined;
       const preparedRu =
-        item.ownerSummary?.rejectReasonRu ||
-        item.ownerSummary?.recommendationReasonRu ||
+        readySummary?.rejectReasonRu ||
+        readySummary?.recommendationReasonRu ||
         "";
-      const preparedEn = item.ownerSummary?.rejectReplyEn?.trim() || "";
+      const preparedEn = readySummary?.rejectReplyEn?.trim() || "";
       const CYRILLIC_RE = /\p{Script=Cyrillic}/u;
 
       let replyEn: string;
@@ -986,7 +962,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         } else if (preparedRu) {
           replyEn = await translateRejectReason(preparedRu, item);
         } else {
-          replyEn = buildDefaultRejectReplyEn(item.author);
+          throw Error("rejectReasonRequired");
         }
       } else if (
         preparedEn &&
@@ -994,12 +970,6 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
         norm(trimmedNote) === norm(preparedRu)
       ) {
         replyEn = preparedEn;
-      } else if (
-        !preparedEn &&
-        (norm(trimmedNote) === norm(ru.rejectDefaultReason) ||
-          norm(trimmedNote) === norm(en.rejectDefaultReason))
-      ) {
-        replyEn = buildDefaultRejectReplyEn(item.author);
       } else if (CYRILLIC_RE.test(trimmedNote)) {
         replyEn = await translateRejectReason(trimmedNote, item);
       } else {
@@ -1256,106 +1226,115 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     return toBudgetSummary(latest);
   }
 
-  const LEGACY_OWNER_SUMMARY_BACKFILL_KEY = "legacy-owner-summary-backfill:v1";
-  const LEGACY_OWNER_SUMMARY_BACKFILL_MAX = 500;
-  let legacyBackfillProcessed: Set<string> | null = null;
-  let legacyBackfillPromise: Promise<void> | null = null;
+  const OWNER_SUMMARY_BACKFILL_KEY = "owner-summary-backfill:v2";
+  const OWNER_SUMMARY_BACKFILL_MAX = 500;
+  let summaryBackfillProcessed: Set<string> | null = null;
+  let summaryBackfillPromise: Promise<void> | null = null;
+
+  function needsSummaryBackfill(
+    item: Item,
+  ): item is Item & { threadId: string; headSha: string } {
+    return (
+      !item.closed &&
+      item.status === "awaiting_decision" &&
+      item.kind === "pr" &&
+      item.sourceRepo !== "get-bb/marketplace" &&
+      !displayItem(item).ignored &&
+      !!item.threadId &&
+      !!item.headSha &&
+      (!isQualityOwnerSummary(item.ownerSummary) ||
+        !item.ownerSummary.rejectReplyEn)
+    );
+  }
 
   async function backfillLegacyOwnerSummaries(): Promise<void> {
-    if (legacyBackfillPromise) return legacyBackfillPromise;
-    const candidates = [...deps.items.values()].filter(
-      (item): item is Item & { threadId: string; headSha: string } =>
-        !item.closed &&
-        item.status === "awaiting_decision" &&
-        !item.ownerSummary &&
-        !!item.threadId &&
-        !!item.headSha,
-    );
+    if (summaryBackfillPromise) return summaryBackfillPromise;
+    const candidates = [...deps.items.values()].filter(needsSummaryBackfill);
     if (candidates.length === 0) return;
-    if (
-      legacyBackfillProcessed &&
-      candidates.every((item) =>
-        legacyBackfillProcessed!.has(`${item.id}@${item.headSha}`),
-      )
-    ) {
-      return;
-    }
+    if (summaryBackfillProcessed && candidates.every((i) => summaryBackfillProcessed!.has(`${i.id}@${i.headSha}`))) return;
 
-    legacyBackfillPromise = (async () => {
-      if (!legacyBackfillProcessed) {
-        const stored = await deps.kv.get<{ processedIds?: unknown }>(
-          LEGACY_OWNER_SUMMARY_BACKFILL_KEY,
-        );
-        const existing = Array.isArray(stored?.processedIds)
-          ? stored.processedIds.filter(
-              (entry): entry is string => typeof entry === "string",
-            )
-          : [];
-        legacyBackfillProcessed = new Set(existing);
+    summaryBackfillPromise = (async () => {
+      if (!summaryBackfillProcessed) {
+        const stored = await deps.kv.get<{ processedIds?: unknown }>(OWNER_SUMMARY_BACKFILL_KEY);
+        summaryBackfillProcessed = new Set(Array.isArray(stored?.processedIds) ? stored.processedIds.filter((e): e is string => typeof e === "string") : []);
       }
-
       let updatedCount = 0;
       let kvDirty = false;
-
       for (const item of candidates) {
+        if (deps.lifecycle.signal.aborted) break;
         const key = `${item.id}@${item.headSha}`;
-        if (legacyBackfillProcessed.has(key)) continue;
+        if (summaryBackfillProcessed.has(key)) continue;
         if (typeof deps.threads.output !== "function") break;
 
-        let output: string | null;
+        const current = deps.items.get(item.id);
+        if (!current || current.closed || current.status !== "awaiting_decision" || current.headSha !== item.headSha) continue;
+        if (current.ownerSummary && !isQualityOwnerSummary(current.ownerSummary)) {
+          const { ownerSummary: _bad, ...clean } = current;
+          await put(clean);
+          updatedCount += 1;
+        }
+        let reviewerOutput: string | null;
         try {
-          const result = await deps.threads.output({ threadId: item.threadId });
-          output = result.output;
+          reviewerOutput = (await deps.threads.output({ threadId: item.threadId })).output;
         } catch (error) {
-          deps.logger?.warn?.(
-            `[dispatch] Legacy owner summary backfill skipped (thread output unavailable): ${item.repo} #${item.number} reason=${errorMessage(error, "outputFailed")}`,
-          );
+          deps.logger?.warn?.(`[dispatch] Owner summary backfill skipped: ${item.repo} #${item.number} reason=${errorMessage(error, "outputFailed")}`);
           continue;
         }
-
-        const parsed = parseLegacyOwnerSummary(output, item.headSha);
-        if (parsed) {
-          const latest = deps.items.get(item.id);
-          if (
-            latest &&
-            !latest.closed &&
-            latest.status === "awaiting_decision" &&
-            !latest.ownerSummary &&
-            latest.headSha === item.headSha
-          ) {
-            await put({ ...latest, ownerSummary: parsed });
-            updatedCount += 1;
-            deps.logger?.info?.(
-              `[dispatch] Backfilled legacy owner summary: ${item.repo} #${item.number}`,
-            );
-          }
+        if (!reviewerOutput?.trim()) {
+          summaryBackfillProcessed.add(key);
+          kvDirty = true;
+          continue;
+        }
+        let prBody = "";
+        let githubState: GithubSession | null = null;
+        try {
+          githubState = await createGithub(deps.lifecycle.signal);
+          const pull = await githubState.api.getRaw(`/repos/${item.repo}/pulls/${item.number}`);
+          if (typeof pull?.body === "string") prBody = pull.body;
+        } catch (error) {
+          deps.logger?.warn?.(`[dispatch] Owner summary backfill PR body skipped: ${item.repo} #${item.number} reason=${errorMessage(error, "githubError")}`);
+        } finally {
+          if (githubState) try { await persistGithub(githubState); } catch {}
         }
 
-        legacyBackfillProcessed.delete(key);
-        legacyBackfillProcessed.add(key);
+        let parsed = parseOwnerSummary(reviewerOutput, item.headSha);
+        if (!parsed || !parsed.rejectReplyEn) {
+          try {
+            const generated = await runHiddenModelPrompt(
+              "Repo Pulse owner summary",
+              buildOwnerSummaryBackfillPrompt({ repo: item.repo, number: item.number, author: item.author, title: item.title, body: prBody, reviewerOutput }),
+              "ownerSummaryFailed",
+              `${item.repo} #${item.number}`,
+            );
+            parsed = parseOwnerSummary(generated, item.headSha);
+          } catch {
+            parsed = undefined;
+          }
+        }
+        const latest = deps.items.get(item.id);
+        if (latest && !latest.closed && latest.status === "awaiting_decision" && latest.headSha === item.headSha) {
+          if (parsed && isQualityOwnerSummary(parsed) && parsed.rejectReplyEn) {
+            await put({ ...latest, ownerSummary: parsed });
+            updatedCount += 1;
+            deps.logger?.info?.(`[dispatch] Built owner summary via model backfill: ${item.repo} #${item.number}`);
+          } else if (latest.ownerSummary && (!isQualityOwnerSummary(latest.ownerSummary) || !latest.ownerSummary.rejectReplyEn)) {
+            const { ownerSummary: _stale, ...withoutSummary } = latest;
+            await put(withoutSummary);
+            updatedCount += 1;
+          }
+        }
+        summaryBackfillProcessed.delete(key);
+        summaryBackfillProcessed.add(key);
         kvDirty = true;
       }
-
       if (kvDirty) {
-        const entries = [...legacyBackfillProcessed];
-        const trimmed =
-          entries.length > LEGACY_OWNER_SUMMARY_BACKFILL_MAX
-            ? entries.slice(-LEGACY_OWNER_SUMMARY_BACKFILL_MAX)
-            : entries;
-        legacyBackfillProcessed = new Set(trimmed);
-        await deps.kv.set(LEGACY_OWNER_SUMMARY_BACKFILL_KEY, {
-          processedIds: trimmed,
-        });
+        const entries = [...summaryBackfillProcessed].slice(-OWNER_SUMMARY_BACKFILL_MAX);
+        summaryBackfillProcessed = new Set(entries);
+        await deps.kv.set(OWNER_SUMMARY_BACKFILL_KEY, { processedIds: entries });
       }
-
-      if (updatedCount > 0) {
-        publish();
-      }
-    })().finally(() => {
-      legacyBackfillPromise = null;
-    });
-
-    return legacyBackfillPromise;
+      if (updatedCount > 0) publish();
+    })().finally(() => { summaryBackfillPromise = null; });
+    return summaryBackfillPromise;
   }
 
   function stripDecisionPrefix(text: string): string {
@@ -1438,7 +1417,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   async function list() {
     await loadInstalled();
     await prThreadRunner.reconcile();
-    await backfillLegacyOwnerSummaries();
+    void backfillLegacyOwnerSummaries().catch(() => {});
     await refreshBudgetCache();
     return snapshot();
   }

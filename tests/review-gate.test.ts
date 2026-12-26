@@ -11,7 +11,8 @@ import {
   createReviewFindingId,
   describeProtectedPathsRisk,
   evaluateReviewGate,
-  parseLegacyOwnerSummary,
+  isHollowRecommendationReason,
+  isQualityOwnerSummary,
   parseOwnerSummary,
   parseStructuredReviewOutput,
   parseTranslatedRejectReply,
@@ -446,21 +447,20 @@ describe("owner summary, legacy backfill, reject translation, and protected-path
       "Thanks @Karatt! We prefer to keep this feature as a separate plugin.",
     );
 
-    // Drops Cyrillic rejectReplyEn
+    // Rejects Cyrillic or empty rejectReplyEn / empty rejectReasonRu (fail-closed quality gate)
     const withCyrillicReply = [
       "```owner-summary",
       JSON.stringify({
-        whatChangesRu: "Добавляет кнопку.",
-        whyAskRu: "Нужно ваше решение.",
+        whatChangesRu: "Добавляет отдельную кнопку в боковую панель.",
+        whyAskRu: "Кнопка может дублировать встроенное действие редактора.",
         recommendation: "reject",
-        recommendationReasonRu: "Не подходит плагину.",
+        recommendationReasonRu:
+          "Эта функция уже есть в отдельном плагине и не относится к папкам.",
         rejectReplyEn: "Спасибо, но мы отклоняем это предложение.",
       }),
       "```",
     ].join("\n");
-    const parsedCyr = parseOwnerSummary(withCyrillicReply, "sha_cyr");
-    expect(parsedCyr).toBeDefined();
-    expect(parsedCyr?.rejectReplyEn).toBeUndefined();
+    expect(parseOwnerSummary(withCyrillicReply, "sha_cyr")).toBeUndefined();
 
     // Malformed / missing -> undefined
     expect(parseOwnerSummary("no fenced block here", "sha_1")).toBeUndefined();
@@ -476,42 +476,82 @@ describe("owner summary, legacy backfill, reject translation, and protected-path
     expect(parseOwnerSummary(undefined, "sha_1")).toBeUndefined();
   });
 
-  it("extracts clean Russian summary from legacy PR #52 thread output with zero forbidden jargon", () => {
-    const legacyPr52Output = [
-      "Рекомендую **оставить переименование отдельным плагином** и не объединять PR #52 автоматически.",
-      "",
-      "- PR добавляет встроенное переименование разделов и групп прямо в плагин «Проекты и разделы».",
-      "- Для этого уже существует отдельный плагин, поэтому дублирование усложнит поддержку и ревью будущих коммитов.",
-      "- Проверку кода остановил до вашего решения. Комментариев на GitHub не оставлял.",
-      "",
-      "**Нужно ваше решение:** добавлять ли встроенное переименование в «Проекты и разделы» или оставить его отдельным плагином?",
-      "",
-      "REPO_PULSE_VERDICT: needs_owner",
-    ].join("\n");
+  it("rejects hollow, PR-number-only, or 'do not accept automatically' summaries in parseOwnerSummary and isQualityOwnerSummary", () => {
+    const mkBlock = (overrides: Record<string, unknown>) =>
+      "```owner-summary\n" +
+      JSON.stringify({
+        whatChangesRu: "Убирает кнопку «Новый чат в окне» из бокового списка.",
+        whyAskRu:
+          "В режиме «Чаты» пропадёт открытие диалога не покидая текущий разговор.",
+        recommendation: "reject",
+        recommendationReasonRu:
+          "В режиме «Чаты» пропадёт возможность открыть диалог из списка, не покидая текущий разговор; можно оставить кнопку только в режиме «Чаты».",
+        rejectReasonRu:
+          "В режиме «Чаты» пропадёт возможность открыть диалог из списка. Готовы принять, если кнопка останется в режиме «Чаты».",
+        rejectReplyEn:
+          "Thanks @Karatt! In Chats view this removes opening a dialog without leaving the current thread. Would you consider keeping the button only in Chats mode?",
+        ...overrides,
+      }) +
+      "\n```";
 
-    const parsed = parseLegacyOwnerSummary(legacyPr52Output, "sha_52_legacy");
-    expect(parsed).toBeDefined();
-    expect(parsed?.forSha).toBe("sha_52_legacy");
-    expect(parsed?.recommendation).toBe("reject");
-    expect(parsed?.rejectReplyEn).toBeUndefined();
-    expect(parsed?.whatChangesRu).toContain("переименование");
-    expect(parsed?.whyAskRu).toContain("переименование");
-    expect(parsed?.recommendationReasonRu).toContain("отдельным плагином");
-    expect(parsed?.rejectReasonRu).toBeTruthy();
+    expect(parseOwnerSummary(mkBlock({}), "sha_ok")).toBeDefined();
 
-    for (const field of [
-      parsed?.whatChangesRu,
-      parsed?.whyAskRu,
-      parsed?.recommendationReasonRu,
-      parsed?.rejectReasonRu,
+    // Hollow / PR number / "не принимать автоматически" must be rejected as not ready
+    for (const badReason of [
+      "",
+      "   ",
+      "#53",
+      "Предложение № 53",
+      "Рекомендую не принимать предложение № 53 автоматически.",
+      "Не принимать автоматически.",
+      "Do not merge PR #53 automatically.",
+      "Отклонить.",
     ]) {
-      expect(field ?? "").not.toMatch(FORBIDDEN_RU_RE);
+      expect(
+        parseOwnerSummary(
+          mkBlock({ recommendationReasonRu: badReason }),
+          "sha_bad",
+        ),
+      ).toBeUndefined();
+      expect(isHollowRecommendationReason(badReason)).toBe(true);
     }
 
-    // Non-matching or empty output -> undefined
-    expect(parseLegacyOwnerSummary("Just a random log line", "sha_x")).toBeUndefined();
-    expect(parseLegacyOwnerSummary("", "sha_x")).toBeUndefined();
-    expect(parseLegacyOwnerSummary(null, "sha_x")).toBeUndefined();
+    // Empty or hollow rejectReasonRu / rejectReplyEn also fail quality gate
+    expect(
+      parseOwnerSummary(mkBlock({ rejectReasonRu: "" }), "sha_empty_ru"),
+    ).toBeUndefined();
+    expect(
+      parseOwnerSummary(mkBlock({ rejectReplyEn: "" }), "sha_empty_en"),
+    ).toBeUndefined();
+    expect(
+      parseOwnerSummary(
+        mkBlock({
+          rejectReasonRu:
+            "Рекомендую не принимать предложение № 53 автоматически.",
+        }),
+        "sha_bad_rej",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseOwnerSummary(
+        mkBlock({
+          rejectReplyEn: "Do not accept PR #53 automatically.",
+        }),
+        "sha_bad_en",
+      ),
+    ).toBeUndefined();
+
+    // Stored hollow summary fails isQualityOwnerSummary directly
+    expect(
+      isQualityOwnerSummary({
+        forSha: "sha_53",
+        whatChangesRu: "Убирает кнопку.",
+        whyAskRu: "Нужно решить, стоит ли убирать.",
+        recommendation: "reject",
+        recommendationReasonRu:
+          "Рекомендую не принимать предложение № 53 автоматически.",
+      }),
+    ).toBe(false);
   });
 
   it("validates translated English reject replies fail-closed and redacts sensitive tokens", () => {
@@ -573,42 +613,6 @@ describe("owner summary, legacy backfill, reject translation, and protected-path
     expect(enDesc).toContain("automated checks and plugin publishing");
     expect(enDesc).toContain("plugin dependencies and startup commands");
     expect(enDesc).toContain("access keys and environment settings");
-  });
-
-  it("extracts exact verbatim live PR #52 thread output cleanly with zero forbidden jargon", () => {
-    const exactPr52Output = [
-      "Рекомендую **оставить переименование отдельным плагином** и не объединять [PR #52](https://github.com/VKirill/bb-plugin-project-folders/pull/52) автоматически.",
-      "",
-      "- [Retitle](https://github.com/chug2k/bb-plugin-retitle) **уже называет чаты по переписке** после первого ответа.",
-      "- BB **уже позволяет обновлять название** через меню чата.",
-      "- Предложение добавляет **отмену переименования и выбор модели**, но не связано с организацией папок.",
-      "",
-      "**Нужно ваше решение:** стоит ли встраивать эту функцию в Projects & Sections?",
-      "",
-      "Проверку кода остановил на этапе оценки необходимости. Комментариев на GitHub не оставлял.",
-      "",
-      "REPO_PULSE_VERDICT: needs_owner",
-    ].join("\n");
-
-    const parsed = parseLegacyOwnerSummary(
-      exactPr52Output,
-      "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
-    );
-    expect(parsed).toBeDefined();
-    expect(parsed?.recommendation).toBe("reject");
-    expect(parsed?.whatChangesRu).toContain("отмену переименования");
-    expect(parsed?.whyAskRu).toContain("Projects & Sections");
-    expect(parsed?.recommendationReasonRu).toContain("Retitle");
-    expect(parsed?.rejectReasonRu).toContain("Retitle");
-    expect(parsed?.rejectReplyEn).toBeUndefined();
-    for (const field of [
-      parsed?.whatChangesRu,
-      parsed?.whyAskRu,
-      parsed?.recommendationReasonRu,
-      parsed?.rejectReasonRu,
-    ]) {
-      expect(field ?? "").not.toMatch(FORBIDDEN_RU_RE);
-    }
   });
 });
 

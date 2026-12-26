@@ -138,8 +138,6 @@ export function registerDispatchHandlers({
         await queue.run(async () => {
           const config = getConfig();
           if (signal.aborted || !config.projectId) return;
-          await dispatchService.backfillLegacyOwnerSummaries();
-          if (signal.aborted) return;
           if (
             config.schedule.mode !== "off" &&
             startupDue(getMeta().lastCheck, Date.now())
@@ -152,6 +150,9 @@ export function registerDispatchHandlers({
             await dispatchService.resumeRoundLimitParkedPrs();
           }
         });
+        if (!signal.aborted && getConfig().projectId) {
+          void dispatchService.backfillLegacyOwnerSummaries().catch(() => {});
+        }
       } catch (error) {
         if (!signal.aborted) throw error;
       }

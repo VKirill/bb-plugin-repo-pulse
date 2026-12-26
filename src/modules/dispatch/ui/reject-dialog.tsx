@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Item } from "../../activity/index";
+import { isQualityOwnerSummary } from "../../review/index";
 import type { Locale, en } from "../../../shared/i18n";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,25 +39,26 @@ export function RejectDialog({
   const [initialReason, setInitialReason] = useState("");
   const [localError, setLocalError] = useState("");
 
+  const readySummary = isQualityOwnerSummary(item?.ownerSummary)
+    ? item!.ownerSummary!
+    : undefined;
+
   useEffect(() => {
     if (!item) return;
-    const prefilled =
-      locale === "ru"
-        ? item.ownerSummary?.rejectReasonRu ||
-          item.ownerSummary?.recommendationReasonRu ||
-          t.rejectDefaultReason
-        : item.ownerSummary?.rejectReplyEn ||
-          item.ownerSummary?.recommendationReasonEn ||
-          t.rejectDefaultReason;
+    const prefilled = readySummary
+      ? locale === "ru"
+        ? readySummary.rejectReasonRu || readySummary.recommendationReasonRu
+        : readySummary.rejectReplyEn || readySummary.recommendationReasonEn || ""
+      : "";
     setReason(prefilled);
     setInitialReason(prefilled);
     setLocalError("");
-  }, [item?.id, locale, t.rejectDefaultReason]);
+  }, [item?.id, locale, readySummary]);
 
   const trimmedReason = reason.trim();
   const edited = trimmedReason !== initialReason.trim();
   const needsTranslation =
-    locale === "ru" && (edited || !item?.ownerSummary?.rejectReplyEn);
+    locale === "ru" && (edited || !readySummary?.rejectReplyEn);
   const displayError = error || localError;
 
   function handleConfirm() {
@@ -89,6 +91,7 @@ export function RejectDialog({
           <Textarea
             id="rp-reject-reason"
             rows={4}
+            placeholder={t.rejectReasonPlaceholder}
             value={reason}
             onChange={(event) => {
               setReason(event.target.value);

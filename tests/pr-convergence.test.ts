@@ -2249,11 +2249,11 @@ describe("owner simple home screen decisions & legacy backfill", () => {
     expect(stillOpen.closed).toBe(false);
   });
 
-  it("backfills legacy PR #52 ownerSummary once with 0 model calls and does not re-read on subsequent list() calls", async () => {
+  it("builds missing or hollow PR ownerSummary once via one short hidden model call (using reviewer output + PR body) and clears bad summaries on failure", async () => {
     original = globalThis.fetch;
-    const f = fixture({ author: "Karatt", headSha: "sha_legacy_52" });
+    const f = fixture({ author: "Karatt", headSha: "sha_legacy_53" });
     installFetch(f);
-    const { h, outputs } = await setupHost({
+    const { h, outputs, statuses } = await setupHost({
       activePlugin: true,
       takeover: false,
     });
@@ -2265,49 +2265,175 @@ describe("owner simple home screen decisions & legacy backfill", () => {
       kind: "pr",
       number: 7,
       author: "Karatt",
-      title: "Add renaming to project folders",
+      title: "Remove the sidebar button for a new chat in a dialog",
       url: "https://github.com/owner/repo/pull/7",
       updated: "2026-12-26T00:00:00Z",
-      fingerprint: "fp_legacy_52",
+      fingerprint: "fp_legacy_53",
       status: "awaiting_decision",
       closed: false,
-      headSha: "sha_legacy_52",
-      threadId: "thr_legacy_52",
+      headSha: "sha_legacy_53",
+      threadId: "thr_legacy_53",
+      ownerSummary: {
+        forSha: "sha_legacy_53",
+        whatChangesRu: "Убирает кнопку «Новый чат в окне».",
+        whyAskRu: "Нужно решить, стоит ли добавлять эту возможность.",
+        recommendation: "reject",
+        recommendationReasonRu:
+          "Рекомендую не принимать предложение № 53 автоматически.",
+      },
     };
     outputs.set(
-      "thr_legacy_52",
-      [
-        "Рекомендую **оставить переименование отдельным плагином** и не объединять PR #52 автоматически.",
-        "- PR добавляет встроенное переименование разделов и групп.",
-        "**Нужно ваше решение:** добавлять ли эту функцию в основной плагин?",
-        "REPO_PULSE_VERDICT: needs_owner",
-      ].join("\n"),
+      "thr_legacy_53",
+      "В режиме «Чаты» исчезнет возможность открыть диалог из списка, не покидая текущий разговор. В режиме «Дерево» она сохранится. REPO_PULSE_VERDICT: needs_owner",
     );
 
     await h.bb.storage.kv.set("item:" + legacyItem.id, legacyItem);
     const reloaded = await h.harness.lifecycle.reload(plugin);
     host = reloaded;
-
-    let outputReadCount = 0;
-    reloaded.harness.sdk.stub("threads.output", async ({ threadId }: any) => {
-      outputReadCount += 1;
-      return { output: outputs.get(threadId) ?? "" } as any;
+    reloaded.harness.sdk.stub("threads.archive", async () => ({}) as any);
+    reloaded.harness.sdk.stub("threads.wait", async ({ threadId }: any) => {
+      statuses.set(threadId, "idle");
+      outputs.set(
+        threadId,
+        "```owner-summary\n" +
+          JSON.stringify({
+            whatChangesRu:
+              "Убирает из бокового списка кнопку «Новый чат в окне».",
+            whatChangesEn:
+              "Removes the 'New chat in a dialog' button from the sidebar.",
+            whyAskRu:
+              "Нужно выбрать: убрать кнопку полностью или оставить её только в режиме «Чаты», где она нужна для открытия диалога не покидая текущий разговор.",
+            recommendation: "reject",
+            recommendationReasonRu:
+              "В режиме «Чаты» пропадёт возможность открыть диалог из списка, не покидая текущий разговор; разумный вариант — оставить кнопку только в режиме «Чаты».",
+            rejectReasonRu:
+              "В режиме «Чаты» эта кнопка позволяет открыть диалог, не покидая текущий разговор. Готовы принять вариант, где кнопка скрывается только в режиме «Дерево».",
+            rejectReplyEn:
+              "Thank you @Karatt! In Chats view this button lets users open a dialog without leaving the current conversation, whereas Tree view already has another way. Would you consider keeping the button in Chats view and hiding it only in Tree view?",
+          }) +
+          "\n```",
+      );
+      return makeThreadResponse({ id: threadId, status: "idle" });
     });
 
-    const firstList = (await reloaded.harness.behavior.callRpc("list", null)) as any;
-    const backfilled = firstList.items.find((i: Item) => i.id === legacyItem.id);
+    await reloaded.harness.behavior.callRpc("list", null);
+    await vi.waitFor(async () => {
+      const updated = await pr(reloaded);
+      expect(updated.ownerSummary?.rejectReplyEn).toContain("Chats view");
+    });
+
+    const backfilled = await pr(reloaded);
     expect(backfilled.status).toBe("awaiting_decision");
-    expect(backfilled.ownerSummary).toBeDefined();
-    expect(backfilled.ownerSummary.recommendation).toBe("reject");
-    expect(backfilled.ownerSummary.whatChangesRu).toContain("переименование");
-    expect(outputReadCount).toBe(1);
-    expect(calls(reloaded, "threads.spawn")).toHaveLength(0);
+    expect(backfilled.decision).toBeUndefined();
+    expect(backfilled.ownerSummary?.whatChangesRu).toContain("Убирает");
+    expect(backfilled.ownerSummary?.recommendationReasonRu).toContain("Чаты");
+    expect(calls(reloaded, "threads.spawn")).toHaveLength(1);
+    expect(calls(reloaded, "threads.spawn")[0]).toMatchObject({
+      visibility: "hidden",
+      reasoningLevel: "low",
+    });
+    expect(String(calls(reloaded, "threads.spawn")[0].prompt)).toContain(
+      "В режиме «Чаты» исчезнет возможность",
+    );
     expect(f.postedComments ?? []).toHaveLength(0);
     expect(f.patchCalls ?? []).toHaveLength(0);
 
-    // Subsequent list() must NOT re-read thread output
+    // Subsequent list() must NOT spawn another model call
     await reloaded.harness.behavior.callRpc("list", null);
-    expect(outputReadCount).toBe(1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls(reloaded, "threads.spawn")).toHaveLength(1);
+
+    // When summary backfill fails or returns hollow text, item clears bad summary and Reject requires a reason
+    const badItem: Item = {
+      ...legacyItem,
+      headSha: "sha_fail_53",
+      ownerSummary: {
+        forSha: "sha_fail_53",
+        whatChangesRu: "Убирает кнопку.",
+        whyAskRu: "Нужно решить.",
+        recommendation: "reject",
+        recommendationReasonRu:
+          "Рекомендую не принимать предложение № 53 автоматически.",
+      },
+    };
+    await reloaded.bb.storage.kv.set("item:" + badItem.id, badItem);
+    const reloaded2 = await reloaded.harness.lifecycle.reload(plugin);
+    host = reloaded2;
+    reloaded2.harness.sdk.stub("threads.archive", async () => ({}) as any);
+    reloaded2.harness.sdk.stub("threads.wait", async ({ threadId }: any) => {
+      statuses.set(threadId, "failed");
+      return makeThreadResponse({ id: threadId, status: "failed" });
+    });
+    await reloaded2.harness.behavior.callRpc("list", null);
+    await vi.waitFor(async () => {
+      expect((await pr(reloaded2)).ownerSummary).toBeUndefined();
+    });
+    await expect(
+      reloaded2.harness.behavior.callRpc("decide", {
+        id: badItem.id,
+        decision: "reject",
+        note: "",
+      }),
+    ).rejects.toThrow("rejectReasonRequired");
+    expect(f.postedComments ?? []).toHaveLength(0);
+    expect(f.patchCalls ?? []).toHaveLength(0);
+
+    // Backfill must NOT overwrite a second card that was decided while the first card ran
+    const itemA: Item = {
+      ...badItem,
+      id: "owner/repo:pr:5",
+      number: 5,
+      headSha: "sha_race_a",
+      threadId: "thr_race_a",
+      updated: "2026-12-26T12:00:00Z",
+    };
+    const itemB: Item = {
+      ...badItem,
+      id: "owner/repo:pr:7",
+      number: 7,
+      headSha: "sha_race_b",
+      threadId: "thr_race_b",
+      updated: "2026-12-26T11:00:00Z",
+    };
+    outputs.set("thr_race_a", "Reviewer analysis A. REPO_PULSE_VERDICT: needs_owner");
+    outputs.set("thr_race_b", "Reviewer analysis B. REPO_PULSE_VERDICT: needs_owner");
+    await reloaded2.bb.storage.kv.set("item:" + itemA.id, itemA);
+    await reloaded2.bb.storage.kv.set("item:" + itemB.id, itemB);
+    const reloaded3 = await reloaded2.harness.lifecycle.reload(plugin);
+    host = reloaded3;
+    reloaded3.harness.sdk.stub("threads.archive", async () => ({}) as any);
+    let waited = 0;
+    reloaded3.harness.sdk.stub("threads.wait", async ({ threadId }: any) => {
+      waited += 1;
+      const callNum = waited;
+      statuses.set(threadId, "idle");
+      if (callNum === 1) {
+        // While itemA is being summarized, owner rejects itemB
+        await reloaded3.harness.behavior.callRpc("decide", {
+          id: itemB.id,
+          decision: "reject",
+          note: "Отклоняем: функция не подходит этому плагину.",
+        });
+        outputs.set(
+          threadId,
+          "```owner-summary\n{\"whatChangesRu\":\"Меняет кнопку в панели.\",\"whyAskRu\":\"Нужно выбрать, оставлять ли кнопку.\",\"recommendation\":\"reject\",\"recommendationReasonRu\":\"В режиме Чаты пропадёт быстрое открытие диалога.\"}\n```",
+        );
+      } else {
+        outputs.set(threadId, "Thanks @Karatt, closing this proposal for now.");
+      }
+      return makeThreadResponse({ id: threadId, status: "idle" });
+    });
+    await reloaded3.harness.behavior.callRpc("list", null);
+    await vi.waitFor(async () => {
+      const snap = (await reloaded3.harness.behavior.callRpc("list", null)) as any;
+      const b = snap.items.find((i: Item) => i.id === itemB.id);
+      const a = snap.items.find((i: Item) => i.id === itemA.id);
+      expect(b.status).toBe("rejected");
+      expect(b.closed).toBe(true);
+      expect(b.decision).toBe("reject");
+      // itemA backfill lacked rejectReplyEn -> cleared instead of saving incomplete summary
+      expect(a.ownerSummary).toBeUndefined();
+    });
   });
 
   it("rejects stale-card decide when headSha changed before protected merge or scope accept (V1)", async () => {

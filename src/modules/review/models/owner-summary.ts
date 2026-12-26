@@ -1,5 +1,4 @@
 import type { OwnerSummary } from "../../activity/index";
-import { stripCodeFences } from "./marker-parser";
 
 const CYRILLIC_RE = /\p{Script=Cyrillic}/u;
 const PROVIDER_FAILURE_RE = /^\s*⚠/m;
@@ -9,6 +8,11 @@ const MAX_TEXT_FIELD_LEN = 600;
 const MAX_REJECT_REPLY_EN_LEN = 1200;
 const MIN_TRANSLATED_REPLY_LEN = 10;
 const MAX_TRANSLATED_REPLY_LEN = 1500;
+
+const HOLLOW_AUTO_PHRASE_RE =
+  /(?:не\s+(?:принимать|объединять)[^.!?\n]*автоматически|do\s+not\s+(?:accept|merge)[^.!?\n]*automatically)/iu;
+const HOLLOW_BOILERPLATE_RE =
+  /(?:рекомендую|советую|не\s+принимать|не\s+объединять|отклонить|отклонять|принять|принимать|автоматически|предложени[еяю]|изменени[еяю]|это|данное|recommend|decline|reject|accept|merge|automatically|proposal|pull\s+request|\bPR\b|(?:№|#)\s*\d+)/giu;
 
 function redactPathToken(token: string): string {
   const trailing = /[.,:;!?]+$/.exec(token)?.[0] ?? "";
@@ -54,6 +58,69 @@ function cleanMultilineText(
     .trim();
   if (!cleaned) return undefined;
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trimEnd() : cleaned;
+}
+
+function sanitizeRussianProse(text: string): string {
+  return redactSensitiveText(text)
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\bPR\s*#\d+\b/gi, "это предложение")
+    .replace(/\bPR\b/gi, "предложение")
+    .replace(/\bCI\b/gi, "автоматические проверки")
+    .replace(/\bcheckout\b/gi, "локальная копия")
+    .replace(/(?<!\p{L})ревью\p{L}*/giu, "проверка")
+    .replace(/(?<!\p{L})блокер\p{L}*/giu, "препятствие")
+    .replace(/(?<!\p{L})коммит\p{L}*/giu, "изменение")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function substantiveLength(text: string): number {
+  return text
+    .replace(HOLLOW_BOILERPLATE_RE, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, "")
+    .trim().length;
+}
+
+export function isHollowRecommendationReason(
+  text: string | null | undefined,
+): boolean {
+  if (!text) return true;
+  const trimmed = text.trim();
+  if (trimmed.length < 15) return true;
+  if (HOLLOW_AUTO_PHRASE_RE.test(trimmed)) return true;
+  return substantiveLength(trimmed) < 12;
+}
+
+export function isQualityOwnerSummary(
+  summary: OwnerSummary | null | undefined,
+): summary is OwnerSummary {
+  if (!summary) return false;
+  if (
+    substantiveLength(summary.whatChangesRu) < 10 ||
+    substantiveLength(summary.whyAskRu) < 10
+  ) {
+    return false;
+  }
+  if (isHollowRecommendationReason(summary.recommendationReasonRu)) {
+    return false;
+  }
+  if (
+    summary.rejectReasonRu !== undefined &&
+    isHollowRecommendationReason(summary.rejectReasonRu)
+  ) {
+    return false;
+  }
+  if (
+    summary.rejectReplyEn !== undefined &&
+    (CYRILLIC_RE.test(summary.rejectReplyEn) ||
+      isHollowRecommendationReason(summary.rejectReplyEn))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function extractLastFencedBlock(
@@ -116,63 +183,43 @@ export function parseOwnerSummary(
   }
   const parsed = raw as Record<string, unknown>;
 
+  const ruField = (v: unknown) =>
+    typeof v === "string"
+      ? cleanTextField(sanitizeRussianProse(v), MAX_TEXT_FIELD_LEN)
+      : undefined;
   const recommendation =
     parsed.recommendation === "accept" || parsed.recommendation === "reject"
       ? parsed.recommendation
       : undefined;
-  const whatChangesRu = cleanTextField(
-    typeof parsed.whatChangesRu === "string"
-      ? sanitizeRussianProse(parsed.whatChangesRu)
-      : undefined,
-    MAX_TEXT_FIELD_LEN,
-  );
-  const whyAskRu = cleanTextField(
-    typeof parsed.whyAskRu === "string"
-      ? sanitizeRussianProse(parsed.whyAskRu)
-      : undefined,
-    MAX_TEXT_FIELD_LEN,
-  );
-  const recommendationReasonRu = cleanTextField(
-    typeof parsed.recommendationReasonRu === "string"
-      ? sanitizeRussianProse(parsed.recommendationReasonRu)
-      : undefined,
-    MAX_TEXT_FIELD_LEN,
-  );
+  const whatChangesRu = ruField(parsed.whatChangesRu);
+  const whyAskRu = ruField(parsed.whyAskRu);
+  const recommendationReasonRu = ruField(parsed.recommendationReasonRu);
 
-  if (
-    !recommendation ||
-    !whatChangesRu ||
-    !whyAskRu ||
-    !recommendationReasonRu
-  ) {
+  if (!recommendation || !whatChangesRu || !whyAskRu || !recommendationReasonRu) {
     return undefined;
   }
 
-  const whatChangesEn = cleanTextField(
-    parsed.whatChangesEn,
-    MAX_TEXT_FIELD_LEN,
-  );
+  const whatChangesEn = cleanTextField(parsed.whatChangesEn, MAX_TEXT_FIELD_LEN);
   const whyAskEn = cleanTextField(parsed.whyAskEn, MAX_TEXT_FIELD_LEN);
   const recommendationReasonEn = cleanTextField(
     parsed.recommendationReasonEn,
     MAX_TEXT_FIELD_LEN,
   );
-  const rejectReasonRu = cleanTextField(
-    typeof parsed.rejectReasonRu === "string"
-      ? sanitizeRussianProse(parsed.rejectReasonRu)
-      : undefined,
-    MAX_TEXT_FIELD_LEN,
-  );
-  const rawRejectReplyEn = cleanMultilineText(
-    parsed.rejectReplyEn,
-    MAX_REJECT_REPLY_EN_LEN,
-  );
-  const rejectReplyEn =
-    rawRejectReplyEn && !CYRILLIC_RE.test(rawRejectReplyEn)
-      ? rawRejectReplyEn
-      : undefined;
+  const rejectReasonRu = ruField(parsed.rejectReasonRu);
+  if (parsed.rejectReasonRu !== undefined && !rejectReasonRu) return undefined;
 
-  return {
+  const rejectReplyEn =
+    typeof parsed.rejectReplyEn === "string"
+      ? cleanMultilineText(parsed.rejectReplyEn, MAX_REJECT_REPLY_EN_LEN)
+      : undefined;
+  if (
+    parsed.rejectReplyEn !== undefined &&
+    (!rejectReplyEn || CYRILLIC_RE.test(rejectReplyEn))
+  ) {
+    return undefined;
+  }
+
+  const summary: OwnerSummary = {
     forSha: headSha,
     whatChangesRu,
     ...(whatChangesEn ? { whatChangesEn } : {}),
@@ -184,169 +231,8 @@ export function parseOwnerSummary(
     ...(rejectReasonRu ? { rejectReasonRu } : {}),
     ...(rejectReplyEn ? { rejectReplyEn } : {}),
   };
-}
 
-function sanitizeRussianProse(text: string): string {
-  return redactSensitiveText(text)
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\bPR\s*#\d+\b/gi, "это предложение")
-    .replace(/\bPR\b/gi, "предложение")
-    .replace(/\bCI\b/gi, "автоматические проверки")
-    .replace(/\bcheckout\b/gi, "локальная копия")
-    .replace(/(?<!\p{L})ревью\p{L}*/giu, "проверка")
-    .replace(/(?<!\p{L})блокер\p{L}*/giu, "препятствие")
-    .replace(/(?<!\p{L})коммит\p{L}*/giu, "изменение")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function capitalizeFirst(text: string): string {
-  if (!text) return text;
-  return text[0].toUpperCase() + text.slice(1);
-}
-
-function ensureTerminalPunctuation(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return "";
-  return /[.!?…]$/.test(trimmed) ? trimmed : `${trimmed}.`;
-}
-
-const LEGACY_REJECT_RE =
-  /рекомендую[^.\n]*(?:отклон|не\s+объединя|не\s+принима|не\s+встраива|оставить[^.\n]*отдельн)/iu;
-const LEGACY_ACCEPT_RE =
-  /рекомендую[^.\n]*(?:приня|встро|объедини|добав)/iu;
-const LEGACY_BOILERPLATE_RE =
-  /^(?:REPO_PULSE_(?:VERDICT|RESULT):|Проверку\s+кода\s+остановил|Комментариев\s+на\s+GitHub\s+не\s+оставлял)/iu;
-const LEGACY_INLINE_BOILERPLATE_RE =
-  /(?:Проверку\s+кода\s+остановил[^.\n]*\.?|Комментариев\s+на\s+GitHub\s+не\s+оставлял[^.\n]*\.?)/giu;
-const LEGACY_WHY_ASK_RE = /^Нужно\s+ваше\s+решение\s*:\s*(.+)$/iu;
-const LEGACY_WHAT_CHANGES_BULLET_RE =
-  /^(?:Предложение\s+добавляет|Предлагает|Добавляет|Изменяет|Меняет)(?!\p{L})/iu;
-const LEGACY_RECOMMEND_PREFIX_RE = /^рекомендую(?!\p{L})/iu;
-
-function cleanRecommendationLine(line: string): string {
-  return line
-    .replace(/\s+и\s+не\s+объединять[^.\n]*автоматически/iu, "")
-    .replace(/\s+и\s+не\s+объединять\s+это\s+предложение/iu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-export function parseLegacyOwnerSummary(
-  text: string | null | undefined,
-  headSha: string,
-): OwnerSummary | undefined {
-  if (!text) return undefined;
-
-  const structured = parseOwnerSummary(text, headSha);
-  if (structured) return structured;
-
-  const stripped = stripCodeFences(text);
-  const rawLines = stripped
-    .split(/\r?\n/)
-    .map((line) => line.replace(LEGACY_INLINE_BOILERPLATE_RE, "").trim())
-    .filter((line) => line.length > 0 && !LEGACY_BOILERPLATE_RE.test(line));
-
-  if (rawLines.length === 0) return undefined;
-
-  const cleanedLines = rawLines.map((line) => {
-    const bulletMatch = /^[-*•]\s+(.+)$/.exec(line);
-    if (bulletMatch) {
-      return { isBullet: true, text: sanitizeRussianProse(bulletMatch[1]) };
-    }
-    return { isBullet: false, text: sanitizeRussianProse(line) };
-  });
-
-  const nonEmptyLines = cleanedLines.filter((entry) => entry.text.length > 0);
-  if (nonEmptyLines.length === 0) return undefined;
-
-  const fullCleaned = nonEmptyLines.map((entry) => entry.text).join("\n");
-  const recommendation: OwnerSummary["recommendation"] | undefined =
-    LEGACY_REJECT_RE.test(fullCleaned)
-      ? "reject"
-      : LEGACY_ACCEPT_RE.test(fullCleaned)
-        ? "accept"
-        : undefined;
-
-  if (!recommendation) return undefined;
-
-  let whyAskRu: string | undefined;
-  const bullets: string[] = [];
-  const proseLines: string[] = [];
-
-  for (const entry of nonEmptyLines) {
-    const whyMatch = LEGACY_WHY_ASK_RE.exec(entry.text);
-    if (whyMatch) {
-      whyAskRu = cleanTextField(
-        capitalizeFirst(whyMatch[1].trim()),
-        MAX_TEXT_FIELD_LEN,
-      );
-      continue;
-    }
-    if (entry.isBullet) {
-      bullets.push(entry.text);
-    } else {
-      proseLines.push(entry.text);
-    }
-  }
-
-  let whatChangesIndex = bullets.findIndex((line) =>
-    LEGACY_WHAT_CHANGES_BULLET_RE.test(line),
-  );
-  let whatChangesRu: string | undefined;
-
-  if (whatChangesIndex >= 0) {
-    whatChangesRu = cleanTextField(
-      bullets[whatChangesIndex],
-      MAX_TEXT_FIELD_LEN,
-    );
-  } else {
-    const fallbackProse = proseLines.find(
-      (line) => !LEGACY_RECOMMEND_PREFIX_RE.test(line),
-    );
-    if (fallbackProse) {
-      whatChangesRu = cleanTextField(fallbackProse, MAX_TEXT_FIELD_LEN);
-    }
-  }
-
-  if (!whatChangesRu) return undefined;
-
-  const remainingBullets = bullets.filter((_, idx) => idx !== whatChangesIndex);
-  const recLine = proseLines.find((line) =>
-    LEGACY_RECOMMEND_PREFIX_RE.test(line),
-  );
-  const cleanedRecLine = recLine
-    ? ensureTerminalPunctuation(cleanRecommendationLine(recLine))
-    : "";
-
-  const reasonParts = [
-    ...(cleanedRecLine ? [cleanedRecLine] : []),
-    ...remainingBullets.map(ensureTerminalPunctuation),
-  ].filter(Boolean);
-
-  const recommendationReasonRu = cleanTextField(
-    reasonParts.join(" "),
-    MAX_TEXT_FIELD_LEN,
-  );
-  if (!recommendationReasonRu) return undefined;
-
-  const finalWhyAskRu =
-    whyAskRu ??
-    "Нужно решить, стоит ли добавлять эту возможность в плагин.";
-
-  return {
-    forSha: headSha,
-    whatChangesRu,
-    whyAskRu: finalWhyAskRu,
-    recommendation,
-    recommendationReasonRu,
-    ...(recommendation === "reject"
-      ? { rejectReasonRu: recommendationReasonRu }
-      : {}),
-  };
+  return isQualityOwnerSummary(summary) ? summary : undefined;
 }
 
 function unwrapOuterCodeFence(text: string): string {
