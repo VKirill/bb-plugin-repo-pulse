@@ -1,4 +1,4 @@
-export { Github } from "./repositories/github-client";
+export { Github, GithubHttpError } from "./repositories/github-client";
 export { createItemRepository } from "./repositories/item-repository";
 export type {
   ActivityKvStorage,
@@ -15,3 +15,9 @@ export type {
   PollService,
   PollServiceDependencies,
 } from "./services/poll-service";
+export { createFastPollService } from "./services/fast-poll-service";
+export type {
+  FastPollResult,
+  FastPollService,
+  FastPollServiceDependencies,
+} from "./services/fast-poll-service";

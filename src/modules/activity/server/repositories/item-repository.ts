@@ -78,11 +78,11 @@ export function createItemRepository({ kv }: { kv: ActivityKvStorage }) {
   }
 
   async function getCache(key: string): Promise<CacheEntry | undefined> {
-    return kv.get<CacheEntry>("http:v3:" + sha256(key));
+    return kv.get<CacheEntry>("http:v4:" + sha256(key));
   }
 
   async function setCache(key: string, value: CacheEntry): Promise<void> {
-    await kv.set("http:v3:" + sha256(key), value);
+    await kv.set("http:v4:" + sha256(key), value);
   }
 
   async function loadAnonymousBudget(): Promise<AnonymousBudget> {

@@ -1,32 +1,42 @@
-import type { Item } from "../../activity/index";
+import { isPrConflicted, type Item } from "../../activity/index";
 import type { Config } from "../../settings/index";
 import {
   evaluatePrRisk,
-  hasTakeoverVetoReason,
-  maintainerTakeoverReason,
+  hasExternalProtectedPaths,
+  isOwnerAuthor,
   pendingTakeoverAction,
-  resumableTakeoverReason,
   reviewRoundLimitReached,
-  shouldFixMainFailure,
   shouldRereviewOwnerEscalation,
   shouldRunPostMergeRelease,
   shouldRunReview,
-  shouldSendFailureFeedback,
   type PendingTakeoverAction,
   type PrRiskEvaluation,
   type TakeoverReason,
 } from "./risk-policy";
+
+export type ScreeningReason = "draft" | "conflict" | "checks_failing";
 
 export type DecideNextPrActionInput = {
   item: Item;
   ignored: boolean;
   active: boolean;
   config: Config;
+  nowMs?: number;
 };
 
 export type PrNextAction =
-  | { kind: "skip" }
-  | { kind: "main_fix"; headSha: string }
+  | { kind: "skip"; reason?: string }
+  | {
+      kind: "screen_comment";
+      reason: ScreeningReason;
+      headSha: string;
+    }
+  | {
+      kind: "author_reminder";
+      headSha: string;
+      waitingSince: string;
+      hoursWaiting: number;
+    }
   | {
       kind: "pending_takeover";
       action: Exclude<PendingTakeoverAction, "wait">;
@@ -53,7 +63,6 @@ export type PrNextAction =
       rereviewPatch: Partial<Item>;
       takeoverRounds: number;
     }
-  | { kind: "failure_feedback"; headSha: string }
   | {
       kind: "review";
       headSha: string;
@@ -64,12 +73,10 @@ export type PrNextAction =
 
 export function isPrAutomationCandidate(item: Item): boolean {
   return (
-    (item.kind === "pr" &&
-      item.sourceRepo !== "get-bb/marketplace" &&
-      !item.isDraft &&
-      !["muted", "done", "rejected"].includes(item.status) &&
-      (!item.closed || (!!item.mergedAt && !!item.mergeCommitSha))) ||
-    (item.kind === "ci" && !item.closed)
+    item.kind === "pr" &&
+    item.sourceRepo !== "get-bb/marketplace" &&
+    !["muted", "done", "rejected"].includes(item.status) &&
+    (!item.closed || (!!item.mergedAt && !!item.mergeCommitSha))
   );
 }
 
@@ -80,58 +87,10 @@ export function decideNextPrAction(
   if (!config.prAutomation.enabled || ignored) return { kind: "skip" };
 
   if (item.kind === "ci") {
-    if (
-      shouldFixMainFailure(
-        {
-          kind: item.kind,
-          headSha: item.headSha,
-          lastFixSha: item.lastFixSha,
-          status: item.status,
-          closed: item.closed,
-          ignored,
-        },
-        config.prAutomation,
-      )
-    ) {
-      return { kind: "main_fix", headSha: item.headSha! };
-    }
-    return { kind: "skip" };
+    return { kind: "skip", reason: "mainFixRemoved" };
   }
 
   if (item.kind !== "pr") return { kind: "skip" };
-
-  if (
-    item.takeoverPending &&
-    !active &&
-    !item.closed &&
-    !ignored &&
-    !item.decision &&
-    item.status !== "awaiting_decision"
-  ) {
-    const action = pendingTakeoverAction(item);
-    if (action === "wait") return { kind: "skip" };
-    const liveRisk = evaluatePrRisk({
-      author: item.author,
-      owner: config.owner,
-      changedFiles: item.prFiles ?? [],
-      changedLines: item.prChangedLines ?? 0,
-      checksState: item.prChecksState ?? "pending",
-      checksAwaitingApproval: item.checksAwaitingApproval,
-      reviewVerdict: "approve_auto",
-      isDraft: item.isDraft,
-      isMarketplace: false,
-      policy: config.prAutomation,
-    });
-    const riskReasons = [
-      ...new Set([...(item.riskReasons ?? []), ...liveRisk.reasons]),
-    ];
-    return {
-      kind: "pending_takeover",
-      action,
-      headSha: item.headSha!,
-      riskReasons,
-    };
-  }
 
   const postMergeRelease = shouldRunPostMergeRelease(
     {
@@ -152,40 +111,101 @@ export function decideNextPrAction(
     };
   }
 
-  const failure = shouldSendFailureFeedback(
-    {
+  if (item.closed) return { kind: "skip" };
+
+  if (
+    item.takeoverPending &&
+    !active &&
+    !item.closed &&
+    !ignored &&
+    !item.decision &&
+    item.status !== "awaiting_decision" &&
+    !item.isDraft
+  ) {
+    const action = pendingTakeoverAction(item);
+    if (action === "wait") return { kind: "skip" };
+    const liveRisk = evaluatePrRisk({
+      author: item.author,
+      owner: config.owner,
+      changedFiles: item.prFiles ?? [],
+      changedLines: item.prChangedLines ?? 0,
+      checksState: item.prChecksState ?? "pending",
+      checksAwaitingApproval: item.checksAwaitingApproval,
+      reviewVerdict: "approve_auto",
+      isDraft: item.isDraft,
+      isMarketplace: false,
+      ownerApprovedMergeSha: item.ownerApprovedMergeSha,
       headSha: item.headSha,
-      lastFeedbackSha: item.lastFeedbackSha,
-      prChecksState: item.prChecksState,
-      closed: item.closed,
-      ignored,
-      active,
-      awaitingDecision: item.status === "awaiting_decision",
-    },
-    config.prAutomation,
-  );
-  const firstReview =
-    !failure &&
-    shouldRunReview(
-      {
-        headSha: item.headSha,
-        lastReviewedSha: item.lastReviewedSha,
-        prChecksState: item.prChecksState,
-        closed: item.closed,
-        ignored,
-        active,
-        awaitingDecision: item.status === "awaiting_decision",
-      },
-      config.prAutomation,
-    );
-  // A needs_owner verdict caused only by something Repo Pulse resolves
-  // itself (fork workflow runs awaiting approval) gets one re-review.
-  const rereview =
-    !failure &&
-    !firstReview &&
+      policy: config.prAutomation,
+    });
+    const riskReasons = [
+      ...new Set([...(item.riskReasons ?? []), ...liveRisk.reasons]),
+    ];
+    return {
+      kind: "pending_takeover",
+      action,
+      headSha: item.headSha!,
+      riskReasons,
+    };
+  }
+
+  if (active || item.decision || !item.headSha) return { kind: "skip" };
+
+  const headSha = item.headSha;
+  const isOwner = isOwnerAuthor(item.author, config.owner);
+  const externalProtected = hasExternalProtectedPaths(item, config);
+  const conflicted = isPrConflicted(item);
+  const takeoverAllowed =
+    config.prAutomation.maintainerTakeover &&
+    !externalProtected &&
+    !item.isDraft;
+  const takeoverRounds = item.takeoverRounds ?? 0;
+
+  const tryTakeover = (
+    reason: TakeoverReason,
+    fromFailure: boolean,
+    rereviewPatch: Partial<Item> = {},
+  ): PrNextAction => {
+    if (takeoverRounds >= config.prAutomation.maxTakeoverRounds) {
+      return {
+        kind: "park_takeover_round_limit",
+        headSha,
+        rereviewPatch,
+        takeoverRounds,
+      };
+    }
+    return {
+      kind: "maintainer_takeover",
+      headSha,
+      reason,
+      fromFailure,
+      rereviewPatch,
+      takeoverRounds,
+    };
+  };
+
+  const policyRisk = evaluatePrRisk({
+    author: item.author,
+    owner: config.owner,
+    changedFiles: item.prFiles ?? [],
+    changedLines: item.prChangedLines ?? 0,
+    checksState: item.prChecksState ?? "pending",
+    checksAwaitingApproval: item.checksAwaitingApproval,
+    reviewVerdict: "approve_auto",
+    isDraft: item.isDraft,
+    isMarketplace: false,
+    ownerApprovedMergeSha: item.ownerApprovedMergeSha,
+    headSha,
+    policy: config.prAutomation,
+  });
+
+  // Self-resolved escalation re-review (e.g. fork workflow runs awaiting approval).
+  if (
+    !item.isDraft &&
+    !conflicted &&
     shouldRereviewOwnerEscalation(
       {
-        headSha: item.headSha,
+        headSha,
         lastReviewedSha: item.lastReviewedSha,
         escalationRereviewSha: item.escalationRereviewSha,
         reviewVerdict: item.reviewVerdict,
@@ -198,108 +218,178 @@ export function decideNextPrAction(
         active,
       },
       config.prAutomation,
-    );
-  const review = firstReview || rereview;
-  const rereviewPatch: Partial<Item> = rereview
-    ? { escalationRereviewSha: item.headSha! }
-    : {};
-  const policyRisk = evaluatePrRisk({
-    author: item.author,
-    owner: config.owner,
-    changedFiles: item.prFiles ?? [],
-    changedLines: item.prChangedLines ?? 0,
-    checksState: item.prChecksState ?? "pending",
-    checksAwaitingApproval: item.checksAwaitingApproval,
-    reviewVerdict: "approve_auto",
-    isDraft: item.isDraft,
-    isMarketplace: false,
-    policy: config.prAutomation,
-  });
-  const resumeReasons = [
-    ...new Set([
-      ...policyRisk.reasons,
-      ...(item.riskReasons ?? []).filter(
-        (reason) =>
-          reason === "takeoverBlocked" || reason === "headShaChanged",
-      ),
-    ]),
-  ];
-  const resume =
-    failure || review
-      ? undefined
-      : resumableTakeoverReason(
-          {
-            headSha: item.headSha,
-            lastReviewedSha: item.lastReviewedSha,
-            lastTakeoverSha: item.lastTakeoverSha,
-            reviewVerdict: item.reviewVerdict,
-            riskReasons: resumeReasons,
-            status: item.status,
-            decision: item.decision,
-            closed: item.closed,
-            ignored,
-            active,
-          },
-          config.prAutomation,
-        );
-  if (!failure && !review && !resume) return { kind: "skip" };
-
-  const takeover = hasTakeoverVetoReason(policyRisk.reasons)
-    ? undefined
-    : (resume ??
-      maintainerTakeoverReason(
-        {
-          riskReasons: policyRisk.reasons,
-          reviewRounds: item.reviewRounds,
-          checksFailing: failure,
-        },
-        config.prAutomation,
-      ));
-
-  if (
-    !takeover &&
-    review &&
-    reviewRoundLimitReached(item.reviewRounds, config.prAutomation)
+    )
   ) {
     return {
-      kind: "park_review_round_limit",
-      headSha: item.headSha,
-      rereviewPatch,
+      kind: "review",
+      headSha,
+      rereview: true,
+      rereviewPatch: { escalationRereviewSha: headSha },
+      riskHint: policyRisk,
     };
   }
 
-  if (takeover) {
-    const takeoverRounds = item.takeoverRounds ?? 0;
-    if (takeoverRounds >= config.prAutomation.maxTakeoverRounds) {
+  if (item.status === "awaiting_decision") return { kind: "skip" };
+
+  // Step 1 — Non-LLM Screening (0 LLM calls).
+  if (item.isDraft) {
+    if (item.lastFeedbackSha !== headSha) {
+      return { kind: "screen_comment", reason: "draft", headSha };
+    }
+    return { kind: "skip", reason: "draft" };
+  }
+
+  const failingChecks = item.prChecksState === "failing";
+  if (failingChecks && item.checksAwaitingApproval) {
+    // Never blame a fork author when checks are waiting for maintainer approval.
+    return { kind: "skip", reason: "checksAwaitingApproval" };
+  }
+
+  if (conflicted) {
+    if (item.lastFeedbackSha !== headSha) {
+      return { kind: "screen_comment", reason: "conflict", headSha };
+    }
+    if (item.status !== "waiting") {
+      return { kind: "skip", reason: "conflict" };
+    }
+  } else if (failingChecks) {
+    if (isOwner && takeoverAllowed) {
+      if (
+        item.lastTakeoverSha === headSha ||
+        (item.riskReasons ?? []).includes("takeoverBlocked")
+      ) {
+        return { kind: "skip", reason: "alreadyTakenOver" };
+      }
+      return tryTakeover("checksFailing", true);
+    }
+    if (item.lastFeedbackSha !== headSha) {
+      if (config.prAutomation.autoFeedbackOnFailure) {
+        return { kind: "screen_comment", reason: "checks_failing", headSha };
+      }
+      return { kind: "skip", reason: "checksFailing" };
+    }
+    if (item.status !== "waiting") {
+      return { kind: "skip", reason: "checksFailing" };
+    }
+  }
+
+  // Step 2–3 — Model Review (every new commit + green checks).
+  if (
+    !conflicted &&
+    !failingChecks &&
+    shouldRunReview(
+      {
+        headSha,
+        lastReviewedSha: item.lastReviewedSha,
+        prChecksState: item.prChecksState,
+        closed: item.closed,
+        ignored,
+        active,
+        awaitingDecision: false,
+      },
+      config.prAutomation,
+    )
+  ) {
+    if (reviewRoundLimitReached(item.reviewRounds, config.prAutomation)) {
+      if (takeoverAllowed) {
+        return tryTakeover("reviewRoundLimit", false);
+      }
       return {
-        kind: "park_takeover_round_limit",
-        headSha: item.headSha!,
-        rereviewPatch,
-        takeoverRounds,
+        kind: "park_review_round_limit",
+        headSha,
+        rereviewPatch: {},
       };
     }
     return {
-      kind: "maintainer_takeover",
-      headSha: item.headSha!,
-      reason: takeover,
-      fromFailure: failure,
-      rereviewPatch,
-      takeoverRounds,
+      kind: "review",
+      headSha,
+      rereview: false,
+      rereviewPatch: {},
+      riskHint: policyRisk,
     };
   }
 
-  if (failure) {
-    return {
-      kind: "failure_feedback",
-      headSha: item.headSha!,
-    };
+  // Step 4 — Author-First Wait, 24h Reminder, and Gated Fixer Takeover.
+  const waitingAfterReview =
+    item.status === "waiting" &&
+    item.lastReviewedSha === headSha &&
+    item.reviewVerdict === "request_changes";
+  const waitingAfterScreening =
+    item.status === "waiting" &&
+    item.lastFeedbackSha === headSha &&
+    (conflicted || (failingChecks && !item.checksAwaitingApproval));
+
+  if (waitingAfterReview || waitingAfterScreening) {
+    if (
+      item.lastTakeoverSha === headSha ||
+      (item.riskReasons ?? []).includes("takeoverBlocked")
+    ) {
+      return { kind: "skip", reason: "alreadyTakenOver" };
+    }
+
+    if (isOwner) {
+      if (takeoverAllowed) {
+        return tryTakeover("ownerPr", failingChecks);
+      }
+      return { kind: "skip", reason: "waitingForAuthor" };
+    }
+
+    if (externalProtected) {
+      return { kind: "skip", reason: "protectedPaths" };
+    }
+
+    const waitingAnchor = item.waitingSince ?? item.lastAuthorActivityAt;
+    const now = input.nowMs ?? Date.now();
+    const anchorMs = waitingAnchor ? Date.parse(waitingAnchor) : NaN;
+    const elapsedHours = Number.isFinite(anchorMs)
+      ? Math.max(0, (now - anchorMs) / 3_600_000)
+      : 0;
+
+    if (takeoverAllowed) {
+      const openFindings = (item.reviewFindings ?? []).filter(
+        (finding) => finding.status === "open",
+      );
+      let triggerReason: TakeoverReason | undefined;
+      if (item.authorRequestedTakeover === true) {
+        triggerReason = "authorRequested";
+      } else if (
+        reviewRoundLimitReached(item.reviewRounds, config.prAutomation)
+      ) {
+        triggerReason = "reviewRoundLimit";
+      } else if (
+        waitingAnchor &&
+        elapsedHours >= config.prAutomation.authorTakeoverHours
+      ) {
+        triggerReason = "authorTimeout";
+      } else if (
+        item.reviewVerdict === "request_changes" &&
+        openFindings.length === 1 &&
+        openFindings[0].source === "code" &&
+        (item.reviewRounds ?? 0) >= 2
+      ) {
+        triggerReason = "minorFix";
+      }
+
+      if (triggerReason) {
+        return tryTakeover(triggerReason, failingChecks);
+      }
+
+      if (
+        waitingAnchor &&
+        elapsedHours >= config.prAutomation.authorReminderHours &&
+        item.reminderSentForWaitingSince !== waitingAnchor
+      ) {
+        return {
+          kind: "author_reminder",
+          headSha,
+          waitingSince: waitingAnchor,
+          hoursWaiting: Math.floor(elapsedHours),
+        };
+      }
+    }
+
+    return { kind: "skip", reason: "waitingForAuthor" };
   }
 
-  return {
-    kind: "review",
-    headSha: item.headSha!,
-    rereview,
-    rereviewPatch,
-    riskHint: policyRisk,
-  };
+  return { kind: "skip" };
 }

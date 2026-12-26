@@ -9,6 +9,14 @@ export const runInput = z.object({
   dryRun: z.boolean().default(false),
   automatic: z.boolean().default(false),
 });
+export const modelBudgetSchema = z.object({
+  date: z.string(),
+  used: z.number(),
+  limit: z.number(),
+  effectiveLimit: z.number(),
+  paused: z.boolean(),
+});
+
 export const snapshotSchema = z.object({
   items: z.array(itemSchema),
   count: z.number(),
@@ -19,6 +27,7 @@ export const snapshotSchema = z.object({
   limits: rateLimitsSchema,
   nextCheck: z.string().nullable(),
   timeZone: z.string(),
+  modelBudget: modelBudgetSchema.optional(),
 });
 export const rpcContract = defineRpcContract({
   list: { input: z.null(), output: snapshotSchema },
@@ -79,5 +88,16 @@ export const rpcContract = defineRpcContract({
       status: z.enum(["new", "done", "muted", "waiting"]),
     }),
     output: z.boolean(),
+  },
+  approve_protected_merge: {
+    input: z.object({
+      id: z.string(),
+      headSha: z.string().min(1),
+    }),
+    output: itemSchema,
+  },
+  resume_daily_budget: {
+    input: z.null(),
+    output: modelBudgetSchema,
   },
 });

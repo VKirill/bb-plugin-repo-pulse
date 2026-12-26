@@ -5,6 +5,9 @@ import {
   type FakePluginHost,
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
+import type { Item } from "../src/modules/activity/index";
+import { GithubHttpError } from "../src/modules/activity/server/index";
+import { executeCodeSquashMerge } from "../src/modules/dispatch/server/services/github-actions-executor";
 import type { Section } from "../src/modules/placement/index";
 import { configSchema } from "../src/modules/settings/index";
 
@@ -44,9 +47,24 @@ type PrFixture = {
   commitState?: string;
   log?: string;
   state?: "open" | "closed";
+  draft?: boolean;
+  mergeable?: boolean | null;
+  mergeableState?: string;
   merged?: boolean;
   mergedAt?: string;
   mergeCommitSha?: string;
+  mergeStatus?: number;
+  mergeCalls?: Array<{ sha: string; merge_method: string }>;
+  reviews?: Array<{
+    id: number;
+    state: string;
+    user: { login: string; type: string };
+    submitted_at?: string;
+    html_url?: string;
+  }>;
+  dismissedReviews?: number[];
+  createdReviews?: Array<{ commit_id: string; event: string }>;
+  postedComments?: string[];
 };
 
 const passingChecks = (): CheckFixture[] => [
@@ -71,12 +89,66 @@ function installGithubFetch(fixture: PrFixture) {
       status,
       headers: { "x-ratelimit-remaining": "4990" },
     });
-  globalThis.fetch = async (input) => {
+  globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     const path = url.pathname;
-    requests.push(path + url.search);
+    const method = (init?.method ?? "GET").toUpperCase();
+    requests.push(`${method === "GET" ? "" : `${method} `}${path}${url.search}`);
     const user = { login: fixture.author, type: "User" };
     const htmlUrl = "https://github.com/owner/repo/pull/7";
+    if (method === "PUT" && path === "/repos/owner/repo/pulls/7/merge") {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      fixture.mergeCalls ??= [];
+      fixture.mergeCalls.push({
+        sha: String(parsed?.sha ?? ""),
+        merge_method: String(parsed?.merge_method ?? ""),
+      });
+      if (fixture.mergeStatus && fixture.mergeStatus !== 200) {
+        return json(
+          { message: "merge conflict or blocked" },
+          fixture.mergeStatus,
+        );
+      }
+      fixture.merged = true;
+      fixture.state = "closed";
+      const sha = fixture.mergeCommitSha ?? `merged_${parsed?.sha ?? fixture.headSha}`;
+      fixture.mergeCommitSha = sha;
+      fixture.mergedAt = fixture.mergedAt ?? "2026-10-16T12:00:00Z";
+      return json({
+        merged: true,
+        sha,
+        message: "Pull Request successfully merged",
+      });
+    }
+    if (method === "POST" && path === "/repos/owner/repo/pulls/7/reviews") {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      fixture.createdReviews ??= [];
+      fixture.createdReviews.push({
+        commit_id: String(parsed?.commit_id ?? ""),
+        event: String(parsed?.event ?? ""),
+      });
+      return json({ id: 800 + fixture.createdReviews.length });
+    }
+    const dismissMatch =
+      method === "PUT"
+        ? path.match(/^\/repos\/owner\/repo\/pulls\/7\/reviews\/(\d+)\/dismissals$/)
+        : null;
+    if (dismissMatch) {
+      fixture.dismissedReviews ??= [];
+      fixture.dismissedReviews.push(Number(dismissMatch[1]));
+      return json({ id: Number(dismissMatch[1]), state: "DISMISSED" });
+    }
+    if (method === "POST" && path === "/repos/owner/repo/issues/7/comments") {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      if (typeof parsed?.body === "string") {
+        fixture.postedComments ??= [];
+        fixture.postedComments.push(parsed.body);
+      }
+      return json({
+        id: 900 + (fixture.postedComments?.length ?? 1),
+        html_url: "https://github.com/owner/repo/pull/7#issuecomment-901",
+      });
+    }
     if (path === "/repos/owner/repo")
       return json({ default_branch: "main", archived: false });
     if (path === "/repos/owner/repo/issues")
@@ -112,7 +184,9 @@ function installGithubFetch(fixture: PrFixture) {
         id: 201,
         number: 7,
         state: fixture.state ?? "open",
-        draft: false,
+        draft: fixture.draft ?? false,
+        mergeable: fixture.mergeable ?? true,
+        mergeable_state: fixture.mergeableState ?? "clean",
         merged: fixture.merged ?? false,
         merged_at: fixture.mergedAt ?? null,
         merge_commit_sha: fixture.mergeCommitSha ?? null,
@@ -132,9 +206,10 @@ function installGithubFetch(fixture: PrFixture) {
     if (path === `/repos/owner/repo/commits/${fixture.headSha}/status`)
       return json({ state: fixture.commitState ?? "success" });
     if (path === "/repos/owner/repo/pulls/7/files") return json(fixture.files);
+    if (path === "/repos/owner/repo/pulls/7/reviews")
+      return json(fixture.reviews ?? []);
     if (
       path === "/repos/owner/repo/issues/7/comments" ||
-      path === "/repos/owner/repo/pulls/7/reviews" ||
       path === "/repos/owner/repo/pulls/7/comments" ||
       path === "/repos/owner/repo/check-runs/123/annotations"
     )
@@ -283,100 +358,89 @@ afterEach(() => {
 });
 
 describe("PR automation lifecycle", () => {
-  it("fetches bounded failing-check logs, sends feedback, and dedupes the same head SHA", async () => {
+  it("posts non-LLM screening comments for failing checks, drafts, and conflicts with 0 LLM spawns and dedupes per head SHA", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
-      const requests = installGithubFetch(
-        greenFixture({
-          headSha: "sha_fail_1",
-          checks: [
-            { name: "test (ubuntu)", status: "completed", conclusion: "success" },
-            {
-              name: "test (windows)",
-              status: "completed",
-              conclusion: "failure",
-              id: 123,
-              details_url:
-                "https://github.com/owner/repo/actions/runs/44/job/777",
-              completed_at: "2026-10-16T10:00:00Z",
-            },
-            { name: "test (macos)", status: "completed", conclusion: "success" },
-          ],
-          log: `install ok\nerror: windows assertion failed\n${"x".repeat(5000)}\nBearer abcdef1234567890`,
-        }),
-      );
+      const fixture = greenFixture({
+        headSha: "sha_fail_1",
+        author: "external-contributor",
+        checks: [
+          { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+          {
+            name: "test (windows)",
+            status: "completed",
+            conclusion: "failure",
+            id: 123,
+            details_url:
+              "https://github.com/owner/repo/actions/runs/44/job/777",
+            completed_at: "2026-10-16T10:00:00Z",
+          },
+          { name: "test (macos)", status: "completed", conclusion: "success" },
+        ],
+      });
+      installGithubFetch(fixture);
       h = await setupAutomationHost();
 
       await h.harness.behavior.callRpc("refresh", null);
-      expect(spawnInputs(h)).toHaveLength(1);
-      const prompt = JSON.stringify(spawnInputs(h)[0]);
-      expect(prompt).toContain("REPO PULSE — PR FAILURE FEEDBACK STAGE");
-      expect(prompt).toContain(MAINTAINER_CONTRACT_HEADER);
-      expect(prompt).not.toContain(STAGE_ONE_HEADER);
-      expect(prompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
-      expect(prompt).not.toContain(STAGE_TWO_HEADER);
-      expect(prompt).toContain("test (windows)");
-      expect(prompt).toContain("windows assertion failed");
-      expect(prompt).toContain("[redacted-token]");
-      expect(prompt).not.toContain("abcdef1234567890");
-      const promptText = spawnInputs(h)[0].prompt as string;
-      const longestExcerptRun = Math.max(
-        0,
-        ...(promptText.match(/x+/g) ?? []).map((run) => run.length),
-      );
-      expect(longestExcerptRun).toBeLessThan(4000);
-      expect(rpcInputs(h, "group_create")).toEqual([
-        {
-          projectId: "project",
-          folderId: "folder",
-          hostId: "host",
-          name: "PR",
-        },
-      ]);
-      expect(rpcInputs(h, "thread_place")).toContainEqual({
-        threadId: "thr_root",
-        projectId: "project",
-        folderId: "grp_pr",
-      });
-      expect(
-        requests.some((path) =>
-          path.startsWith("/repos/owner/repo/check-runs/123/annotations"),
-        ),
-      ).toBe(true);
-      expect(requests).toContain("/repos/owner/repo/actions/jobs/777/logs");
-      expect(await item(h)).toMatchObject({
-        status: "implementing",
+      expect(spawnInputs(h)).toHaveLength(0);
+      expect(sendInputs(h)).toHaveLength(0);
+      expect(fixture.postedComments).toHaveLength(1);
+      expect(fixture.postedComments![0]).toContain("sha_fai");
+      expect(fixture.postedComments![0]).toContain("test (windows)");
+      const afterFail = await item(h);
+      expect(afterFail).toMatchObject({
+        status: "waiting",
         headSha: "sha_fail_1",
-        prGroupId: "grp_pr",
-      });
-
-      await emitIdle(h, "Feedback posted\nREPO_PULSE_RESULT: feedback_sent");
-      expect(await item(h)).toMatchObject({
-        status: "waiting",
         lastFeedbackSha: "sha_fail_1",
       });
+      expect(afterFail.waitingSince).toBeTruthy();
 
-      const spawns = spawnInputs(h).length;
-      const sends = sendInputs(h).length;
+      // Deduplicated on subsequent refresh with same headSha.
       await h.harness.behavior.callRpc("refresh", null);
-      expect(spawnInputs(h)).toHaveLength(spawns);
-      expect(sendInputs(h)).toHaveLength(sends);
-      expect(await item(h)).toMatchObject({
-        status: "waiting",
-        lastFeedbackSha: "sha_fail_1",
-      });
+      expect(spawnInputs(h)).toHaveLength(0);
+      expect(fixture.postedComments).toHaveLength(1);
+
+      // Draft PR on a new head -> non-LLM draft screening comment, 0 spawns.
+      fixture.headSha = "sha_draft_2";
+      fixture.draft = true;
+      fixture.checks = passingChecks();
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(0);
+      expect(fixture.postedComments).toHaveLength(2);
+      expect(fixture.postedComments![1]).toContain("draft");
+
+      // Conflicted PR on a new head -> non-LLM conflict screening comment, 0 spawns.
+      fixture.headSha = "sha_conflict_3";
+      fixture.draft = false;
+      fixture.mergeable = false;
+      fixture.mergeableState = "dirty";
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(0);
+      expect(fixture.postedComments).toHaveLength(3);
+      expect(fixture.postedComments![2]).toContain("merge conflicts");
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
     }
   });
 
-  it("reviews a green low-risk PR and continues the same thread into green-lane merge", async () => {
+  it("reviews a green low-risk PR, squash-merges via code with 0 LLM merge calls, and starts post-merge release", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
-      installGithubFetch(greenFixture());
+      const fixture = greenFixture({
+        reviews: [
+          {
+            id: 55,
+            state: "CHANGES_REQUESTED",
+            user: { login: "owner", type: "User" },
+            submitted_at: "2026-10-15T10:00:00Z",
+            html_url: "https://github.com/owner/repo/pull/7#pullrequestreview-55",
+          },
+        ],
+      });
+      installGithubFetch(fixture);
       h = await setupAutomationHost();
       const infoSpy = vi.spyOn(h.bb.log, "info");
       const warnSpy = vi.spyOn(h.bb.log, "warn");
@@ -385,14 +449,14 @@ describe("PR automation lifecycle", () => {
       expect(spawnInputs(h)).toHaveLength(1);
       const reviewPrompt = String(spawnInputs(h)[0].prompt);
       expect(reviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+      expect(reviewPrompt).toContain("Follow the repo-pulse skill");
       expect(reviewPrompt).toContain("/aif-review");
       expect(reviewPrompt).toContain("/aif-security-checklist");
-      expect(reviewPrompt).toContain(MAINTAINER_CONTRACT_HEADER);
+      expect(reviewPrompt).not.toContain(MAINTAINER_CONTRACT_HEADER);
       expect(reviewPrompt).not.toContain(STAGE_ONE_HEADER);
       expect(reviewPrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
       expect(reviewPrompt).not.toContain(STAGE_TWO_HEADER);
-      expect(reviewPrompt).toContain(GATE_ORDERING_RULE);
-      expect(reviewPrompt).toContain("with nothing after the gate fence");
+      expect(reviewPrompt).toContain("immediately before any final aif-gate-result fence");
       const dispatchAfterReview = spyMessages(infoSpy).filter((message) =>
         message.includes("Phase dispatched"),
       );
@@ -411,42 +475,28 @@ describe("PR automation lifecycle", () => {
       });
 
       await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
+      // Deterministic code squash merge dismissed stale CHANGES_REQUESTED review and merged via GitHub API!
+      expect(fixture.dismissedReviews).toEqual([55]);
+      expect(fixture.mergeCalls).toEqual([
+        { sha: "sha_green_1", merge_method: "squash" },
+      ]);
+      // No green_lane_merge LLM prompt; immediately dispatched post_merge_release!
       expect(spawnInputs(h)).toHaveLength(1);
       expect(sendInputs(h)).toHaveLength(1);
-      const mergePrompt = String(sendInputs(h)[0].input[0].text);
-      expect(mergePrompt).toContain("REPO PULSE — GREEN-LANE MERGE STAGE");
-      expect(mergePrompt).toContain(
-        "test-bench https://github.com/owner/repo.git sha_green_1 --json",
-      );
-      expect(mergePrompt).toContain(
-        "First inspect gh pr view 7 --repo owner/repo --json isCrossRepository,headRepositoryOwner,headRepository,headRefName,headRefOid",
-      );
-      expect(mergePrompt).toContain(
-        "Pass the actual repository URL that holds the verified <final-head-sha>",
-      );
-      expect(mergePrompt).toContain("single-branch local mirror");
-      expect(mergePrompt).toContain(
-        "post author feedback_sent ONLY for PR code/build/test/bundle/startup failures",
-      );
-      expect(mergePrompt).toContain(
-        "infrastructure/transport/clone/checkout/Filename too long failures",
-      );
-      expect(mergePrompt).toContain(
-        "gh pr merge 7 --repo owner/repo --squash --auto --match-head-commit sha_green_1",
-      );
-      expect(mergePrompt).toContain(MAINTAINER_CONTRACT_HEADER);
-      expect(mergePrompt).not.toContain(STAGE_ONE_HEADER);
-      expect(mergePrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
-      expect(mergePrompt).not.toContain(STAGE_TWO_HEADER);
-      expect(mergePrompt).toContain(GATE_ORDERING_RULE);
+      const releasePrompt = String(sendInputs(h)[0].input[0].text);
+      expect(releasePrompt).toContain("POST-MERGE RELEASE STAGE");
+      expect(releasePrompt).not.toContain("GREEN-LANE MERGE STAGE");
+      expect(releasePrompt).toContain("merged_sha_green_1");
       expect(sendInputs(h)[0].threadId).toBe("thr_root");
 
-      await emitIdle(h, "Слито\nREPO_PULSE_RESULT: done");
+      await emitIdle(h, "Выпущено\nREPO_PULSE_RESULT: done");
       expect(await item(h)).toMatchObject({
         status: "done",
-        riskLane: "green_lane",
+        closed: true,
         reviewVerdict: "approve_auto",
         lastReviewedSha: "sha_green_1",
+        mergeCommitSha: "merged_sha_green_1",
+        releasedMergeSha: "merged_sha_green_1",
       });
       const logMessages = [
         ...spyMessages(infoSpy),
@@ -457,15 +507,15 @@ describe("PR automation lifecycle", () => {
           (message) =>
             message.startsWith("[dispatch] PR review finished:") &&
             message.includes("verdict=approve_auto") &&
-            message.includes("lane=green_lane") &&
+            message.includes("eligible=true") &&
             message.includes("hasGateBlock=false"),
         ),
       ).toBe(true);
       expect(
         logMessages.some(
           (message) =>
-            message.startsWith("[dispatch] Green-lane merge finished:") &&
-            message.includes("hasGateBlock=false"),
+            message.startsWith("[merge] Squash merged PR:") &&
+            message.includes("owner/repo #7"),
         ),
       ).toBe(true);
       expectLogsClean(logMessages, [
@@ -483,7 +533,8 @@ describe("PR automation lifecycle", () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
-      installGithubFetch(greenFixture());
+      const fixture = greenFixture();
+      installGithubFetch(fixture);
       h = await setupAutomationHost({
         prompt:
           "CUSTOM OWNER CONTRACT for {{repo}}: preserve this exact owner instruction.",
@@ -494,9 +545,10 @@ describe("PR automation lifecycle", () => {
       await h.harness.behavior.callRpc("refresh", null);
       expect(spawnInputs(h)).toHaveLength(1);
       const reviewPrompt = String(spawnInputs(h)[0].prompt);
-      expect(reviewPrompt).toContain(
-        "CUSTOM OWNER CONTRACT for owner/repo: preserve this exact owner instruction.",
-      );
+      // Automated review prompts are concise skill-backed prompts and do not embed config.prompt;
+      // custom owner instructions remain preserved in post-merge release / manual flows.
+      expect(reviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+      expect(reviewPrompt).toContain("Follow the repo-pulse skill");
       expect(reviewPrompt).not.toContain(STAGE_ONE_HEADER);
       expect(reviewPrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
       expect(reviewPrompt).not.toContain(STAGE_TWO_HEADER);
@@ -505,20 +557,23 @@ describe("PR automation lifecycle", () => {
         h,
         gateResultText("Ревью чистое\nREPO_PULSE_VERDICT: approve_auto"),
       );
+      expect(fixture.mergeCalls).toEqual([
+        { sha: "sha_green_1", merge_method: "squash" },
+      ]);
       expect(sendInputs(h)).toHaveLength(1);
-      const mergePrompt = String(sendInputs(h)[0].input[0].text);
-      expect(mergePrompt).toContain(
+      const releasePrompt = String(sendInputs(h)[0].input[0].text);
+      expect(releasePrompt).toContain(
         "CUSTOM OWNER CONTRACT for owner/repo: preserve this exact owner instruction.",
       );
-      expect(mergePrompt).not.toContain(STAGE_ONE_HEADER);
-      expect(mergePrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
-      expect(mergePrompt).not.toContain(STAGE_TWO_HEADER);
+      expect(releasePrompt).not.toContain(STAGE_ONE_HEADER);
+      expect(releasePrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
+      expect(releasePrompt).not.toContain(STAGE_TWO_HEADER);
 
       const infoMessages = spyMessages(infoSpy);
       const phaseLogs = infoMessages.filter((message) =>
         message.includes("Phase dispatched"),
       );
-      for (const phase of ["review", "green_lane_merge"])
+      for (const phase of ["review", "post_merge_release"])
         expect(
           phaseLogs.some(
             (message) =>
@@ -551,85 +606,78 @@ describe("PR automation lifecycle", () => {
     }
   });
 
-  it("reports a green-lane test-bench failure back instead of marking the PR done", async () => {
+  it("aborts deterministic code squash merge safely on GitHub 409 conflict without retrying", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
-      installGithubFetch(greenFixture());
+      const fixture = greenFixture({ mergeStatus: 409 });
+      installGithubFetch(fixture);
       h = await setupAutomationHost();
+      const warnSpy = vi.spyOn(h.bb.log, "warn");
 
       await h.harness.behavior.callRpc("refresh", null);
       await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
-      expect(sendInputs(h)).toHaveLength(1);
-
-      await emitIdle(
-        h,
-        "test-bench failed; feedback posted\nREPO_PULSE_RESULT: feedback_sent",
-      );
+      expect(fixture.mergeCalls).toHaveLength(1);
+      expect(sendInputs(h)).toHaveLength(0);
       const current = await item(h);
       expect(current).toMatchObject({
-        status: "waiting",
-        lastFeedbackSha: "sha_green_1",
+        status: "awaiting_decision",
+        closed: false,
       });
-      expect(current.status).not.toBe("done");
+      expect(current.riskReasons).toContain("mergeConflictOrBlocked");
+      expect(
+        spyMessages(warnSpy).some((msg) =>
+          msg.includes("[merge] Squash merge conflict or blocked (HTTP 409)"),
+        ),
+      ).toBe(true);
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
     }
   });
 
-  it.each([
-    {
-      name: "protected path",
-      fixture: greenFixture({
-        files: [
-          {
-            filename: ".github/workflows/ci.yml",
-            additions: 4,
-            deletions: 1,
-          },
-        ],
-      }),
-      reason: "protectedPath:.github/workflows/ci.yml",
-    },
-    {
-      name: "external author",
-      fixture: greenFixture({ author: "outside-contributor" }),
-      reason: "untrustedAuthor",
-    },
-  ])(
-    "stops a yellow-lane PR at owner decision for $name",
-    async ({ fixture, reason }) => {
-      const original = globalThis.fetch;
-      let h: FakePluginHost | undefined;
-      try {
-        installGithubFetch(fixture);
-        h = await setupAutomationHost();
+  it("stops an external PR touching protected paths at owner decision while allowing clean external PRs to merge", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      installGithubFetch(
+        greenFixture({
+          author: "outside-contributor",
+          files: [
+            {
+              filename: ".github/workflows/ci.yml",
+              additions: 4,
+              deletions: 1,
+            },
+          ],
+        }),
+      );
+      h = await setupAutomationHost();
 
-        await h.harness.behavior.callRpc("refresh", null);
-        expect(spawnInputs(h)).toHaveLength(1);
-        expect(JSON.stringify(spawnInputs(h)[0])).toContain(
-          "REPO PULSE — PR REVIEW STAGE",
-        );
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(1);
+      expect(JSON.stringify(spawnInputs(h)[0])).toContain(
+        "REPO PULSE — PR REVIEW STAGE",
+      );
 
-        await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
-        expect(sendInputs(h)).toHaveLength(0);
-        const current = await item(h);
-        expect(current).toMatchObject({
-          status: "awaiting_decision",
-          riskLane: "yellow_lane",
-          reviewVerdict: "approve_auto",
-        });
-        expect(current.riskReasons).toContain(reason);
-        expect(JSON.stringify(sendInputs(h))).not.toContain(
-          "REPO PULSE — GREEN-LANE MERGE STAGE",
-        );
-      } finally {
-        globalThis.fetch = original;
-        if (h) await h.harness.lifecycle.dispose();
-      }
-    },
-  );
+      await emitIdle(h, "Ревью чистое\nREPO_PULSE_VERDICT: approve_auto");
+      expect(sendInputs(h)).toHaveLength(0);
+      const current = await item(h);
+      expect(current).toMatchObject({
+        status: "awaiting_decision",
+        reviewVerdict: "approve_auto",
+      });
+      expect(current.riskReasons).toContain(
+        "protectedPath:.github/workflows/ci.yml",
+      );
+      expect(JSON.stringify(sendInputs(h))).not.toContain(
+        "REPO PULSE — GREEN-LANE MERGE STAGE",
+      );
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
 
   it("blocks green-lane auto-merge when a new headSha is pushed during review", async () => {
     const original = globalThis.fetch;
@@ -658,7 +706,6 @@ describe("PR automation lifecycle", () => {
       const current = await item(h);
       expect(current).toMatchObject({
         status: "awaiting_decision",
-        riskLane: "yellow_lane",
         reviewVerdict: "approve_auto",
         headSha: "sha_green_2",
         lastReviewedSha: "sha_green_1",
@@ -702,14 +749,13 @@ describe("PR automation lifecycle", () => {
       const current = await item(h);
       expect(current).toMatchObject({
         status: "awaiting_decision",
-        riskLane: "yellow_lane",
         reviewVerdict: "approve_auto",
         lastReviewedSha: "sha_green_1",
       });
       expect(current.riskReasons).toContain("headShaChanged");
       expect(
         [...warnSpy.mock.calls, ...reloadWarnSpy.mock.calls].some((args) =>
-          String(args[0]).includes("Blocked green-lane merge"),
+          String(args[0]).includes("Blocked auto-merge"),
         ),
       ).toBe(true);
     } finally {
@@ -718,13 +764,13 @@ describe("PR automation lifecycle", () => {
     }
   });
 
-  it("logs a warning and falls back to failedCheckNames when check-runs fetch fails during feedback dispatch", async () => {
+  it("posts non-LLM failing-check screening comment listing failedCheckNames without spawning a thread", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
-      let checkRunsCalls = 0;
       const baseFixture = greenFixture({
         headSha: "sha_fail_fallback",
+        author: "external-contributor",
         checks: [
           { name: "test (ubuntu)", status: "completed", conclusion: "success" },
           {
@@ -736,39 +782,13 @@ describe("PR automation lifecycle", () => {
         ],
       });
       installGithubFetch(baseFixture);
-      const baseFetch = globalThis.fetch;
-      globalThis.fetch = async (input, init) => {
-        const url = new URL(String(input));
-        if (
-          url.pathname ===
-            "/repos/owner/repo/commits/sha_fail_fallback/check-runs" &&
-          ++checkRunsCalls >= 2
-        )
-          return new Response("server error", { status: 500 });
-        return baseFetch(input, init);
-      };
       h = await setupAutomationHost();
-      const warnSpy = vi.spyOn(h.bb.log, "warn");
 
       await h.harness.behavior.callRpc("refresh", null);
-      expect(spawnInputs(h)).toHaveLength(1);
-      const prompt = JSON.stringify(spawnInputs(h)[0]);
-      expect(prompt).toContain("REPO PULSE — PR FAILURE FEEDBACK STAGE");
-      expect(prompt).toContain(MAINTAINER_CONTRACT_HEADER);
-      expect(prompt).not.toContain(STAGE_ONE_HEADER);
-      expect(prompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
-      expect(prompt).not.toContain(STAGE_TWO_HEADER);
-      expect(prompt).toContain("test (windows)");
-      expect(
-        warnSpy.mock.calls.some((args) =>
-          String(args[0]).includes("Failed to fetch check-runs"),
-        ),
-      ).toBe(true);
-      expect(
-        warnSpy.mock.calls.some((args) =>
-          String(args[0]).includes("Failed to collect failed check excerpt"),
-        ),
-      ).toBe(true);
+      expect(spawnInputs(h)).toHaveLength(0);
+      expect(baseFixture.postedComments).toHaveLength(1);
+      expect(baseFixture.postedComments![0]).toContain("test (windows)");
+      expect(baseFixture.postedComments![0]).toContain("sha_fai");
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
@@ -805,7 +825,6 @@ describe("PR automation lifecycle", () => {
       expect(current).toMatchObject({
         status: "awaiting_decision",
         prChecksState: "none",
-        riskLane: "yellow_lane",
         reviewVerdict: "approve_auto",
         lastReviewedSha: "sha_no_ci",
       });
@@ -969,7 +988,9 @@ describe("PR automation lifecycle", () => {
         author: "external-contributor",
       });
       installGithubFetch(fixture);
-      h = await setupAutomationHost();
+      h = await setupAutomationHost({
+        prAutomation: { autoMergeGreenLane: false },
+      });
 
       await h.harness.behavior.callRpc("refresh", null);
       await emitIdle(h, "Ревью готово\nREPO_PULSE_VERDICT: approve_auto");
@@ -1050,9 +1071,9 @@ describe("PR automation lifecycle", () => {
         const reviewPrompt = String(spawnInputs(h)[0].prompt);
         expect(reviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
         // maintainerTakeover must be false so the reviewer posts author feedback on request_changes.
-        expect(reviewPrompt).not.toContain("MAINTAINER TAKEOVER IS ENABLED");
+        expect(reviewPrompt).not.toContain("Maintainer takeover: do NOT post on GitHub");
         expect(reviewPrompt).toContain(
-          "If the verdict is request_changes, also post ONE polite, actionable English GitHub review/comment",
+          "Post blockers in ONE English PR comment if request_changes.",
         );
 
         await emitIdle(
@@ -1090,7 +1111,6 @@ describe("PR automation lifecycle", () => {
           reviewVerdict: "approve_auto",
         });
         expect(current.riskReasons).toContain(expectedVeto);
-        expect(current.riskReasons).toContain("untrustedAuthor");
         expect(
           spyMessages(warnSpy).some(
             (message) =>
@@ -1106,23 +1126,20 @@ describe("PR automation lifecycle", () => {
     },
   );
 
-  it("never enters maintainer_takeover or maintainer_merge for untrustedAuthor when allowUntrustedGreenLane is false", async () => {
+  it("waits for external author after request_changes, posts 24h reminder with 0 LLM spawns, and resets timer on author comment", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
-      installGithubFetch(
-        greenFixture({
-          headSha: "sha_ext_untrusted",
-          author: "outside-contributor",
-        }),
-      );
+      const fixture = greenFixture({
+        headSha: "sha_ext_wait",
+        author: "outside-contributor",
+      });
+      installGithubFetch(fixture);
       h = await setupAutomationHost({
         prAutomation: {
           maintainerTakeover: true,
-          allowUntrustedGreenLane: false,
         },
       });
-      const warnSpy = vi.spyOn(h.bb.log, "warn");
 
       await h.harness.behavior.callRpc("refresh", null);
       expect(spawnInputs(h)).toHaveLength(1);
@@ -1130,36 +1147,49 @@ describe("PR automation lifecycle", () => {
         "MAINTAINER TAKEOVER IS ENABLED",
       );
 
-      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      await emitIdle(
+        h,
+        "## Blocking Findings\n- [code] src/a.ts:1 — fix\nREPO_PULSE_VERDICT: request_changes",
+      );
       expect(sendInputs(h)).toHaveLength(0);
       expect(spawnInputs(h)).toHaveLength(1);
-      const current = await item(h);
-      expect(current).toMatchObject({
-        status: "awaiting_decision",
-        reviewVerdict: "approve_auto",
+      const afterReview = await item(h);
+      expect(afterReview).toMatchObject({
+        status: "waiting",
+        reviewVerdict: "request_changes",
       });
-      expect(current.riskReasons).toContain("untrustedAuthor");
-      expect(
-        spyMessages(warnSpy).some(
-          (message) =>
-            message.startsWith("[dispatch]") &&
-            message.includes("vetoReason=untrustedAuthor"),
-        ),
-      ).toBe(true);
+      expect(afterReview.waitingSince).toBeTruthy();
+
+      // Simulate 25 hours elapsed -> refresh posts 24h reminder via GitHub API (0 extra LLM calls).
+      const stored = await h.bb.storage.kv.get<any>("item:owner/repo:pr:101");
+      const oldWaitingSince = new Date(Date.now() - 25 * 3_600_000).toISOString();
+      await h.bb.storage.kv.set("item:owner/repo:pr:101", {
+        ...stored,
+        waitingSince: oldWaitingSince,
+      });
+      h = await h.harness.lifecycle.reload(plugin);
+
+      await h.harness.behavior.callRpc("refresh", null);
+      expect(spawnInputs(h)).toHaveLength(0);
+      expect(sendInputs(h)).toHaveLength(0);
+      expect(fixture.postedComments).toHaveLength(1);
+      expect(fixture.postedComments![0]).toContain("@outside-contributor");
+      expect(fixture.postedComments![0]).toContain("friendly reminder");
+      expect((await item(h)).reminderSentForWaitingSince).toBe(oldWaitingSince);
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
     }
   });
 
-  it("refuses to dispatch maintainer_merge when a protected path is present on a pending takeover PR", async () => {
+  it("refuses to dispatch maintainer_merge when an external PR touches a protected path on a pending takeover PR", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
       installGithubFetch(
         greenFixture({
           headSha: "sha_pending_merge",
-          author: "owner",
+          author: "outside-contributor",
           files: [
             {
               filename: ".github/workflows/ci.yml",
@@ -1210,10 +1240,7 @@ describe("PR automation lifecycle", () => {
       expect(
         spyMessages(warnSpy).some(
           (message) =>
-            message.startsWith("[dispatch] Maintainer merge vetoed:") &&
-            message.includes(
-              "vetoReason=protectedPath:.github/workflows/ci.yml",
-            ),
+            message.startsWith("[merge] Refusing code squash merge (unapproved external protected paths):"),
         ),
       ).toBe(true);
     } finally {
@@ -1222,7 +1249,7 @@ describe("PR automation lifecycle", () => {
     }
   });
 
-  it("immediately dispatches verifier review or maintainer_merge after ready without waiting for refresh", async () => {
+  it("immediately dispatches verifier review or code squash merge after ready without waiting for refresh", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
@@ -1230,7 +1257,8 @@ describe("PR automation lifecycle", () => {
       const fixture1 = greenFixture({
         headSha: "sha_orig_1",
         author: "owner",
-        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+        checks: [],
+        commitState: "pending",
       });
       installGithubFetch(fixture1);
       h = await setupAutomationHost({
@@ -1241,10 +1269,12 @@ describe("PR automation lifecycle", () => {
       await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
       expect(sendInputs(h)).toHaveLength(1);
       expect(String(sendInputs(h)[0].input[0].text)).toContain(
-        "REPO PULSE — MAINTAINER FIX STAGE",
+        "REPO PULSE — PR FIX STAGE",
       );
 
       fixture1.headSha = "sha_fixed_2";
+      fixture1.checks = passingChecks();
+      fixture1.commitState = "success";
       await emitIdle(h, "Pushed fix\nREPO_PULSE_RESULT: ready");
 
       // Verifier review dispatched immediately WITHOUT calling refresh().
@@ -1253,7 +1283,7 @@ describe("PR automation lifecycle", () => {
       expect(verifyPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
       expect(verifyPrompt).toContain("sha_fixed_2");
       expect(verifyPrompt).toContain(
-        "MAINTAINER FIX VERIFICATION: the commits after sha_orig_1",
+        "MAINTAINER FIX VERIFICATION: inspect sha_orig_1..sha_fixed_2",
       );
       expect(await item(h)).toMatchObject({
         status: "analysis",
@@ -1264,11 +1294,12 @@ describe("PR automation lifecycle", () => {
       await h.harness.lifecycle.dispose();
       h = undefined;
 
-      // Case 2: head unchanged and already approve_auto with passing checks -> immediate maintainer_merge.
+      // Case 2: head unchanged and already approve_auto with passing checks -> immediate code squash merge + post_merge_release.
       const fixture2 = greenFixture({
         headSha: "sha_unchanged_1",
         author: "owner",
-        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+        checks: [],
+        commitState: "pending",
       });
       installGithubFetch(fixture2);
       h = await setupAutomationHost({
@@ -1279,15 +1310,22 @@ describe("PR automation lifecycle", () => {
       await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
       expect(sendInputs(h)).toHaveLength(1);
 
+      fixture2.checks = passingChecks();
+      fixture2.commitState = "success";
       await emitIdle(h, "No changes needed\nREPO_PULSE_RESULT: ready");
+      expect(fixture2.mergeCalls).toEqual([
+        { sha: "sha_unchanged_1", merge_method: "squash" },
+      ]);
       expect(sendInputs(h)).toHaveLength(2);
-      const mergePrompt = String(sendInputs(h)[1].input[0].text);
-      expect(mergePrompt).toContain("REPO PULSE — MAINTAINER MERGE STAGE");
-      expect(mergePrompt).toContain("--match-head-commit sha_unchanged_1");
+      const releasePrompt = String(sendInputs(h)[1].input[0].text);
+      expect(releasePrompt).toContain("POST-MERGE RELEASE STAGE");
+      expect(releasePrompt).toContain("merged_sha_unchanged_1");
       expect(await item(h)).toMatchObject({
         status: "implementing",
+        closed: true,
         headSha: "sha_unchanged_1",
-        takeoverPending: true,
+        mergeCommitSha: "merged_sha_unchanged_1",
+        takeoverPending: false,
       });
     } finally {
       globalThis.fetch = original;
@@ -1302,7 +1340,9 @@ describe("PR automation lifecycle", () => {
       const fixture = greenFixture({
         headSha: "sha_46_head",
         author: "owner",
-        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+        checks: [],
+        commitState: "pending",
+        mergeCommitSha: "sha_merged_46",
       });
       installGithubFetch(fixture);
       const baseFetch = globalThis.fetch;
@@ -1339,16 +1379,14 @@ describe("PR automation lifecycle", () => {
 
       await h.harness.behavior.callRpc("refresh", null);
       await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      fixture.checks = passingChecks();
+      fixture.commitState = "success";
       await emitIdle(h, "No changes needed\nREPO_PULSE_RESULT: ready");
       expect(String(sendInputs(h).at(-1).input[0].text)).toContain(
-        "REPO PULSE — MAINTAINER MERGE STAGE",
+        "POST-MERGE RELEASE STAGE",
       );
 
       // PR was merged and released v0.24.0 on GitHub, then the provider crashed with 404.
-      fixture.state = "closed";
-      fixture.merged = true;
-      fixture.mergedAt = "2026-12-25T10:00:00Z";
-      fixture.mergeCommitSha = "sha_merged_46";
       await emitIdle(
         h,
         "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
@@ -1381,7 +1419,8 @@ describe("PR automation lifecycle", () => {
       const fixture = greenFixture({
         headSha: "sha_retry_1",
         author: "owner",
-        files: [{ filename: "src/large.ts", additions: 400, deletions: 10 }],
+        checks: [],
+        commitState: "pending",
       });
       installGithubFetch(fixture);
       h = await setupAutomationHost({
@@ -1392,10 +1431,9 @@ describe("PR automation lifecycle", () => {
 
       await h.harness.behavior.callRpc("refresh", null);
       await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
-      await emitIdle(h, "Ready\nREPO_PULSE_RESULT: ready");
-      expect(sendInputs(h)).toHaveLength(2);
-      expect(String(sendInputs(h)[1].input[0].text)).toContain(
-        "REPO PULSE — MAINTAINER MERGE STAGE",
+      expect(sendInputs(h)).toHaveLength(1);
+      expect(String(sendInputs(h)[0].input[0].text)).toContain(
+        "REPO PULSE — PR FIX STAGE",
       );
 
       // Failure #1 -> automatic retry attempt 1/2.
@@ -1403,9 +1441,9 @@ describe("PR automation lifecycle", () => {
         h,
         "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
       );
-      expect(sendInputs(h)).toHaveLength(3);
-      expect(String(sendInputs(h)[2].input[0].text)).toContain(
-        "REPO PULSE — MAINTAINER MERGE STAGE",
+      expect(sendInputs(h)).toHaveLength(2);
+      expect(String(sendInputs(h)[1].input[0].text)).toContain(
+        "REPO PULSE — PR FIX STAGE",
       );
       expect((await item(h)).status).toBe("implementing");
 
@@ -1415,9 +1453,9 @@ describe("PR automation lifecycle", () => {
         thread: makeThreadResponse({ id: "thr_root", status: "failed" }),
         lastAssistantText: "provider crashed",
       });
-      expect(sendInputs(h)).toHaveLength(4);
-      expect(String(sendInputs(h)[3].input[0].text)).toContain(
-        "REPO PULSE — MAINTAINER MERGE STAGE",
+      expect(sendInputs(h)).toHaveLength(3);
+      expect(String(sendInputs(h)[2].input[0].text)).toContain(
+        "REPO PULSE — PR FIX STAGE",
       );
       expect((await item(h)).status).toBe("implementing");
 
@@ -1426,11 +1464,10 @@ describe("PR automation lifecycle", () => {
         h,
         "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
       );
-      expect(sendInputs(h)).toHaveLength(4);
+      expect(sendInputs(h)).toHaveLength(3);
       const current = await item(h);
       expect(current).toMatchObject({
         status: "awaiting_decision",
-        riskLane: "yellow_lane",
       });
       expect(current.riskReasons).toContain("takeoverBlocked");
       expect(
@@ -1448,6 +1485,92 @@ describe("PR automation lifecycle", () => {
           message.includes("PR phase retry limit exhausted"),
         ),
       ).toBe(true);
+    } finally {
+      globalThis.fetch = original;
+      if (h) await h.harness.lifecycle.dispose();
+    }
+  });
+
+  it("parks external PR touching .github/workflows/ci.yml, merges on SHA-pinned approve_protected_merge, and invalidates approval on new commit", async () => {
+    const original = globalThis.fetch;
+    let h: FakePluginHost | undefined;
+    try {
+      const fixture = greenFixture({
+        headSha: "sha_ext_prot_1",
+        author: "outside-contributor",
+        files: [
+          {
+            filename: ".github/workflows/ci.yml",
+            additions: 4,
+            deletions: 1,
+          },
+        ],
+      });
+      installGithubFetch(fixture);
+      h = await setupAutomationHost({
+        prAutomation: {
+          maintainerTakeover: true,
+          autoReleaseOnMergedPr: false,
+        },
+      });
+
+      await h.harness.behavior.callRpc("refresh", null);
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      const parked = await item(h);
+      expect(parked).toMatchObject({
+        status: "awaiting_decision",
+        reviewVerdict: "approve_auto",
+        headSha: "sha_ext_prot_1",
+      });
+      expect(fixture.mergeCalls ?? []).toHaveLength(0);
+
+      // Mismatched headSha is rejected.
+      await expect(
+        h.harness.behavior.callRpc("approve_protected_merge", {
+          id: parked.id,
+          headSha: "sha_wrong",
+        }),
+      ).rejects.toThrow("headShaMismatch");
+
+      // If contributor pushes a new commit before approval, headSha changes and old SHA is rejected.
+      fixture.headSha = "sha_ext_prot_2";
+      await h.harness.behavior.callRpc("refresh", null);
+      await expect(
+        h.harness.behavior.callRpc("approve_protected_merge", {
+          id: parked.id,
+          headSha: "sha_ext_prot_1",
+        }),
+      ).rejects.toThrow("headShaMismatch");
+
+      // After new commit is reviewed and approved, matching headSha merges via deterministic code squash!
+      await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
+      const parked2 = await item(h);
+      expect(parked2).toMatchObject({
+        status: "awaiting_decision",
+        headSha: "sha_ext_prot_2",
+        reviewVerdict: "approve_auto",
+      });
+      expect(parked2.ownerApprovedMergeSha).toBeUndefined();
+
+      const merged = (await h.harness.behavior.callRpc(
+        "approve_protected_merge",
+        {
+          id: parked2.id,
+          headSha: "sha_ext_prot_2",
+        },
+      )) as any;
+      expect(fixture.createdReviews).toEqual([
+        { commit_id: "sha_ext_prot_2", event: "APPROVE" },
+      ]);
+      expect(fixture.mergeCalls).toEqual([
+        { sha: "sha_ext_prot_2", merge_method: "squash" },
+      ]);
+      expect(merged).toMatchObject({
+        closed: true,
+        status: "waiting",
+        ownerApprovedMergeSha: "sha_ext_prot_2",
+        mergeCommitSha: "merged_sha_ext_prot_2",
+      });
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
@@ -1488,7 +1611,7 @@ describe("PR automation lifecycle", () => {
       const verifyPrompt = String(sendInputs(h)[1].input[0].text);
       expect(verifyPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
       expect(verifyPrompt).toContain(
-        "MAINTAINER FIX VERIFICATION: the commits after sha_pause_orig_1",
+        "MAINTAINER FIX VERIFICATION: inspect sha_pause_orig_1..sha_pause_fixed_2",
       );
       expect(await item(h)).toMatchObject({
         status: "analysis",
@@ -1508,6 +1631,8 @@ describe("PR automation lifecycle", () => {
       const fixture = greenFixture({
         headSha: "sha_legacy_49",
         author: "Karatt",
+        checks: [],
+        commitState: "pending",
         files: [{ filename: "src/feature.ts", additions: 350, deletions: 10 }],
       });
       installGithubFetch(fixture);
@@ -1688,5 +1813,122 @@ describe("PR automation lifecycle", () => {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
     }
+  });
+
+  it("executeCodeSquashMerge rejects SHA mismatch, failing checks, open findings, unapproved protectedPaths, and GitHub 409/405", async () => {
+    const config = configSchema.parse({ owner: "owner" });
+    const baseItem: Item = {
+      id: "owner/repo:pr:101",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "external-user",
+      title: "Feature",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-10-16T00:00:00Z",
+      fingerprint: "fp",
+      status: "waiting",
+      closed: false,
+      headSha: "sha_ok",
+      lastReviewedSha: "sha_ok",
+      reviewVerdict: "approve_auto",
+      prChecksState: "passing",
+      prFiles: ["src/a.ts"],
+      reviewFindings: [],
+    };
+    const makeApi = (overrides: {
+      liveSha?: string;
+      mergeError?: Error;
+    } = {}) => {
+      const mergePullSquash = vi.fn(async () => {
+        if (overrides.mergeError) throw overrides.mergeError;
+        return { merged: true as const, sha: "sha_merged" };
+      });
+      return {
+        get: vi.fn(async (path: string) => {
+          if (path.endsWith("/reviews")) return [];
+          return {
+            state: "open",
+            merged: false,
+            draft: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            head: { sha: overrides.liveSha ?? "sha_ok" },
+          };
+        }),
+        dismissPullReview: vi.fn(async () => {}),
+        createPullReview: vi.fn(async () => ({ id: 1 })),
+        mergePullSquash,
+      };
+    };
+
+    // 1. headSha !== lastReviewedSha
+    const api1 = makeApi();
+    expect(
+      await executeCodeSquashMerge({
+        api: api1,
+        item: { ...baseItem, lastReviewedSha: "sha_old" },
+        config,
+      }),
+    ).toMatchObject({ merged: false, reason: "headShaMismatch" });
+    expect(api1.mergePullSquash).not.toHaveBeenCalled();
+
+    // 2. Live GitHub head SHA changed
+    const api2 = makeApi({ liveSha: "sha_newer" });
+    expect(
+      await executeCodeSquashMerge({ api: api2, item: baseItem, config }),
+    ).toMatchObject({ merged: false, reason: "headShaMismatch" });
+    expect(api2.mergePullSquash).not.toHaveBeenCalled();
+
+    // 3. Failing checks
+    const api3 = makeApi();
+    expect(
+      await executeCodeSquashMerge({
+        api: api3,
+        item: { ...baseItem, prChecksState: "failing" },
+        config,
+      }),
+    ).toMatchObject({ merged: false, reason: "checksNotPassing" });
+    expect(api3.mergePullSquash).not.toHaveBeenCalled();
+
+    // 4. Open review findings
+    const api4 = makeApi();
+    expect(
+      await executeCodeSquashMerge({
+        api: api4,
+        item: {
+          ...baseItem,
+          reviewFindings: [
+            {
+              id: "abcdef123456",
+              source: "code",
+              summary: "Bug",
+              status: "open",
+              firstSeenRound: 1,
+            },
+          ],
+        },
+        config,
+      }),
+    ).toMatchObject({ merged: false, reason: "openFindings" });
+    expect(api4.mergePullSquash).not.toHaveBeenCalled();
+
+    // 5. Unapproved external protectedPaths
+    const api5 = makeApi();
+    expect(
+      await executeCodeSquashMerge({
+        api: api5,
+        item: { ...baseItem, prFiles: [".github/workflows/ci.yml"] },
+        config,
+      }),
+    ).toMatchObject({ merged: false, reason: "protectedPaths" });
+    expect(api5.mergePullSquash).not.toHaveBeenCalled();
+
+    // 6. GitHub 409 / 405
+    const api6 = makeApi({ mergeError: new GithubHttpError(409) });
+    expect(
+      await executeCodeSquashMerge({ api: api6, item: baseItem, config }),
+    ).toEqual({ merged: false, reason: "mergeConflictOrBlocked" });
+    expect(api6.mergePullSquash).toHaveBeenCalledTimes(1);
   });
 });

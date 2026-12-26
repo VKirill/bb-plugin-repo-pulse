@@ -65,8 +65,37 @@ export const itemSchema = z.object({
   mergedAt: z.string().optional(),
   mergeCommitSha: z.string().optional(),
   releasedMergeSha: z.string().optional(),
+  mergeable: z.boolean().nullable().optional(),
+  mergeableState: z.string().optional(),
+  waitingSince: z.string().optional(),
+  lastAuthorActivityAt: z.string().optional(),
+  reminderSentForWaitingSince: z.string().optional(),
+  authorRequestedTakeover: z.boolean().optional(),
+  ownerApprovedMergeSha: z.string().optional(),
+  releaseFailedStep: z.string().optional(),
+  releaseFailedError: z.string().optional(),
 });
 export type Item = z.infer<typeof itemSchema>;
+
+const AUTHOR_TAKEOVER_PATTERNS = [
+  /@repo-pulse\s+takeover\b/i,
+  /\bplease\s+take\s+over\b/i,
+  /\bfeel\s+free\s+to\s+(?:take\s+over|finish)\b/i,
+  /\bcan\s+you\s+(?:take\s+over|finish)\b/i,
+];
+
+export function hasAuthorTakeoverRequest(
+  text: string | null | undefined,
+): boolean {
+  if (!text) return false;
+  return AUTHOR_TAKEOVER_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+export function isPrConflicted(
+  item: Pick<Item, "mergeable" | "mergeableState">,
+): boolean {
+  return item.mergeable === false || item.mergeableState === "dirty";
+}
 
 export function mergeItem(previous: Item | undefined, incoming: Item): Item {
   if (!previous) return incoming;
@@ -108,8 +137,85 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     !!mergedAt &&
     !!mergeCommitSha &&
     releasedMergeSha !== mergeCommitSha;
+
+  const {
+    waitingSince: incomingWaitingSince,
+    lastAuthorActivityAt: incomingLastAuthorActivityAt,
+    reminderSentForWaitingSince: incomingReminderSentForWaitingSince,
+    authorRequestedTakeover: incomingAuthorRequestedTakeover,
+    ownerApprovedMergeSha: incomingOwnerApprovedMergeSha,
+    releaseFailedStep: incomingReleaseFailedStep,
+    releaseFailedError: incomingReleaseFailedError,
+    mergeable: incomingMergeable,
+    mergeableState: incomingMergeableState,
+    ...incomingBase
+  } = incoming;
+
+  let nextWaitingSince: string | undefined;
+  let nextLastAuthorActivityAt: string | undefined;
+  let nextReminderSentForWaitingSince: string | undefined;
+  let nextAuthorRequestedTakeover: boolean | undefined;
+  let nextOwnerApprovedMergeSha: string | undefined;
+
+  if (prHeadUpdated) {
+    // New commit resets inactivity/reminder timers and invalidates owner protected-merge approval.
+    nextWaitingSince = undefined;
+    nextReminderSentForWaitingSince = undefined;
+    nextOwnerApprovedMergeSha = undefined;
+    nextLastAuthorActivityAt =
+      incomingLastAuthorActivityAt ?? new Date().toISOString();
+    nextAuthorRequestedTakeover =
+      incomingAuthorRequestedTakeover === true ? true : undefined;
+  } else {
+    nextOwnerApprovedMergeSha =
+      incomingOwnerApprovedMergeSha ?? previous.ownerApprovedMergeSha;
+    nextReminderSentForWaitingSince =
+      incomingReminderSentForWaitingSince ??
+      previous.reminderSentForWaitingSince;
+    nextAuthorRequestedTakeover =
+      incomingAuthorRequestedTakeover ?? previous.authorRequestedTakeover;
+    const authorActivityNewer =
+      !!incomingLastAuthorActivityAt &&
+      !!previous.lastAuthorActivityAt &&
+      incomingLastAuthorActivityAt > previous.lastAuthorActivityAt;
+    if (authorActivityNewer) {
+      nextLastAuthorActivityAt = incomingLastAuthorActivityAt;
+      nextWaitingSince = incomingLastAuthorActivityAt;
+    } else if (
+      incomingLastAuthorActivityAt &&
+      !previous.lastAuthorActivityAt
+    ) {
+      nextLastAuthorActivityAt = incomingLastAuthorActivityAt;
+      nextWaitingSince =
+        previous.waitingSince &&
+        incomingLastAuthorActivityAt > previous.waitingSince
+          ? incomingLastAuthorActivityAt
+          : (incomingWaitingSince ?? previous.waitingSince);
+    } else {
+      nextLastAuthorActivityAt = previous.lastAuthorActivityAt;
+      nextWaitingSince = incomingWaitingSince ?? previous.waitingSince;
+    }
+  }
+
+  const nextReleaseFailedStep =
+    incomingReleaseFailedStep ?? previous.releaseFailedStep;
+  const nextReleaseFailedError =
+    incomingReleaseFailedError ?? previous.releaseFailedError;
+  const nextMergeable =
+    incomingMergeable !== undefined
+      ? incomingMergeable
+      : sameHeadSha
+        ? previous.mergeable
+        : undefined;
+  const nextMergeableState =
+    incomingMergeableState !== undefined
+      ? incomingMergeableState
+      : sameHeadSha
+        ? previous.mergeableState
+        : undefined;
+
   return {
-    ...incoming,
+    ...incomingBase,
     ...(previous.manual ? { manual: true } : {}),
     ...(previous.decision && !prHeadUpdated
       ? { decision: previous.decision }
@@ -156,6 +262,31 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     ...(mergedAt !== undefined ? { mergedAt } : {}),
     ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
     ...(releasedMergeSha !== undefined ? { releasedMergeSha } : {}),
+    ...(nextMergeable !== undefined ? { mergeable: nextMergeable } : {}),
+    ...(nextMergeableState !== undefined
+      ? { mergeableState: nextMergeableState }
+      : {}),
+    ...(nextWaitingSince !== undefined
+      ? { waitingSince: nextWaitingSince }
+      : {}),
+    ...(nextLastAuthorActivityAt !== undefined
+      ? { lastAuthorActivityAt: nextLastAuthorActivityAt }
+      : {}),
+    ...(nextReminderSentForWaitingSince !== undefined
+      ? { reminderSentForWaitingSince: nextReminderSentForWaitingSince }
+      : {}),
+    ...(nextAuthorRequestedTakeover !== undefined
+      ? { authorRequestedTakeover: nextAuthorRequestedTakeover }
+      : {}),
+    ...(nextOwnerApprovedMergeSha !== undefined
+      ? { ownerApprovedMergeSha: nextOwnerApprovedMergeSha }
+      : {}),
+    ...(nextReleaseFailedStep !== undefined
+      ? { releaseFailedStep: nextReleaseFailedStep }
+      : {}),
+    ...(nextReleaseFailedError !== undefined
+      ? { releaseFailedError: nextReleaseFailedError }
+      : {}),
     ...(sameHeadSha && previous.reviewVerdict !== undefined
       ? { reviewVerdict: previous.reviewVerdict }
       : {}),

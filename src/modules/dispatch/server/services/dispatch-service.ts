@@ -1,4 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
 import {
   actionable,
   githubItem,
@@ -7,11 +8,13 @@ import {
   type Item,
 } from "../../../activity/index";
 import {
+  createFastPollService,
   Github,
   type ActivityMeta,
   type ItemRepository,
   type PollPluginInventory,
 } from "../../../activity/server/index";
+import { createSerialQueue } from "../../../../shared/serial-queue";
 import {
   findPrGroup,
   normalizedPath,
@@ -31,6 +34,13 @@ import {
 import { nextCheck } from "../../../schedule/index";
 import type { Config } from "../../../settings/index";
 import {
+  createBudgetRepository,
+  DEFAULT_RESUME_STEP,
+  toBudgetSummary,
+  type ModelBudgetStatus,
+  type ModelBudgetSummary,
+} from "../repositories/budget-repository";
+import {
   createPrOrchestrator,
   type PrOrchestrator,
 } from "./pr-orchestrator";
@@ -41,6 +51,7 @@ import {
   isActiveThread,
   isProviderFailureText,
   itemThreadIds,
+  shortSha,
   type GithubSession,
 } from "./pr-thread-runner";
 
@@ -180,10 +191,68 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     [...deps.items.values()].filter((item) => actionable(displayItem(item)))
       .length;
 
+  const budgetRepo = createBudgetRepository({ kv: deps.kv });
+  let cachedModelBudget: ModelBudgetSummary | undefined;
+
+  async function refreshBudgetCache(): Promise<ModelBudgetStatus> {
+    const config = deps.getConfig();
+    const status = await budgetRepo.getStatus(
+      config.prAutomation.dailyModelRunsLimit,
+      config.schedule.timeZone,
+    );
+    cachedModelBudget = toBudgetSummary(status);
+    return status;
+  }
+
+  async function checkModelBudget(): Promise<ModelBudgetStatus> {
+    const config = deps.getConfig();
+    const status = await budgetRepo.getStatus(
+      config.prAutomation.dailyModelRunsLimit,
+      config.schedule.timeZone,
+    );
+    cachedModelBudget = toBudgetSummary(status);
+    if (status.paused && !status.notified) {
+      await budgetRepo.markNotified(config.schedule.timeZone);
+      deps.logger?.warn?.(
+        `[budget] Daily model run limit reached: used=${status.used}/${status.effectiveLimit} date=${status.date}`,
+      );
+      deps.realtime.publish("budget-reached", {
+        used: status.used,
+        effectiveLimit: status.effectiveLimit,
+        date: status.date,
+      });
+      try {
+        await deps.plugins.callRpc({
+          pluginId: "push-notifications",
+          method: "notify",
+          input: {
+            title: "Repo Pulse: daily model budget reached",
+            body: `Paused automated model runs (${status.used}/${status.effectiveLimit} on ${status.date}).`,
+          },
+          outputSchema: z.unknown(),
+        });
+      } catch {
+        // Optional push-notifications plugin; ignore if unavailable.
+      }
+    }
+    return status;
+  }
+
+  async function consumeModelBudget(): Promise<ModelBudgetStatus> {
+    const config = deps.getConfig();
+    const status = await budgetRepo.consume(
+      config.prAutomation.dailyModelRunsLimit,
+      config.schedule.timeZone,
+    );
+    cachedModelBudget = toBudgetSummary(status);
+    return status;
+  }
+
   const snapshot = () => ({
     ...deps.getMeta(),
     nextCheck: deps.getScheduledAt(),
     timeZone: deps.getConfig().schedule.timeZone,
+    ...(cachedModelBudget ? { modelBudget: cachedModelBudget } : {}),
     items: [...deps.items.values()]
       .map(displayItem)
       .sort((a, b) => b.updated.localeCompare(a.updated))
@@ -254,6 +323,10 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     markDiscussionHandled: (item, handledAt) =>
       prOrchestrator.markDiscussionHandled(item, handledAt),
     repositoryBusy,
+    checkModelBudget,
+    consumeModelBudget,
+    mergePrByCode: (item, options) =>
+      prOrchestrator.mergePrByCode(item, options),
   });
   prOrchestrator = createPrOrchestrator({
     deps,
@@ -263,7 +336,32 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     createGithub,
     persistGithub,
     repositoryBusy,
+    checkModelBudget,
     prThreadRunner,
+  });
+
+  const fastCommitQueue = createSerialQueue({
+    error: (message) => deps.logger?.error?.(message),
+  });
+  const fastPollService = createFastPollService({
+    items: deps.items,
+    archivedRepos: deps.archivedRepos,
+    repository: deps.itemRepo,
+    getConfig: deps.getConfig,
+    resolveGithubToken: () => deps.configRepo.resolveGithubToken(),
+    isWatching: watching,
+    commitUpdate: (fn) =>
+      fastCommitQueue.run(async () => {
+        await fn();
+        publish();
+      }),
+    onChanges: async () => {
+      if (deps.getConfig().prAutomation.enabled)
+        await prOrchestrator.runPrAutomation();
+    },
+    fetcher: deps.fetcher,
+    lifecycleSignal: deps.lifecycle.signal,
+    logger: deps.logger,
   });
 
   async function scan() {
@@ -649,6 +747,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     );
     if (deps.getConfig().prAutomation.enabled)
       await prOrchestrator.runPrAutomation();
+    await refreshBudgetCache();
     return snapshot();
   }
 
@@ -713,8 +812,54 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     deps.setScheduledAt(
       nextCheck(config.schedule, config.intervalMinutes, Date.now()),
     );
+    await refreshBudgetCache();
     publish();
     return config;
+  }
+
+  async function approveProtectedMerge(id: string, headSha: string) {
+    await prThreadRunner.reconcile();
+    const item = deps.items.get(id);
+    if (!item || item.kind !== "pr" || item.closed) throw Error("itemMissing");
+    if (item.headSha !== headSha) throw Error("headShaMismatch");
+    if (item.reviewVerdict !== "approve_auto") throw Error("reviewNotApproved");
+    const openFindings = (item.reviewFindings ?? []).filter(
+      (finding) => finding.status === "open",
+    ).length;
+    if (openFindings > 0) throw Error("openFindings");
+    if (item.prChecksState !== "passing") throw Error("checksNotPassing");
+    const approved: Item = {
+      ...item,
+      ownerApprovedMergeSha: headSha,
+    };
+    await put(approved);
+    deps.logger?.info?.(
+      `[merge] Owner approved protected merge: ${item.repo}#${item.number} sha=${shortSha(headSha)}`,
+    );
+    const result = await prOrchestrator.mergePrByCode(approved, {
+      triggerRelease: true,
+    });
+    return deps.items.get(id) ?? result.item;
+  }
+
+  async function resumeDailyBudget(): Promise<ModelBudgetSummary> {
+    const config = deps.getConfig();
+    const status = await budgetRepo.resumeToday(
+      DEFAULT_RESUME_STEP,
+      config.prAutomation.dailyModelRunsLimit,
+      config.schedule.timeZone,
+    );
+    cachedModelBudget = toBudgetSummary(status);
+    deps.logger?.info?.(
+      `[budget] Resumed daily model budget: used=${status.used}/${status.effectiveLimit} date=${status.date}`,
+    );
+    publish();
+    if (config.prAutomation.enabled) {
+      await prOrchestrator.runPrAutomation();
+    }
+    const latest = await refreshBudgetCache();
+    publish();
+    return toBudgetSummary(latest);
   }
 
   async function applyOwnerDecision(threadId: string, decision: Decision) {
@@ -734,6 +879,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   async function list() {
     await loadInstalled();
     await prThreadRunner.reconcile();
+    await refreshBudgetCache();
     return snapshot();
   }
 
@@ -767,12 +913,16 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     decideUnlocked,
     batchUnlocked,
     refresh,
+    fastPoll: (serviceSignal?: AbortSignal) =>
+      fastPollService.fastPoll(serviceSignal),
     runPrAutomation: prOrchestrator.runPrAutomation,
     dispatchPrPhase: prThreadRunner.dispatchPrPhase,
     handleThreadIdleOrDone: prThreadRunner.handleThreadIdleOrDone,
     handleThreadEvent: prThreadRunner.handleThreadEvent,
     track,
     mark,
+    approveProtectedMerge,
+    resumeDailyBudget,
     saveConfig,
     getConfig: deps.getConfig,
     applyOwnerDecision,

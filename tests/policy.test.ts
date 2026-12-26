@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   evaluatePrRisk,
+  hasExternalProtectedPaths,
   hasTakeoverVetoReason,
   maintainerTakeoverReason,
   pendingTakeoverAction,
@@ -42,8 +43,9 @@ describe("evaluatePrRisk", () => {
   it.each([
     { author: "OWNER", trustedAuthors: [] },
     { author: "TrustedDev", trustedAuthors: ["trusteddev"] },
+    { author: "outside-contributor", trustedAuthors: [] },
   ])(
-    "uses the green lane for a trusted author ($author) with clean evidence",
+    "allows clean PRs from $author with passing checks and approval",
     ({ author, trustedAuthors }) => {
       const result = evaluatePrRisk({
         ...greenInput(),
@@ -51,22 +53,11 @@ describe("evaluatePrRisk", () => {
         policy: automation({ trustedAuthors }),
       });
       expect(result).toEqual({
-        lane: "green_lane",
         eligibleForAutoMerge: true,
         reasons: [],
       });
     },
   );
-
-  it("uses the yellow lane for an external author", () => {
-    const result = evaluatePrRisk({
-      ...greenInput(),
-      author: "outside-contributor",
-    });
-    expect(result.lane).toBe("yellow_lane");
-    expect(result.eligibleForAutoMerge).toBe(false);
-    expect(result.reasons).toContain("untrustedAuthor");
-  });
 
   it.each([
     ".github/workflows/ci.yml",
@@ -77,57 +68,84 @@ describe("evaluatePrRisk", () => {
     ".env.local",
     "config/secrets.ts",
     "cert.pem",
-  ])("uses the yellow lane for protected path %s", (file) => {
+  ])("blocks external PR touching protected path %s", (file) => {
     const result = evaluatePrRisk({
       ...greenInput(),
+      author: "outside-contributor",
       changedFiles: [file],
     });
-    expect(result.lane).toBe("yellow_lane");
+    expect(result.eligibleForAutoMerge).toBe(false);
     expect(result.reasons).toContain(`protectedPath:${file}`);
   });
 
-  it("uses the yellow lane when the diff exceeds the size limit", () => {
-    const result = evaluatePrRisk({
+  it("allows owner and trusted authors to touch protected paths, and allows external protected paths when owner approved headSha", () => {
+    const ownerProtected = evaluatePrRisk({
       ...greenInput(),
-      changedLines: 301,
+      author: "owner",
+      changedFiles: [".github/workflows/ci.yml", "package.json"],
     });
-    expect(result.lane).toBe("yellow_lane");
-    expect(result.reasons).toContain("diffTooLarge");
+    expect(ownerProtected).toEqual({
+      eligibleForAutoMerge: true,
+      reasons: [],
+    });
+
+    const ownerApprovedExternal = evaluatePrRisk({
+      ...greenInput(),
+      author: "outside-contributor",
+      changedFiles: ["package.json"],
+      headSha: "sha_1",
+      ownerApprovedMergeSha: "sha_1",
+    });
+    expect(ownerApprovedExternal).toEqual({
+      eligibleForAutoMerge: true,
+      reasons: [],
+    });
+
+    const staleApprovalExternal = evaluatePrRisk({
+      ...greenInput(),
+      author: "outside-contributor",
+      changedFiles: ["package.json"],
+      headSha: "sha_2",
+      ownerApprovedMergeSha: "sha_1",
+    });
+    expect(staleApprovalExternal.eligibleForAutoMerge).toBe(false);
+    expect(staleApprovalExternal.reasons).toContain("protectedPath:package.json");
   });
 
-  it("uses the yellow lane when the changed-file list is empty", () => {
+  it("does not block large diffs (300-line limit removed)", () => {
     const result = evaluatePrRisk({
       ...greenInput(),
-      changedFiles: [],
-      changedLines: 0,
+      changedLines: 1500,
     });
-    expect(result.lane).toBe("yellow_lane");
-    expect(result.reasons).toContain("diffTooLarge");
+    expect(result).toEqual({
+      eligibleForAutoMerge: true,
+      reasons: [],
+    });
   });
 
   it.each(["failing", "pending"] as const)(
-    "uses the yellow lane when checks are %s",
+    "blocks auto-merge when checks are %s",
     (checksState) => {
       const result = evaluatePrRisk({ ...greenInput(), checksState });
-      expect(result.lane).toBe("yellow_lane");
+      expect(result.eligibleForAutoMerge).toBe(false);
       expect(result.reasons).toContain("checksNotPassing");
     },
   );
 
-  it("uses the yellow lane when a required OS check is missing", () => {
+  it("blocks auto-merge when a required OS check is missing", () => {
     const result = evaluatePrRisk({
       ...greenInput(),
       missingRequiredChecks: ["windows"],
     });
-    expect(result.lane).toBe("yellow_lane");
+    expect(result.eligibleForAutoMerge).toBe(false);
     expect(result.reasons).toContain("checksNotPassing");
   });
 
   it.each(["request_changes", "needs_owner", undefined] as const)(
-    "uses the yellow lane when the review verdict is %s",
+    "blocks auto-merge when the review verdict is %s",
     (reviewVerdict) => {
       const result = evaluatePrRisk({ ...greenInput(), reviewVerdict });
-      expect(result.lane).toBe("yellow_lane");
+      expect(result.eligibleForAutoMerge).toBe(false);
       expect(result.reasons).toContain("reviewNotApproved");
     },
   );
@@ -135,50 +153,59 @@ describe("evaluatePrRisk", () => {
   it.each([
     [{ isDraft: true }, "draftPr"],
     [{ isMarketplace: true }, "marketplacePr"],
-  ] as const)("uses the yellow lane for %s", (patch, reason) => {
+  ] as const)("blocks auto-merge for %s", (patch, reason) => {
     const result = evaluatePrRisk({ ...greenInput(), ...patch });
-    expect(result.lane).toBe("yellow_lane");
+    expect(result.eligibleForAutoMerge).toBe(false);
     expect(result.reasons).toContain(reason);
   });
 
-  it("uses the yellow lane when PR automation is disabled", () => {
+  it("blocks auto-merge when PR automation is disabled", () => {
     const result = evaluatePrRisk({
       ...greenInput(),
       policy: automation({ enabled: false }),
     });
-    expect(result.lane).toBe("yellow_lane");
+    expect(result.eligibleForAutoMerge).toBe(false);
     expect(result.reasons).toContain("prAutomationDisabled");
   });
 
-  it("uses the yellow lane when green-lane auto-merge is disabled", () => {
+  it("blocks auto-merge when autoMergeGreenLane is disabled", () => {
     const result = evaluatePrRisk({
       ...greenInput(),
       policy: automation({ autoMergeGreenLane: false }),
     });
-    expect(result.lane).toBe("yellow_lane");
+    expect(result.eligibleForAutoMerge).toBe(false);
     expect(result.reasons).toContain("autoMergeDisabled");
   });
 
-  it("allows clean external PRs in green lane only when allowUntrustedGreenLane is opted in", () => {
-    const cleanExternal = evaluatePrRisk({
-      ...greenInput(),
-      author: "external-dev",
-      policy: automation({ allowUntrustedGreenLane: true }),
-    });
-    expect(cleanExternal).toEqual({
-      lane: "green_lane",
-      eligibleForAutoMerge: true,
-      reasons: [],
-    });
-
-    const protectedExternal = evaluatePrRisk({
-      ...greenInput(),
-      author: "external-dev",
-      changedFiles: ["package.json"],
-      policy: automation({ allowUntrustedGreenLane: true }),
-    });
-    expect(protectedExternal.lane).toBe("yellow_lane");
-    expect(protectedExternal.reasons).toContain("protectedPath:package.json");
+  it("detects external protected paths via hasExternalProtectedPaths", () => {
+    const cfg = {
+      owner: "owner",
+      prAutomation: automation({ trustedAuthors: ["trusted-dev"] }),
+    };
+    expect(
+      hasExternalProtectedPaths(
+        { author: "outside", prFiles: [".github/workflows/ci.yml"] },
+        cfg,
+      ),
+    ).toBe(true);
+    expect(
+      hasExternalProtectedPaths(
+        { author: "outside", prFiles: ["src/feature.ts"] },
+        cfg,
+      ),
+    ).toBe(false);
+    expect(
+      hasExternalProtectedPaths(
+        { author: "owner", prFiles: [".github/workflows/ci.yml"] },
+        cfg,
+      ),
+    ).toBe(false);
+    expect(
+      hasExternalProtectedPaths(
+        { author: "trusted-dev", prFiles: ["package.json"] },
+        cfg,
+      ),
+    ).toBe(false);
   });
 });
 
@@ -398,7 +425,6 @@ describe("PR check summary", () => {
         policy: defaultPolicy,
       }),
     ).toMatchObject({
-      lane: "yellow_lane",
       eligibleForAutoMerge: false,
       reasons: ["checksNotPassing"],
     });
@@ -473,7 +499,6 @@ describe("takeover veto and pending takeover check gate", () => {
     "draftPr",
     "marketplacePr",
     "headShaChanged",
-    "untrustedAuthor",
     "protectedPath:.github/workflows/ci.yml",
     "protectedPath:package.json",
     "protectedPath:.env",
@@ -499,36 +524,32 @@ describe("takeover veto and pending takeover check gate", () => {
     ).toBeUndefined();
   });
 
-  it("allows takeover for trusted PRs with non-veto reasons like diffTooLarge", () => {
+  it("allows takeover for non-veto reasons like checksNotPassing", () => {
     const policy = automation({ maintainerTakeover: true });
-    expect(hasTakeoverVetoReason(["diffTooLarge", "checksNotPassing"])).toBe(
-      false,
-    );
+    expect(hasTakeoverVetoReason(["checksNotPassing"])).toBe(false);
     expect(
       maintainerTakeoverReason(
-        { verdict: "approve_auto", riskReasons: ["diffTooLarge"] },
+        { verdict: "approve_auto", riskReasons: ["checksNotPassing"] },
         policy,
       ),
     ).toBe("cleanReviewBlockedByPolicy");
     expect(
       maintainerTakeoverReason(
-        { verdict: "request_changes", riskReasons: ["diffTooLarge"] },
+        { verdict: "request_changes", riskReasons: ["checksNotPassing"] },
         policy,
       ),
     ).toBe("blockingFindings");
   });
 
-  it("vetoes untrustedAuthor when allowUntrustedGreenLane is false", () => {
-    const policy = automation({
-      maintainerTakeover: true,
-      allowUntrustedGreenLane: false,
-    });
+  it("vetoes external PRs touching protected paths", () => {
+    const policy = automation({ maintainerTakeover: true });
     const risk = evaluatePrRisk({
       ...greenInput(),
       author: "outside-contributor",
+      changedFiles: ["package.json"],
       policy,
     });
-    expect(risk.reasons).toContain("untrustedAuthor");
+    expect(risk.reasons).toContain("protectedPath:package.json");
     expect(hasTakeoverVetoReason(risk.reasons)).toBe(true);
     expect(
       maintainerTakeoverReason(

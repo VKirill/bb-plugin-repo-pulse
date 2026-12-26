@@ -92,7 +92,10 @@ describe("native scheduled polling lifecycle", () => {
     vi.setSystemTime(new Date("2026-10-17T06:50:00Z"));
     let { h, fetcher } = await host("2026-10-17T06:00:00Z");
     try {
-      expect(h.harness.registrations.schedules).toHaveLength(1);
+      expect(h.harness.registrations.schedules.map((s) => s.name)).toEqual([
+        "poll",
+        "fast-poll",
+      ]);
       await h.harness.behavior.runService("startup").done;
       h = await h.harness.lifecycle.reload(plugin);
       await h.harness.behavior.runService("startup").done;

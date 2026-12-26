@@ -1,31 +1,46 @@
 import type { Item } from "../../../activity/index";
-import { collectFailedCheckExcerpts } from "../../../checks/server/index";
 import { summarizePrChecks } from "../../../checks/index";
 import {
   decideNextPrAction,
   evaluatePrRisk,
+  hasExternalProtectedPaths,
   hasTakeoverVetoReason,
+  isOwnerAuthor,
   isPrAutomationCandidate,
 } from "../../../policy/index";
 import { resolveRoute, type Section } from "../../../placement/index";
 import {
   activePhase,
-  prFailureFeedbackPrompt,
-  prMainFixPrompt,
   prMaintainerTakeoverPrompt,
   prPostMergeReleasePrompt,
   prReviewPrompt,
 } from "../../../review/index";
+import type { ModelBudgetStatus } from "../repositories/budget-repository";
 import type { DispatchServiceDependencies } from "./dispatch-service";
+import {
+  executeCodeSquashMerge,
+  postAuthorReminder,
+  postScreeningComment,
+} from "./github-actions-executor";
 import {
   errorMessage,
   isActiveThread,
   itemThreadIds,
   shortSha,
   type GithubSession,
+  type PrPhase,
   type PrThreadRunner,
   type ReadyRoute,
 } from "./pr-thread-runner";
+
+export const MAX_PARALLEL_REVIEWS = 3;
+
+const REPO_WRITER_PHASES = new Set<PrPhase>([
+  "maintainer_merge",
+  "green_lane_merge",
+  "post_merge_release",
+  "main_fix",
+]);
 
 const LEGACY_TAKEOVER_RECOVERY_KEY = "legacy-takeover-recovery:v1";
 
@@ -43,6 +58,7 @@ export type PrOrchestratorContext = {
   createGithub(signal?: AbortSignal): Promise<GithubSession>;
   persistGithub(state: GithubSession): Promise<void>;
   repositoryBusy(repo: string): Promise<boolean>;
+  checkModelBudget(): Promise<ModelBudgetStatus>;
   prThreadRunner: PrThreadRunner;
 };
 
@@ -54,9 +70,117 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     displayItem,
     createGithub,
     persistGithub,
-    repositoryBusy,
+    checkModelBudget,
     prThreadRunner,
   } = ctx;
+
+  const mergeRepoLocks = new Map<string, Promise<unknown>>();
+
+  async function withRepoMergeLock<T>(
+    repo: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = repo.toLowerCase();
+    const prev = mergeRepoLocks.get(key) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => {
+        if (mergeRepoLocks.get(key) === tail) mergeRepoLocks.delete(key);
+      },
+      () => {
+        if (mergeRepoLocks.get(key) === tail) mergeRepoLocks.delete(key);
+      },
+    );
+    mergeRepoLocks.set(key, tail);
+    return run;
+  }
+
+  async function mergePrByCode(
+    item: Item,
+    options: {
+      patch?: Partial<Item>;
+      riskReasons?: string[];
+      triggerRelease?: boolean;
+    } = {},
+  ): Promise<{ merged: boolean; reason?: string; item: Item }> {
+    const config = deps.getConfig();
+    const candidate: Item = { ...item, ...(options.patch ?? {}) };
+    const result = await withRepoMergeLock(candidate.repo, async () => {
+      let githubState: GithubSession | null = null;
+      try {
+        githubState = await createGithub(deps.lifecycle.signal);
+        const { api } = githubState;
+        const latest = deps.items.get(candidate.id);
+        const current: Item = latest
+          ? { ...latest, ...(options.patch ?? {}) }
+          : candidate;
+        const mergeRes = await executeCodeSquashMerge({
+          api,
+          item: current,
+          config,
+          logger: deps.logger,
+        });
+        if (mergeRes.merged) {
+          const cleanReasons = (current.riskReasons ?? []).filter(
+            (reason) =>
+              reason !== "takeoverBlocked" &&
+              reason !== "mergeConflictOrBlocked",
+          );
+          const updated: Item = {
+            ...current,
+            closed: true,
+            mergedAt: mergeRes.mergedAt,
+            mergeCommitSha: mergeRes.mergeCommitSha,
+            takeoverPending: false,
+            status: "waiting",
+            ...(current.riskReasons ? { riskReasons: cleanReasons } : {}),
+          };
+          await put(updated);
+          publish();
+          return { merged: true as const, item: updated };
+        }
+        const reasonTag =
+          mergeRes.reason === "headShaMismatch"
+            ? "headShaChanged"
+            : mergeRes.reason;
+        const existingReasons =
+          options.riskReasons ?? current.riskReasons ?? [];
+        const alreadyCovered =
+          existingReasons.includes(reasonTag) ||
+          (reasonTag === "protectedPaths" &&
+            existingReasons.some((reason) =>
+              reason.startsWith("protectedPath:"),
+            ));
+        const nextReasons = alreadyCovered
+          ? existingReasons
+          : [...existingReasons, reasonTag];
+        const parked: Item = {
+          ...current,
+          status: "awaiting_decision",
+          takeoverPending: false,
+          riskReasons: nextReasons,
+        };
+        await put(parked);
+        publish();
+        return {
+          merged: false as const,
+          reason: mergeRes.reason,
+          item: parked,
+        };
+      } finally {
+        if (githubState) {
+          try {
+            await persistGithub(githubState);
+          } catch {}
+        }
+      }
+    });
+
+    if (result.merged && options.triggerRelease !== false) {
+      await runPrAutomation();
+    }
+    return result;
+  }
 
   // Every automated PR phase reads the whole discussion, so comments and
   // reviews posted up to now are covered and no longer need attention.
@@ -332,6 +456,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     }
 
     let githubState: GithubSession | null = null;
+    let mergedAny = false;
     const github = async () => {
       githubState ??= await createGithub(deps.lifecycle.signal);
       return githubState;
@@ -339,73 +464,171 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
 
     try {
       await recoverLegacyTakeoverBlockedPrs(github);
-      const repos = new Set<string>();
+      const dispatchedItemIds = new Set<string>();
+      const writerRepos = new Set<string>();
+
+      const itemBusy = async (candidate: Item): Promise<boolean> => {
+        if (dispatchedItemIds.has(candidate.id) || activePhase(candidate.status))
+          return true;
+        for (const tid of itemThreadIds(candidate)) {
+          try {
+            const thread = await deps.threads.get({ threadId: tid });
+            if (isActiveThread(thread.status)) return true;
+          } catch {}
+        }
+        return false;
+      };
+
+      const repoWriterBusy = async (repo: string): Promise<boolean> => {
+        if (writerRepos.has(repo)) return true;
+        for (const other of deps.items.values()) {
+          if (other.repo !== repo) continue;
+          if (other.kind === "ci" && activePhase(other.status)) return true;
+          const tids = itemThreadIds(other);
+          if (tids.length === 0) {
+            if (activePhase(other.status)) return true;
+            continue;
+          }
+          for (const tid of tids) {
+            const run = await prThreadRunner.readPrRun(tid);
+            if (run && !REPO_WRITER_PHASES.has(run.phase)) continue;
+            if (activePhase(other.status)) return true;
+            try {
+              const thread = await deps.threads.get({ threadId: tid });
+              if (isActiveThread(thread.status)) return true;
+            } catch {}
+          }
+        }
+        return false;
+      };
+
+      let activeReviewCount = 0;
+      for (const existing of deps.items.values()) {
+        if (existing.kind !== "pr" || !activePhase(existing.status)) continue;
+        let sawPrRun = false;
+        let isReviewRun = false;
+        for (const tid of itemThreadIds(existing)) {
+          const run = await prThreadRunner.readPrRun(tid);
+          if (run) {
+            sawPrRun = true;
+            if (run.phase === "review") isReviewRun = true;
+          }
+        }
+        if (isReviewRun || (!sawPrRun && existing.status === "analysis"))
+          activeReviewCount++;
+      }
+
       const candidates = [...deps.items.values()].filter(
         isPrAutomationCandidate,
       );
       await closeResolvedPrDiscussions();
       for (const item of candidates) {
-        if (repos.has(item.repo)) continue;
+        if (dispatchedItemIds.has(item.id)) continue;
         const display = displayItem(item);
         if (display.ignored) continue;
         const active = activePhase(item.status);
 
-        if (item.kind === "ci") {
-          const decision = decideNextPrAction({
-            item,
-            ignored: Boolean(display.ignored),
-            active,
-            config,
-          });
-          if (decision.kind !== "main_fix") continue;
-          const ciRoute = resolveRoute(item.repo, config, rows);
-          if (ciRoute.status !== "ready" || !ciRoute.folderId) {
-            deps.logger?.warn?.(
-              `[dispatch] Main fix route unavailable: ${item.repo} status=${ciRoute.status}`,
-            );
-            continue;
-          }
-          repos.add(item.repo);
+        const decision = decideNextPrAction({
+          item,
+          ignored: Boolean(display.ignored),
+          active,
+          config,
+        });
+        if (decision.kind === "skip") continue;
+
+        if (decision.kind === "screen_comment") {
           try {
-            if (await repositoryBusy(item.repo)) continue;
-            const checked = await deps.host.call(
-              "inspect",
-              { path: ciRoute.checkoutPath, repo: item.repo },
-              { hostId: ciRoute.hostId, signal: deps.lifecycle.signal },
-            );
-            const prGroup = await deps.placementService.ensurePrGroup(
-              {
-                projectId: ciRoute.projectId,
-                folderId: ciRoute.folderId,
-                hostId: ciRoute.hostId,
-              },
-              rows,
-              config.prAutomation.prGroupName,
-            );
-            await prThreadRunner.dispatchPrPhase({
-              item,
-              headSha: decision.headSha,
-              phase: "main_fix",
-              prompt: prMainFixPrompt({
-                config,
-                item,
-                checkout: checked.path,
-                headSha: decision.headSha,
-              }),
-              route: { ...ciRoute, folderId: ciRoute.folderId },
-              prGroupId: prGroup.id,
-              checkoutPath: checked.path,
-              nextStatus: "implementing",
-              title: `Repo Pulse CI fix: ${item.repo} ${shortSha(decision.headSha)}`,
-            });
-            deps.logger?.info?.(
-              `[dispatch] Dispatched main branch fix: ${item.repo} run=${item.number} sha=${shortSha(decision.headSha)}`,
-            );
+            if (await itemBusy(item)) continue;
+            const { api } = await github();
+            const res = await postScreeningComment(api, item, decision.reason);
+            if (res.posted) {
+              const nowIso = new Date().toISOString();
+              await put({
+                ...item,
+                lastFeedbackSha: decision.headSha,
+                status: "waiting",
+                waitingSince: item.waitingSince ?? nowIso,
+              });
+              dispatchedItemIds.add(item.id);
+              publish();
+              deps.logger?.info?.(
+                `[orchestrator] Posted screening comment: ${item.repo} #${item.number} reason=${decision.reason} sha=${shortSha(decision.headSha)}`,
+              );
+            }
           } catch (error) {
             deps.logger?.error?.(
-              `[dispatch] Main branch fix failed: ${item.repo} run=${item.number} reason=${errorMessage(error)}`,
+              `[orchestrator] Screening comment failed: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
             );
           }
+          continue;
+        }
+
+        if (decision.kind === "author_reminder") {
+          try {
+            if (await itemBusy(item)) continue;
+            const { api } = await github();
+            const res = await postAuthorReminder(
+              api,
+              item,
+              decision.hoursWaiting,
+              decision.waitingSince,
+            );
+            if (res.posted) {
+              await put({
+                ...item,
+                reminderSentForWaitingSince: decision.waitingSince,
+              });
+              dispatchedItemIds.add(item.id);
+              publish();
+              deps.logger?.info?.(
+                `[orchestrator] Posted 24h author reminder: ${item.repo} #${item.number} hours=${decision.hoursWaiting} sha=${shortSha(decision.headSha)}`,
+              );
+            }
+          } catch (error) {
+            deps.logger?.error?.(
+              `[orchestrator] Author reminder failed: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+            );
+          }
+          continue;
+        }
+
+        if (decision.kind === "park_review_round_limit") {
+          await put({
+            ...item,
+            ...decision.rereviewPatch,
+            status: "awaiting_decision",
+            riskReasons: [
+              ...(item.riskReasons ?? []).filter(
+                (reason) => reason !== "reviewRoundLimit",
+              ),
+              "reviewRoundLimit",
+            ],
+          });
+          publish();
+          deps.logger?.info?.(
+            `[orchestrator] Review round limit reached: ${item.repo} #${item.number} rounds=${item.reviewRounds ?? 0}/${config.prAutomation.maxReviewRounds} sha=${shortSha(decision.headSha ?? "unknown")}`,
+          );
+          continue;
+        }
+
+        if (decision.kind === "park_takeover_round_limit") {
+          if (await itemBusy(item)) continue;
+          await put({
+            ...item,
+            ...decision.rereviewPatch,
+            status: "awaiting_decision",
+            takeoverPending: false,
+            riskReasons: [
+              ...(item.riskReasons ?? []).filter(
+                (reason) => reason !== "takeoverRoundLimit",
+              ),
+              "takeoverRoundLimit",
+            ],
+          });
+          publish();
+          deps.logger?.info?.(
+            `[orchestrator] Takeover round limit reached: ${item.repo} #${item.number} rounds=${decision.takeoverRounds}/${config.prAutomation.maxTakeoverRounds} sha=${shortSha(decision.headSha)}`,
+          );
           continue;
         }
 
@@ -417,26 +640,22 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
           continue;
         }
 
-        const decision = decideNextPrAction({
-          item,
-          ignored: Boolean(display.ignored),
-          active,
-          config,
-        });
-        if (decision.kind === "skip") continue;
-
         if (decision.kind === "pending_takeover") {
-          repos.add(item.repo);
           try {
-            if (await repositoryBusy(item.repo)) continue;
-            if (decision.action === "merge")
-              await prThreadRunner.continueMaintainerMerge({
-                item,
-                patch: {},
-                headSha: decision.headSha,
+            if (await itemBusy(item)) continue;
+            if (decision.action === "merge") {
+              if (await repoWriterBusy(item.repo)) continue;
+              const mergeRes = await mergePrByCode(item, {
                 riskReasons: decision.riskReasons,
+                triggerRelease: false,
               });
-            else if (decision.action === "refix")
+              if (mergeRes.merged) {
+                mergedAny = true;
+                writerRepos.add(item.repo);
+              }
+              dispatchedItemIds.add(item.id);
+            } else if (decision.action === "refix") {
+              if ((await checkModelBudget()).paused) continue;
               await prThreadRunner.continueTakeover({
                 item,
                 patch: { lastFeedbackSha: decision.headSha },
@@ -444,7 +663,15 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
                 reason: "checksFailing",
                 riskReasons: decision.riskReasons,
               });
-            else
+              dispatchedItemIds.add(item.id);
+            } else {
+              if ((await checkModelBudget()).paused) continue;
+              if (activeReviewCount >= MAX_PARALLEL_REVIEWS) {
+                deps.logger?.info?.(
+                  `[orchestrator] Deferring PR review (concurrency cap): ${item.repo} #${item.number} activeReviews=${activeReviewCount}/${MAX_PARALLEL_REVIEWS}`,
+                );
+                continue;
+              }
               await prThreadRunner.continueWithPhase({
                 item,
                 patch: {},
@@ -461,23 +688,27 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
                     headSha: decision.headSha,
                     changedFiles: item.prFiles ?? [],
                     changedLines: item.prChangedLines ?? 0,
-                    riskLaneHint: "yellow_lane",
                     riskReasons: decision.riskReasons,
                     previousReviewedSha: item.lastReviewedSha,
                     round: (item.reviewRounds ?? 0) + 1,
                     maxRounds: config.prAutomation.maxReviewRounds,
                     checksAwaitingApproval: item.checksAwaitingApproval,
                     checksState: item.prChecksState,
-                    maintainerTakeover: !hasTakeoverVetoReason(
-                      decision.riskReasons,
-                    ),
-                    reviewStrategy: config.prAutomation.reviewStrategy,
+                    maintainerTakeover:
+                      !hasExternalProtectedPaths(item, config) &&
+                      !hasTakeoverVetoReason(decision.riskReasons),
                     openFindings: (item.reviewFindings ?? []).filter(
                       (finding) => finding.status === "open",
                     ),
                     maintainerFixesSince: item.lastTakeoverSha,
                   }),
               });
+              activeReviewCount++;
+              dispatchedItemIds.add(item.id);
+              deps.logger?.info?.(
+                `[orchestrator] Dispatched PR review: ${item.repo} #${item.number} sha=${shortSha(decision.headSha)} activeReviews=${activeReviewCount}/${MAX_PARALLEL_REVIEWS}`,
+              );
+            }
             deps.logger?.info?.(
               `[dispatch] Maintainer pipeline step: ${item.repo} #${item.number} action=${decision.action} sha=${shortSha(decision.headSha)}`,
             );
@@ -490,49 +721,22 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
           continue;
         }
 
-        if (decision.kind === "park_review_round_limit") {
-          // Stop the reviewer/author ping-pong: the owner decides whether the
-          // maintainer finishes the PR or it is declined.
-          await put({
-            ...item,
-            ...decision.rereviewPatch,
-            status: "awaiting_decision",
-            riskLane: "yellow_lane",
-            riskReasons: [
-              ...(item.riskReasons ?? []).filter(
-                (reason) => reason !== "reviewRoundLimit",
-              ),
-              "reviewRoundLimit",
-            ],
-          });
-          publish();
-          deps.logger?.warn?.(
-            `[dispatch] PR review round limit reached: ${item.repo} #${item.number} rounds=${item.reviewRounds ?? 0} max=${config.prAutomation.maxReviewRounds} sha=${shortSha(decision.headSha ?? "unknown")}`,
-          );
-          continue;
-        }
-
-        repos.add(item.repo);
-
         try {
-          if (await repositoryBusy(item.repo)) continue;
-          if (decision.kind === "park_takeover_round_limit") {
-            await put({
-              ...item,
-              ...decision.rereviewPatch,
-              status: "awaiting_decision",
-              takeoverPending: false,
-              riskLane: "yellow_lane",
-              riskReasons: [
-                ...(item.riskReasons ?? []).filter(
-                  (reason) => reason !== "takeoverRoundLimit",
-                ),
-                "takeoverRoundLimit",
-              ],
-            });
-            publish();
-            deps.logger?.warn?.(
-              `[dispatch] Maintainer round limit reached: ${item.repo} #${item.number} rounds=${decision.takeoverRounds} max=${config.prAutomation.maxTakeoverRounds} sha=${shortSha(decision.headSha)}`,
+          if (await itemBusy(item)) continue;
+          if ((await checkModelBudget()).paused) continue;
+
+          if (
+            decision.kind === "post_merge_release" &&
+            (await repoWriterBusy(item.repo))
+          )
+            continue;
+
+          if (
+            decision.kind === "review" &&
+            activeReviewCount >= MAX_PARALLEL_REVIEWS
+          ) {
+            deps.logger?.info?.(
+              `[orchestrator] Deferring PR review (concurrency cap): ${item.repo} #${item.number} activeReviews=${activeReviewCount}/${MAX_PARALLEL_REVIEWS}`,
             );
             continue;
           }
@@ -571,6 +775,8 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
               checkoutPath: checked.path,
               nextStatus: "implementing",
             });
+            writerRepos.add(item.repo);
+            dispatchedItemIds.add(item.id);
             deps.logger?.info?.(
               `[dispatch] Dispatched PR post-merge release: ${item.repo} #${item.number} mergeSha=${shortSha(decision.mergeCommitSha)}`,
             );
@@ -609,86 +815,15 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
                   : { lastReviewedSha: decision.headSha }),
               },
             });
+            dispatchedItemIds.add(item.id);
             deps.logger?.info?.(
-              `[dispatch] Dispatched maintainer takeover: ${item.repo} #${item.number} reason=${decision.reason} sha=${shortSha(decision.headSha)}`,
-            );
-            continue;
-          }
-
-          if (decision.kind === "failure_feedback") {
-            const { api } = await github();
-            let failedChecks: Awaited<
-              ReturnType<typeof collectFailedCheckExcerpts>
-            > = [];
-            let summaryChecks: {
-              name: string;
-              id?: number;
-              detailsUrl?: string;
-              conclusion: string;
-            }[] = [];
-            let checkRuns: any[] | null = null;
-            try {
-              checkRuns = await api.checkRuns(item.repo, decision.headSha);
-            } catch (error) {
-              deps.logger?.warn?.(
-                `[dispatch] Failed to fetch check-runs for failure excerpts: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
-              );
-              checkRuns = null;
-            }
-            if (checkRuns) {
-              let commitStatus: { state?: string } | null = null;
-              try {
-                commitStatus = await api.commitStatus(
-                  item.repo,
-                  decision.headSha,
-                );
-              } catch (error) {
-                deps.logger?.warn?.(
-                  `[dispatch] Failed to fetch commit status for failure excerpts: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
-                );
-              }
-              summaryChecks = summarizePrChecks(
-                decision.headSha,
-                checkRuns,
-                commitStatus,
-                config.prAutomation.requiredChecks,
-              ).failedChecks;
-            }
-            if (!summaryChecks.length)
-              summaryChecks = (item.failedCheckNames ?? []).map((name) => ({
-                name,
-                conclusion: "failure",
-              }));
-            if (summaryChecks.length)
-              failedChecks = await collectFailedCheckExcerpts(
-                { github: api, logger: deps.logger },
-                item.repo,
-                summaryChecks,
-              );
-            const prompt = prFailureFeedbackPrompt({
-              config,
-              item,
-              checkout: checked.path,
-              headSha: decision.headSha,
-              failedChecks,
-            });
-            await prThreadRunner.dispatchPrPhase({
-              item,
-              headSha: decision.headSha,
-              phase: "failure_feedback",
-              prompt,
-              route: readyRoute,
-              prGroupId: prGroup.id,
-              checkoutPath: checked.path,
-              nextStatus: "implementing",
-            });
-            deps.logger?.info?.(
-              `[dispatch] Dispatched PR failure feedback: ${item.repo} #${item.number} sha=${shortSha(decision.headSha)}`,
+              `[orchestrator] Triggered maintainer takeover: ${item.repo} #${item.number} reason=${decision.reason} round=${decision.takeoverRounds + 1}/${config.prAutomation.maxTakeoverRounds} sha=${shortSha(decision.headSha)}`,
             );
             continue;
           }
 
           if (decision.kind === "review") {
+            const ownerPr = isOwnerAuthor(item.author, config.owner);
             const prompt = prReviewPrompt({
               config,
               item,
@@ -696,7 +831,6 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
               headSha: decision.headSha,
               changedFiles: item.prFiles ?? [],
               changedLines: item.prChangedLines ?? 0,
-              riskLaneHint: decision.riskHint.lane,
               riskReasons: decision.riskHint.reasons,
               previousReviewedSha: item.lastReviewedSha,
               round: (item.reviewRounds ?? 0) + 1,
@@ -704,10 +838,10 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
               checksAwaitingApproval: item.checksAwaitingApproval,
               checksState: item.prChecksState,
               maintainerTakeover:
+                ownerPr &&
                 config.prAutomation.enabled &&
                 config.prAutomation.maintainerTakeover &&
                 !hasTakeoverVetoReason(decision.riskHint.reasons),
-              reviewStrategy: config.prAutomation.reviewStrategy,
               openFindings: (item.reviewFindings ?? []).filter(
                 (finding) => finding.status === "open",
               ),
@@ -723,8 +857,10 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
               nextStatus: "analysis",
               extraPatch: decision.rereviewPatch,
             });
+            activeReviewCount++;
+            dispatchedItemIds.add(item.id);
             deps.logger?.info?.(
-              `[dispatch] Dispatched PR AI Factory review: ${item.repo} #${item.number} sha=${shortSha(decision.headSha)}`,
+              `[orchestrator] Dispatched PR review: ${item.repo} #${item.number} sha=${shortSha(decision.headSha)} activeReviews=${activeReviewCount}/${MAX_PARALLEL_REVIEWS}`,
             );
           }
         } catch (error) {
@@ -743,12 +879,16 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
           );
         }
     }
+    if (mergedAny) {
+      await runPrAutomation();
+    }
   }
 
   return {
     recoverLegacyTakeoverBlockedPrs,
     closeResolvedPrDiscussions,
     markDiscussionHandled,
+    mergePrByCode,
     runPrAutomation,
   };
 }

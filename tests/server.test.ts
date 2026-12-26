@@ -118,11 +118,14 @@ describe("dispatch lifecycle", () => {
     ]);
     await h.harness.lifecycle.dispose();
   });
-  it("keeps auto mode disabled by default and installs a startup guard and one native schedule", async () => {
+  it("keeps auto mode disabled by default and installs a startup guard and poll/fast-poll schedules", async () => {
     const h = await setup();
     expect(configSchema.parse({}).automatic).toBe(false);
     expect(h.harness.registrations.services).toHaveLength(1);
-    expect(h.harness.registrations.schedules).toHaveLength(1);
+    expect(h.harness.registrations.schedules.map((s) => s.name)).toEqual([
+      "poll",
+      "fast-poll",
+    ]);
     await h.harness.lifecycle.dispose();
   });
 });

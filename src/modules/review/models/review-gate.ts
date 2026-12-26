@@ -82,20 +82,12 @@ export function createReviewFindingId(
 }
 
 export function resolveEffectiveRoundMode(
-  strategy: ReviewStrategy,
+  _strategy: ReviewStrategy | undefined,
   round: number,
-  maxRounds: number,
+  _maxRounds: number,
   hasPreviousOpenFindings: boolean,
 ): EffectiveRoundMode {
-  if (strategy === "full_re_review") return "full_re_review";
-  if (strategy === "closure_first") {
-    return hasPreviousOpenFindings || round > 1 ? "closure_first" : "search";
-  }
-  // search_then_close: search on rounds 1..maxRounds-1, strict closure on final round
-  if (round >= Math.max(1, maxRounds) && (hasPreviousOpenFindings || round > 1)) {
-    return "closure_first";
-  }
-  return "search";
+  return hasPreviousOpenFindings || round > 1 ? "closure_first" : "search";
 }
 
 const STOP_HEADERS = new Set([
@@ -264,7 +256,7 @@ export function parseStructuredReviewOutput(
 export function evaluateReviewGate(input: {
   text: string | null | undefined;
   verdict: ReviewVerdict | undefined;
-  strategy: ReviewStrategy;
+  strategy?: ReviewStrategy;
   round: number;
   maxRounds: number;
   headSha: string;
@@ -344,13 +336,10 @@ export function evaluateReviewGate(input: {
   let downgradedToAdvisories = 0;
 
   for (const finding of parsed.blockingFindings) {
-    // Under strict closure_first on round 2+, plain [code] nitpicks cannot open
-    // new blockers; only [regression] or [security] defects may block.
-    if (
-      effectiveRoundMode === "closure_first" &&
-      previousOpen.length > 0 &&
-      finding.source === "code"
-    ) {
+    // Under closure_first on round 2+ (or whenever previous open findings
+    // exist), plain [code] nitpicks cannot open new blockers; only [regression]
+    // or [security] defects may block.
+    if (effectiveRoundMode === "closure_first" && finding.source === "code") {
       advisories.push(finding.text);
       downgradedToAdvisories += 1;
       continue;

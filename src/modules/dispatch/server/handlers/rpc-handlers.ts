@@ -57,6 +57,10 @@ export function registerDispatchHandlers({
       queue.run(() => dispatchService.decideUnlocked(id, decision, note)),
     mark: ({ id, status }) =>
       queue.run(() => dispatchService.mark(id, status)),
+    approve_protected_merge: ({ id, headSha }) =>
+      queue.run(() => dispatchService.approveProtectedMerge(id, headSha)),
+    resume_daily_budget: () =>
+      queue.run(() => dispatchService.resumeDailyBudget()),
   });
 
   bb.experimental_hooks.on("message.dispatch", async (context) => {
@@ -103,6 +107,12 @@ export function registerDispatchHandlers({
         await dispatchService.refresh();
     }),
   );
+
+  // Lightweight 1-minute PR fast-poll runs outside the serial queue so a slow
+  // full refresh never blocks fast check/PR detection.
+  bb.background.schedule("fast-poll", "* * * * *", async () => {
+    if (getConfig().projectId) await dispatchService.fastPoll();
+  });
 
   bb.background.service("startup", {
     async start(signal) {

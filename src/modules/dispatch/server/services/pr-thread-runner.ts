@@ -4,9 +4,12 @@ import type { Github } from "../../../activity/server/index";
 import { summarizePrChecks } from "../../../checks/index";
 import {
   evaluatePrRisk,
+  hasExternalProtectedPaths,
   hasTakeoverVetoReason,
-  maintainerTakeoverReason,
+  isOwnerAuthor,
   pendingTakeoverAction,
+  reviewRoundLimitReached,
+  type TakeoverReason,
 } from "../../../policy/index";
 import { resolveRoute, type Route } from "../../../placement/index";
 import { prThreadKey } from "../../../placement/server/index";
@@ -18,14 +21,13 @@ import {
   parseReviewVerdict,
   prCompletion,
   prFailureFeedbackPrompt,
-  prGreenLaneMergePrompt,
-  prMaintainerMergePrompt,
   prMaintainerTakeoverPrompt,
   prPostMergeReleasePrompt,
   prReviewPrompt,
 } from "../../../review/index";
 import { isShippedTwoStagePrompt } from "../../../../contracts/agent-contract";
 import type { Config } from "../../../settings/index";
+import type { ModelBudgetStatus } from "../repositories/budget-repository";
 import type { DispatchServiceDependencies } from "./dispatch-service";
 
 export const activeThreadStatuses = [
@@ -141,6 +143,16 @@ export type PrThreadRunnerContext = {
   persistGithub(state: GithubSession): Promise<void>;
   markDiscussionHandled(item: Item, handledAt: string): Promise<void>;
   repositoryBusy(repo: string): Promise<boolean>;
+  checkModelBudget(): Promise<ModelBudgetStatus>;
+  consumeModelBudget(): Promise<ModelBudgetStatus>;
+  mergePrByCode(
+    item: Item,
+    options?: {
+      patch?: Partial<Item>;
+      riskReasons?: string[];
+      triggerRelease?: boolean;
+    },
+  ): Promise<{ merged: boolean; reason?: string; item: Item }>;
 };
 
 export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
@@ -151,6 +163,9 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
     createGithub,
     persistGithub,
     markDiscussionHandled,
+    checkModelBudget,
+    consumeModelBudget,
+    mergePrByCode,
   } = ctx;
 
   const prRunKey = (threadId: string) => "pr-run:" + threadId;
@@ -219,6 +234,10 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
   }
 
   async function dispatchPrPhase(input: DispatchPrPhaseInput) {
+    const budget = await checkModelBudget();
+    if (budget.paused) {
+      return { threadId: null, budgetPaused: true as const };
+    }
     const config = deps.getConfig();
     const contract = isShippedTwoStagePrompt(config.prompt)
       ? "default"
@@ -296,12 +315,13 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
         await clearPrRun(threadId);
         throw error;
       }
+      await consumeModelBudget();
       await markDiscussionHandled(item, handledAt);
       publish();
       deps.logger?.info?.(
         `[dispatch] Phase dispatched: phase=${input.phase} repo=${item.repo} number=${item.number} sha=${shortSha(input.headSha)} thread=${threadId} continued=${continueExisting} contract=${contract} agent=${agent.provider}/${agent.model}`,
       );
-      return { threadId };
+      return { threadId, budgetPaused: false as const };
     }
 
     if (existingThreadId) await clearPrRun(existingThreadId);
@@ -365,12 +385,13 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
       }
       throw error;
     }
+    await consumeModelBudget();
     await markDiscussionHandled(item, handledAt);
     publish();
     deps.logger?.info?.(
       `[dispatch] Phase dispatched: phase=${input.phase} repo=${item.repo} number=${item.number} sha=${shortSha(input.headSha)} thread=${thread.id} continued=${continueExisting} contract=${contract} agent=${agent.provider}/${agent.model}`,
     );
-    return { threadId: thread.id };
+    return { threadId: thread.id, budgetPaused: false as const };
   }
 
   // Continue a reviewed PR into its next phase (merge or takeover) in the same
@@ -387,6 +408,16 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
   }) {
     const config = deps.getConfig();
     const { item } = input;
+    const budget = await checkModelBudget();
+    if (budget.paused) {
+      await put({
+        ...item,
+        ...input.patch,
+        status: activePhase(item.status) ? "waiting" : item.status,
+      });
+      publish();
+      return;
+    }
     try {
       const rows = await deps.projectFolders.list();
       const route = resolveRoute(item.repo, config, rows);
@@ -430,7 +461,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
         ...item,
         ...input.patch,
         status: "awaiting_decision",
-        riskLane: "yellow_lane",
         riskReasons: [
           ...input.riskReasons.filter((reason) => reason !== input.failureReason),
           input.failureReason,
@@ -461,6 +491,8 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
       reviewVerdict: "approve_auto",
       isDraft: candidate.isDraft,
       isMarketplace: false,
+      ownerApprovedMergeSha: candidate.ownerApprovedMergeSha,
+      headSha: input.headSha,
       policy: config.prAutomation,
     });
     const combinedReasons = [
@@ -472,15 +504,14 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
     const vetoReasons = combinedReasons.filter((reason) =>
       hasTakeoverVetoReason([reason]),
     );
-    if (vetoReasons.length > 0) {
+    if (vetoReasons.length > 0 || hasExternalProtectedPaths(candidate, config)) {
       deps.logger?.warn?.(
-        `[dispatch] Maintainer takeover vetoed: ${item.repo} #${item.number} sha=${shortSha(input.headSha)} vetoReason=${vetoReasons.join(",")}`,
+        `[dispatch] Maintainer takeover vetoed: ${item.repo} #${item.number} sha=${shortSha(input.headSha)} vetoReason=${vetoReasons.join(",") || "protectedPaths"}`,
       );
       await put({
         ...candidate,
         status: "awaiting_decision",
         takeoverPending: false,
-        riskLane: "yellow_lane",
         riskReasons: combinedReasons,
       });
       return;
@@ -492,7 +523,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
         ...input.patch,
         status: "awaiting_decision",
         takeoverPending: false,
-        riskLane: "yellow_lane",
         riskReasons: [
           ...input.riskReasons.filter(
             (reason) => reason !== "takeoverRoundLimit",
@@ -500,12 +530,22 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           "takeoverRoundLimit",
         ],
       });
-      deps.logger?.warn?.(
-        `[dispatch] Maintainer round limit reached: ${item.repo} #${item.number} rounds=${rounds} max=${config.prAutomation.maxTakeoverRounds} sha=${shortSha(input.headSha)}`,
+      deps.logger?.info?.(
+        `[orchestrator] Takeover round limit reached: ${item.repo} #${item.number} rounds=${rounds}/${config.prAutomation.maxTakeoverRounds} sha=${shortSha(input.headSha)}`,
       );
       return;
     }
     const findings = input.patch.reviewFindings ?? item.reviewFindings;
+    const budget = await checkModelBudget();
+    if (budget.paused) {
+      await put({
+        ...item,
+        ...input.patch,
+        status: activePhase(item.status) ? "waiting" : item.status,
+      });
+      publish();
+      return;
+    }
     await continueWithPhase({
       item,
       patch: {
@@ -531,78 +571,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           reviewerThreadId: item.threadId,
           round: rounds + 1,
           maxRounds: config.prAutomation.maxTakeoverRounds,
-        }),
-    });
-  }
-
-  // Merge and release a head the independent reviewer approved after the
-  // maintainer fix stage.
-  async function continueMaintainerMerge(input: {
-    item: Item;
-    patch: Partial<Item>;
-    headSha: string;
-    riskReasons: string[];
-  }) {
-    const config = deps.getConfig();
-    const candidate: Item = { ...input.item, ...input.patch };
-    const risk = evaluatePrRisk({
-      author: candidate.author,
-      owner: config.owner,
-      changedFiles: candidate.prFiles ?? [],
-      changedLines: candidate.prChangedLines ?? 0,
-      checksState: candidate.prChecksState ?? "pending",
-      checksAwaitingApproval: candidate.checksAwaitingApproval,
-      reviewVerdict: "approve_auto",
-      isDraft: candidate.isDraft,
-      isMarketplace: false,
-      policy: config.prAutomation,
-    });
-    const combinedReasons = [
-      ...new Set([
-        ...risk.reasons,
-        ...input.riskReasons.filter((reason) => reason !== "untrustedAuthor"),
-      ]),
-    ];
-    const vetoReasons = combinedReasons.filter((reason) =>
-      hasTakeoverVetoReason([reason]),
-    );
-    const checksNotPassing =
-      candidate.prChecksState !== "passing" ||
-      risk.reasons.includes("checksNotPassing");
-    if (vetoReasons.length > 0 || checksNotPassing) {
-      const allVetos = [
-        ...vetoReasons,
-        ...(checksNotPassing && !vetoReasons.includes("checksNotPassing")
-          ? ["checksNotPassing"]
-          : []),
-      ];
-      deps.logger?.warn?.(
-        `[dispatch] Maintainer merge vetoed: ${candidate.repo} #${candidate.number} sha=${shortSha(input.headSha)} vetoReason=${allVetos.join(",")}`,
-      );
-      await put({
-        ...candidate,
-        status: "awaiting_decision",
-        takeoverPending: false,
-        riskLane: "yellow_lane",
-        riskReasons: combinedReasons,
-      });
-      return;
-    }
-    await continueWithPhase({
-      item: input.item,
-      patch: input.patch,
-      headSha: input.headSha,
-      phase: "maintainer_merge",
-      riskReasons: input.riskReasons,
-      failureReason: "mergeDispatchFailed",
-      buildPrompt: (checkout) =>
-        prMaintainerMergePrompt({
-          config,
-          item: input.item,
-          checkout,
-          headSha: input.headSha,
-          runTestBench: config.prAutomation.runTestBenchBeforeMerge,
-          autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
         }),
     });
   }
@@ -721,43 +689,13 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
 
   async function redispatchPrPhase(item: Item, prRun: PrRun) {
     const config = deps.getConfig();
-    if (prRun.phase === "maintainer_merge") {
-      await continueWithPhase({
-        item,
-        patch: {},
-        headSha: prRun.headSha,
-        phase: "maintainer_merge",
+    if (
+      prRun.phase === "maintainer_merge" ||
+      prRun.phase === "green_lane_merge"
+    ) {
+      await mergePrByCode(item, {
         riskReasons: item.riskReasons ?? [],
-        failureReason: "mergeDispatchFailed",
-        buildPrompt: (checkout) =>
-          prMaintainerMergePrompt({
-            config,
-            item,
-            checkout,
-            headSha: prRun.headSha,
-            runTestBench: config.prAutomation.runTestBenchBeforeMerge,
-            autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
-          }),
-      });
-      return;
-    }
-    if (prRun.phase === "green_lane_merge") {
-      await continueWithPhase({
-        item,
-        patch: {},
-        headSha: prRun.headSha,
-        phase: "green_lane_merge",
-        riskReasons: item.riskReasons ?? [],
-        failureReason: "autoMergeDispatchFailed",
-        buildPrompt: (checkout) =>
-          prGreenLaneMergePrompt({
-            config,
-            item,
-            checkout,
-            headSha: prRun.headSha,
-            runTestBench: config.prAutomation.runTestBenchBeforeMerge,
-            autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
-          }),
+        triggerRelease: true,
       });
       return;
     }
@@ -834,7 +772,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             headSha: prRun.headSha,
             changedFiles: item.prFiles ?? [],
             changedLines: item.prChangedLines ?? 0,
-            riskLaneHint: riskHint.lane,
             riskReasons: riskHint.reasons,
             previousReviewedSha: item.lastReviewedSha,
             round: (item.reviewRounds ?? 0) + 1,
@@ -842,10 +779,12 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             checksAwaitingApproval: item.checksAwaitingApproval,
             checksState: item.prChecksState,
             maintainerTakeover:
+              (isOwnerAuthor(item.author, config.owner) ||
+                Boolean(item.takeoverPending)) &&
               config.prAutomation.enabled &&
               config.prAutomation.maintainerTakeover &&
+              !hasExternalProtectedPaths(item, config) &&
               !hasTakeoverVetoReason(riskHint.reasons),
-            reviewStrategy: config.prAutomation.reviewStrategy,
             openFindings: (item.reviewFindings ?? []).filter(
               (finding) => finding.status === "open",
             ),
@@ -907,7 +846,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
         status: "awaiting_decision",
         ...(needsTakeoverBlocked
           ? {
-              riskLane: "yellow_lane" as const,
               riskReasons: [
                 ...(item.riskReasons ?? []).filter(
                   (reason) => reason !== "takeoverBlocked",
@@ -1099,11 +1037,9 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
       ];
 
       if (action === "merge") {
-        await continueMaintainerMerge({
-          item: updated,
-          patch: {},
-          headSha,
+        await mergePrByCode(updated, {
           riskReasons,
+          triggerRelease: true,
         });
       } else if (action === "refix") {
         await continueTakeover({
@@ -1130,15 +1066,15 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
               headSha,
               changedFiles: updated.prFiles ?? [],
               changedLines: updated.prChangedLines ?? 0,
-              riskLaneHint: "yellow_lane",
               riskReasons,
               previousReviewedSha: updated.lastReviewedSha,
               round: (updated.reviewRounds ?? 0) + 1,
               maxRounds: config.prAutomation.maxReviewRounds,
               checksAwaitingApproval: updated.checksAwaitingApproval,
               checksState: updated.prChecksState,
-              maintainerTakeover: !hasTakeoverVetoReason(riskReasons),
-              reviewStrategy: config.prAutomation.reviewStrategy,
+              maintainerTakeover:
+                !hasExternalProtectedPaths(updated, config) &&
+                !hasTakeoverVetoReason(riskReasons),
               openFindings: (updated.reviewFindings ?? []).filter(
                 (finding) => finding.status === "open",
               ),
@@ -1239,6 +1175,8 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             `[dispatch] PR review had aif-gate-result without REPO_PULSE_VERDICT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
           );
         const config = deps.getConfig();
+        const isOwner = isOwnerAuthor(item.author, config.owner);
+        const externalProtected = hasExternalProtectedPaths(item, config);
         const preRisk = evaluatePrRisk({
           author: item.author,
           owner: config.owner,
@@ -1249,12 +1187,13 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           reviewVerdict: "approve_auto",
           isDraft: item.isDraft,
           isMarketplace: false,
+          ownerApprovedMergeSha: item.ownerApprovedMergeSha,
+          headSha: prRun.headSha,
           policy: config.prAutomation,
         });
         const gate = evaluateReviewGate({
           text: assistantText,
           verdict: parsedVerdict,
-          strategy: config.prAutomation.reviewStrategy,
           round: (item.reviewRounds ?? 0) + 1,
           maxRounds: config.prAutomation.maxReviewRounds,
           headSha: prRun.headSha,
@@ -1262,6 +1201,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           maintainerTakeover:
             config.prAutomation.enabled &&
             config.prAutomation.maintainerTakeover &&
+            !externalProtected &&
             !hasTakeoverVetoReason(preRisk.reasons),
         });
         const verdict = gate.verdict;
@@ -1282,7 +1222,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             `[dispatch] PR review gate has openCount=0 with non-approval verdict: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)} verdict=${verdict ?? "unparsed"} openCount=${gate.openCount}`,
           );
         const findingFields: Partial<Item> = {
-          reviewStrategy: config.prAutomation.reviewStrategy,
           ...(gate.findings.length > 0
             ? { reviewFindings: gate.findings }
             : {}),
@@ -1294,7 +1233,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
         if (!item.headSha || item.headSha !== prRun.headSha) {
           await clearPrRun(threadId);
           deps.logger?.warn?.(
-            `[dispatch] Blocked green-lane merge because PR head SHA changed during review: ${item.repo} #${item.number} reviewed=${shortSha(prRun.headSha)} current=${shortSha(item.headSha ?? "unknown")}`,
+            `[dispatch] Blocked auto-merge because PR head SHA changed during review: ${item.repo} #${item.number} reviewed=${shortSha(prRun.headSha)} current=${shortSha(item.headSha ?? "unknown")}`,
           );
           await put({
             ...item,
@@ -1304,7 +1243,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
               ? { reviewRounds: (item.reviewRounds ?? 0) + 1 }
               : {}),
             ...(verdict ? { reviewVerdict: verdict } : {}),
-            riskLane: "yellow_lane",
             riskReasons: ["headShaChanged"],
             status: "awaiting_decision",
           });
@@ -1325,6 +1263,8 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           reviewVerdict: verdict,
           isDraft: item.isDraft,
           isMarketplace: false,
+          ownerApprovedMergeSha: item.ownerApprovedMergeSha,
+          headSha: prRun.headSha,
           policy: config.prAutomation,
         });
         const effectiveReasons =
@@ -1333,29 +1273,27 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             ? [...risk.reasons, "unverifiedPreviousFindings"]
             : risk.reasons;
         deps.logger?.info?.(
-          `[dispatch] PR review finished: ${item.repo} #${item.number} verdict=${verdict ?? "unparsed"} lane=${risk.lane} reasons=${effectiveReasons.join(",") || "none"} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock} parser=${gate.parserMode} strategy=${config.prAutomation.reviewStrategy} mode=${gate.effectiveRoundMode} open=${gate.openCount} resolved=${gate.resolvedCount} new=${gate.newBlockingCount} downgraded=${gate.downgradedToAdvisories}`,
+          `[dispatch] PR review finished: ${item.repo} #${item.number} verdict=${verdict ?? "unparsed"} eligible=${risk.eligibleForAutoMerge} reasons=${effectiveReasons.join(",") || "none"} sha=${shortSha(prRun.headSha)} hasGateBlock=${hasGateBlock} parser=${gate.parserMode} mode=${gate.effectiveRoundMode} open=${gate.openCount} resolved=${gate.resolvedCount} new=${gate.newBlockingCount} downgraded=${gate.downgradedToAdvisories}`,
         );
+        const nextReviewRounds =
+          verdict && verdict !== "approve_auto"
+            ? (item.reviewRounds ?? 0) + 1
+            : (item.reviewRounds ?? 0);
         const baseFields: Partial<Item> = {
           ...findingFields,
           lastReviewedSha: prRun.headSha,
           ...(verdict && verdict !== "approve_auto"
-            ? { reviewRounds: (item.reviewRounds ?? 0) + 1 }
+            ? { reviewRounds: nextReviewRounds }
             : {}),
           ...(verdict ? { reviewVerdict: verdict } : {}),
-          riskLane: risk.lane,
           riskReasons: effectiveReasons,
         };
 
-        const takeover = verdict
-          ? maintainerTakeoverReason(
-              {
-                verdict,
-                riskReasons: effectiveReasons,
-                reviewRounds: baseFields.reviewRounds ?? item.reviewRounds,
-              },
-              config.prAutomation,
-            )
-          : undefined;
+        const canTakeover =
+          config.prAutomation.enabled &&
+          config.prAutomation.maintainerTakeover &&
+          !externalProtected &&
+          !hasTakeoverVetoReason(effectiveReasons);
 
         if (
           item.takeoverPending &&
@@ -1363,11 +1301,10 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
         ) {
           // Independent verification of the maintainer agent's fixes.
           if (verdict === "approve_auto")
-            await continueMaintainerMerge({
-              item,
+            await mergePrByCode(item, {
               patch: baseFields,
-              headSha: prRun.headSha,
               riskReasons: effectiveReasons,
+              triggerRelease: true,
             });
           else
             await continueTakeover({
@@ -1379,35 +1316,66 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             });
         } else if (verdict === "approve_auto" && risk.eligibleForAutoMerge) {
           deps.logger?.info?.(
-            `[dispatch] Verified PR head SHA pin before green-lane merge: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
+            `[dispatch] Verified PR head SHA pin before code squash merge: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
           );
-          await continueWithPhase({
-            item,
+          await mergePrByCode(item, {
             patch: baseFields,
-            headSha: prRun.headSha,
-            phase: "green_lane_merge",
             riskReasons: effectiveReasons,
-            failureReason: "autoMergeDispatchFailed",
-            buildPrompt: (checkout) =>
-              prGreenLaneMergePrompt({
-                config,
-                item,
-                checkout,
-                headSha: prRun.headSha,
-                runTestBench: config.prAutomation.runTestBenchBeforeMerge,
-                autoReleaseAfterMerge: config.prAutomation.autoReleaseAfterMerge,
-              }),
+            triggerRelease: true,
           });
-        } else if (takeover) {
+        } else if (verdict === "approve_auto" && canTakeover) {
           await continueTakeover({
             item,
             patch: baseFields,
             headSha: prRun.headSha,
-            reason: takeover,
+            reason: "cleanReviewBlockedByPolicy",
             riskReasons: effectiveReasons,
           });
         } else if (verdict === "request_changes") {
-          await put({ ...item, ...baseFields, status: "waiting" });
+          const openFindings = gate.findings.filter(
+            (finding) => finding.status === "open",
+          );
+          let immediateReason: TakeoverReason | undefined;
+          if (canTakeover) {
+            if (isOwner) {
+              immediateReason = "ownerPr";
+            } else if (item.authorRequestedTakeover === true) {
+              immediateReason = "authorRequested";
+            } else if (
+              reviewRoundLimitReached(nextReviewRounds, config.prAutomation)
+            ) {
+              immediateReason = "reviewRoundLimit";
+            } else if (
+              openFindings.length === 1 &&
+              openFindings[0].source === "code" &&
+              nextReviewRounds >= 2
+            ) {
+              immediateReason = "minorFix";
+            }
+          }
+          if (immediateReason) {
+            deps.logger?.info?.(
+              `[orchestrator] Triggered maintainer takeover: ${item.repo} #${item.number} reason=${immediateReason} sha=${shortSha(prRun.headSha)}`,
+            );
+            await continueTakeover({
+              item,
+              patch: baseFields,
+              headSha: prRun.headSha,
+              reason: immediateReason,
+              riskReasons: effectiveReasons,
+            });
+          } else {
+            const waitingSince = new Date().toISOString();
+            await put({
+              ...item,
+              ...baseFields,
+              status: "waiting",
+              waitingSince,
+            });
+            deps.logger?.info?.(
+              `[orchestrator] Waiting for author after review: ${item.repo} #${item.number} round=${nextReviewRounds} waitingSince=${waitingSince} sha=${shortSha(prRun.headSha)}`,
+            );
+          }
         } else {
           const vetoReasons = effectiveReasons.filter((reason) =>
             hasTakeoverVetoReason([reason]),
@@ -1500,7 +1468,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           await put({
             ...item,
             status: "awaiting_decision",
-            riskLane: "yellow_lane",
             riskReasons: [
               ...(item.riskReasons ?? []).filter(
                 (reason) => reason !== "takeoverBlocked",
@@ -1550,7 +1517,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           await put({
             ...item,
             status: "awaiting_decision",
-            riskLane: "yellow_lane",
             riskReasons: [
               ...(item.riskReasons ?? []).filter(
                 (reason) => reason !== "takeoverBlocked",
@@ -1827,7 +1793,6 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
     dispatchPrPhase,
     continueWithPhase,
     continueTakeover,
-    continueMaintainerMerge,
     reconcilePrWithGithub,
     redispatchPrPhase,
     handleUnfinishedPrPhase,

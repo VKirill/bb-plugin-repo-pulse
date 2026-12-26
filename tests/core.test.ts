@@ -3,6 +3,8 @@ import { configSchema } from "../src/modules/settings/index";
 import { createConfigRepository } from "../src/modules/settings/server/repositories/config-repository";
 import {
   githubItem,
+  hasAuthorTakeoverRequest,
+  isPrConflicted,
   mergeItem,
   threadStatus,
   buildPrompt,
@@ -10,7 +12,10 @@ import {
   type CacheEntry,
   type Item,
 } from "../src/modules/activity/index";
-import { Github } from "../src/modules/activity/server/repositories/github-client";
+import {
+  Github,
+  GithubHttpError,
+} from "../src/modules/activity/server/repositories/github-client";
 import { createItemRepository } from "../src/modules/activity/server/repositories/item-repository";
 const item = githubItem("VKirill/bb-plugin-test", "issue", {
   id: 1,
@@ -779,5 +784,264 @@ describe("legacy KV backward compatibility", () => {
       mergeCommitSha: "sha_merge_401_final",
       releasedMergeSha: "sha_merge_401_final",
     });
+  });
+
+  it("uses http:v4: cache prefix and keeps mergeable/mergeable_state while stripping body", async () => {
+    const store = new Map<string, unknown>();
+    const repo = createItemRepository({
+      kv: {
+        get: async <T>(key: string) => store.get(key) as T | undefined,
+        set: async (key: string, value: unknown) => {
+          store.set(key, value);
+        },
+        list: async (prefix: string) =>
+          [...store.keys()].filter((k) => k.startsWith(prefix)),
+      },
+    });
+    const responses = [
+      new Response(
+        JSON.stringify({
+          id: 7,
+          number: 7,
+          mergeable: false,
+          mergeable_state: "dirty",
+          body: "secret body",
+        }),
+        { status: 200, headers: { ETag: '"pr-7"' } },
+      ),
+      new Response(null, { status: 304 }),
+    ];
+    const api = new Github(
+      "tok",
+      {
+        get: (k) => repo.getCache(k),
+        set: (k, v) => repo.setCache(k, v),
+      },
+      async () => responses.shift()!,
+    );
+
+    const first = await api.getConditional("/repos/owner/repo/pulls/7");
+    expect(first).toEqual({
+      notModified: false,
+      data: { id: 7, number: 7, mergeable: false, mergeable_state: "dirty" },
+    });
+    const cacheKeys = [...store.keys()];
+    expect(cacheKeys).toHaveLength(1);
+    expect(cacheKeys[0].startsWith("http:v4:")).toBe(true);
+    expect(JSON.stringify([...store.values()])).not.toContain("secret body");
+
+    const second = await api.getConditional("/repos/owner/repo/pulls/7");
+    expect(second).toEqual({
+      notModified: true,
+      data: { id: 7, number: 7, mergeable: false, mergeable_state: "dirty" },
+    });
+
+    // getRaw returns body in-memory without writing to KV cache
+    const rawApi = new Github(
+      "tok",
+      {
+        get: (k) => repo.getCache(k),
+        set: (k, v) => repo.setCache(k, v),
+      },
+      async () =>
+        new Response(JSON.stringify([{ id: 1, body: "please take over" }]), {
+          status: 200,
+        }),
+    );
+    const raw = await rawApi.getRaw("/repos/owner/repo/issues/7/comments");
+    expect(raw).toEqual([{ id: 1, body: "please take over" }]);
+    expect(store.size).toBe(1);
+  });
+
+  it("supports authenticated Github write methods and enforces sha pin / 409 errors", async () => {
+    const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
+    const api = new Github(
+      "secret-token",
+      { get: async () => undefined, set: async () => {} },
+      async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url, method: init?.method, body });
+        if (url.endsWith("/issues/7/comments"))
+          return new Response(
+            JSON.stringify({ id: 501, html_url: "https://github.com/o/r/issues/7#c" }),
+            { status: 201 },
+          );
+        if (url.endsWith("/pulls/7/reviews"))
+          return new Response(JSON.stringify({ id: 601 }), { status: 200 });
+        if (url.endsWith("/pulls/7/reviews/601/dismissals"))
+          return new Response(JSON.stringify({ state: "DISMISSED" }), {
+            status: 200,
+          });
+        if (url.endsWith("/pulls/7/merge")) {
+          if (body?.sha === "stale_sha")
+            return new Response(JSON.stringify({ message: "Head branch modified" }), {
+              status: 409,
+            });
+          return new Response(
+            JSON.stringify({ merged: true, sha: "merged_sha_1", message: "Pull Request successfully merged" }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/releases"))
+          return new Response(
+            JSON.stringify({
+              id: 701,
+              tag_name: "v1.2.3",
+              html_url: "https://github.com/o/r/releases/tag/v1.2.3",
+            }),
+            { status: 201 },
+          );
+        return new Response("not found", { status: 404 });
+      },
+    );
+
+    const comment = await api.postIssueComment("owner/repo", 7, "Looks good");
+    expect(comment).toEqual({
+      id: 501,
+      html_url: "https://github.com/o/r/issues/7#c",
+    });
+
+    const review = await api.createPullReview("owner/repo", 7, {
+      commitId: "sha_1",
+      event: "APPROVE",
+      body: "LGTM",
+    });
+    expect(review).toEqual({ id: 601 });
+    await api.dismissPullReview("owner/repo", 7, 601, "Superseded");
+
+    const merged = await api.mergePullSquash(
+      "owner/repo",
+      7,
+      "sha_1",
+      "feat: add fast-poll (#7)",
+    );
+    expect(merged).toEqual({
+      merged: true,
+      sha: "merged_sha_1",
+      message: "Pull Request successfully merged",
+    });
+    expect(calls.find((c) => c.url.endsWith("/pulls/7/merge"))?.body).toEqual({
+      merge_method: "squash",
+      sha: "sha_1",
+      commit_title: "feat: add fast-poll (#7)",
+    });
+
+    await expect(
+      api.mergePullSquash("owner/repo", 7, "stale_sha"),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof GithubHttpError && err.status === 409,
+    );
+
+    const release = await api.createRelease("owner/repo", {
+      tagName: "v1.2.3",
+      name: "v1.2.3",
+      body: "Release notes",
+    });
+    expect(release).toEqual({
+      id: 701,
+      tag_name: "v1.2.3",
+      html_url: "https://github.com/o/r/releases/tag/v1.2.3",
+    });
+    expect(calls.find((c) => c.url.endsWith("/releases"))?.body).toEqual({
+      tag_name: "v1.2.3",
+      name: "v1.2.3",
+      body: "Release notes",
+      draft: false,
+      prerelease: false,
+    });
+
+    const unauth = new Github(undefined, {
+      get: async () => undefined,
+      set: async () => {},
+    });
+    await expect(
+      unauth.postIssueComment("owner/repo", 7, "hi"),
+    ).rejects.toThrow("githubTokenRequired");
+  });
+
+  it("classifies PR conflicts and author takeover phrases accurately", () => {
+    expect(isPrConflicted({ mergeable: null, mergeableState: "unknown" })).toBe(
+      false,
+    );
+    expect(isPrConflicted({ mergeable: true, mergeableState: "blocked" })).toBe(
+      false,
+    );
+    expect(isPrConflicted({ mergeable: true, mergeableState: "behind" })).toBe(
+      false,
+    );
+    expect(isPrConflicted({ mergeable: false, mergeableState: "clean" })).toBe(
+      true,
+    );
+    expect(isPrConflicted({ mergeable: null, mergeableState: "dirty" })).toBe(
+      true,
+    );
+
+    expect(hasAuthorTakeoverRequest("@repo-pulse takeover")).toBe(true);
+    expect(hasAuthorTakeoverRequest("Busy this week, please take over!")).toBe(
+      true,
+    );
+    expect(
+      hasAuthorTakeoverRequest("Feel free to finish this PR if needed."),
+    ).toBe(true);
+    expect(hasAuthorTakeoverRequest("Can you take over from here?")).toBe(true);
+    expect(hasAuthorTakeoverRequest("I will push a fix tomorrow.")).toBe(false);
+    expect(hasAuthorTakeoverRequest(undefined)).toBe(false);
+  });
+
+  it("invalidates ownerApprovedMergeSha on headSha change and resets waitingSince on author activity", () => {
+    const base: Item = {
+      id: "owner/repo:pr:10",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 10,
+      author: "contributor",
+      title: "Feature",
+      url: "https://github.com/owner/repo/pull/10",
+      updated: "2026-10-16T08:00:00Z",
+      fingerprint: "fp1",
+      status: "waiting",
+      closed: false,
+      headSha: "sha_a",
+      waitingSince: "2026-10-16T08:00:00Z",
+      lastAuthorActivityAt: "2026-10-16T08:00:00Z",
+      reminderSentForWaitingSince: "2026-10-16T08:00:00Z",
+      ownerApprovedMergeSha: "sha_a",
+      authorRequestedTakeover: true,
+    };
+
+    // Same headSha + newer author reply resets waitingSince and keeps ownerApprovedMergeSha
+    const afterReply = mergeItem(base, {
+      ...base,
+      waitingSince: undefined,
+      reminderSentForWaitingSince: undefined,
+      ownerApprovedMergeSha: undefined,
+      authorRequestedTakeover: undefined,
+      lastAuthorActivityAt: "2026-10-16T12:00:00Z",
+    });
+    expect(afterReply.ownerApprovedMergeSha).toBe("sha_a");
+    expect(afterReply.lastAuthorActivityAt).toBe("2026-10-16T12:00:00Z");
+    expect(afterReply.waitingSince).toBe("2026-10-16T12:00:00Z");
+    expect(afterReply.authorRequestedTakeover).toBe(true);
+
+    // New headSha invalidates ownerApprovedMergeSha, waitingSince, reminderSentForWaitingSince, authorRequestedTakeover
+    const afterPush = mergeItem(afterReply, {
+      ...base,
+      headSha: "sha_b",
+      fingerprint: "fp2",
+      waitingSince: undefined,
+      reminderSentForWaitingSince: undefined,
+      ownerApprovedMergeSha: undefined,
+      authorRequestedTakeover: undefined,
+      lastAuthorActivityAt: "2026-10-16T13:00:00Z",
+    });
+    expect("ownerApprovedMergeSha" in afterPush).toBe(false);
+    expect("waitingSince" in afterPush).toBe(false);
+    expect("reminderSentForWaitingSince" in afterPush).toBe(false);
+    expect("authorRequestedTakeover" in afterPush).toBe(false);
+    expect(afterPush.lastAuthorActivityAt).toBe("2026-10-16T13:00:00Z");
+    for (const [k, v] of Object.entries(afterPush)) {
+      expect(v, `key ${k} must not be explicit undefined`).not.toBeUndefined();
+    }
   });
 });

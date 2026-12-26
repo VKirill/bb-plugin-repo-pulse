@@ -1,0 +1,322 @@
+import { isPrConflicted, type Item } from "../../../activity/index";
+import { GithubHttpError, type Github } from "../../../activity/server/index";
+import {
+  hasExternalProtectedPaths,
+  isOwnerAuthor,
+  type ScreeningReason,
+} from "../../../policy/index";
+import type { Config } from "../../../settings/index";
+
+type ExecutorLogger = {
+  info?: (message: string) => void;
+  warn?: (message: string) => void;
+  error?: (message: string) => void;
+};
+
+const shortSha = (sha: string) => sha.slice(0, 7);
+
+const sanitizeText = (value: string, maxLen = 120): string =>
+  value
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+
+export function buildScreeningComment(input: {
+  reason: ScreeningReason;
+  headSha: string;
+  failedCheckNames?: string[];
+}): string {
+  const shortSha = sanitizeText(input.headSha, 40).slice(0, 7) || "current";
+  if (input.reason === "draft") {
+    return [
+      `Thanks for opening this pull request (commit \`${shortSha}\`).`,
+      "",
+      "It is currently marked as a **draft**, so automated review has not started yet. When it is ready, mark it **Ready for review** and we will review it automatically.",
+    ].join("\n");
+  }
+  if (input.reason === "conflict") {
+    return [
+      `This pull request (commit \`${shortSha}\`) currently has **merge conflicts** with the base branch.`,
+      "",
+      "Please merge the latest base branch into your branch (or rebase) to resolve the conflicts and push an update. Automated review will run as soon as conflicts are resolved and checks pass.",
+    ].join("\n");
+  }
+  const checks = (input.failedCheckNames ?? [])
+    .map((name) => sanitizeText(name, 100))
+    .filter(Boolean)
+    .slice(0, 10);
+  const checkList =
+    checks.length > 0
+      ? `\n\nFailing checks:\n${checks.map((name) => `- \`${name}\``).join("\n")}`
+      : "";
+  return [
+    `Automated checks are currently failing on commit \`${shortSha}\`.${checkList}`,
+    "",
+    "Please inspect the failing check logs, push a fix, and we will run the review automatically once checks are green.",
+  ].join("\n");
+}
+
+export function buildAuthorReminderComment(input: {
+  author: string;
+  hoursWaiting: number;
+  openFindingsCount?: number;
+}): string {
+  const handle = sanitizeText(input.author.replace(/^@+/, ""), 64);
+  const greeting = handle ? `Hi @${handle},` : "Hi,";
+  const hours = Math.max(1, Math.floor(input.hoursWaiting));
+  const findingsNote =
+    typeof input.openFindingsCount === "number" && input.openFindingsCount > 0
+      ? ` There ${input.openFindingsCount === 1 ? "is 1 open item" : `are ${input.openFindingsCount} open items`} waiting on an update.`
+      : "";
+  return [
+    `${greeting} friendly reminder — this pull request has been waiting for an update for about ${hours} hours.${findingsNote}`,
+    "",
+    "Please push an update or leave a comment when you have a chance. If we don't hear back within the remaining waiting window, our maintainer agent will step in to help finish the PR (or reply with `@repo-pulse takeover` if you'd like us to finish it sooner).",
+  ].join("\n");
+}
+
+export async function postScreeningComment(
+  api: Pick<Github, "postIssueComment">,
+  item: Pick<
+    Item,
+    "repo" | "number" | "headSha" | "lastFeedbackSha" | "failedCheckNames"
+  >,
+  reason: ScreeningReason,
+): Promise<{
+  posted: boolean;
+  commentId?: number;
+  commentUrl?: string;
+  headSha?: string;
+}> {
+  if (!item.headSha || item.lastFeedbackSha === item.headSha) {
+    return { posted: false };
+  }
+  const body = buildScreeningComment({
+    reason,
+    headSha: item.headSha,
+    failedCheckNames: item.failedCheckNames,
+  });
+  const result = await api.postIssueComment(item.repo, item.number, body);
+  return {
+    posted: true,
+    commentId: result.id,
+    commentUrl: result.html_url,
+    headSha: item.headSha,
+  };
+}
+
+export async function postAuthorReminder(
+  api: Pick<Github, "postIssueComment">,
+  item: Pick<
+    Item,
+    | "repo"
+    | "number"
+    | "author"
+    | "waitingSince"
+    | "lastAuthorActivityAt"
+    | "reminderSentForWaitingSince"
+    | "reviewFindings"
+  >,
+  hoursWaiting: number,
+  waitingSinceOverride?: string,
+): Promise<{
+  posted: boolean;
+  commentId?: number;
+  commentUrl?: string;
+  waitingSince?: string;
+}> {
+  const waitingSince =
+    waitingSinceOverride ?? item.waitingSince ?? item.lastAuthorActivityAt;
+  if (!waitingSince || item.reminderSentForWaitingSince === waitingSince) {
+    return { posted: false };
+  }
+  const openFindingsCount = (item.reviewFindings ?? []).filter(
+    (finding) => finding.status === "open",
+  ).length;
+  const body = buildAuthorReminderComment({
+    author: item.author,
+    hoursWaiting,
+    openFindingsCount,
+  });
+  const result = await api.postIssueComment(item.repo, item.number, body);
+  return {
+    posted: true,
+    commentId: result.id,
+    commentUrl: result.html_url,
+    waitingSince,
+  };
+}
+
+export type CodeSquashMergeResult =
+  | { merged: true; mergeCommitSha: string; mergedAt: string }
+  | { merged: false; reason: string; liveHeadSha?: string };
+
+export async function executeCodeSquashMerge(input: {
+  api: Pick<
+    Github,
+    "get" | "dismissPullReview" | "createPullReview" | "mergePullSquash"
+  >;
+  item: Item;
+  config: Config;
+  logger?: ExecutorLogger;
+}): Promise<CodeSquashMergeResult> {
+  const { api, item, config, logger } = input;
+  const pull = await api.get(`/repos/${item.repo}/pulls/${item.number}`);
+  if (pull?.merged === true || pull?.state !== "open") {
+    logger?.warn?.(
+      `[merge] Refusing code squash merge (PR not open): ${item.repo} #${item.number} state=${String(pull?.state ?? "unknown")} merged=${Boolean(pull?.merged)}`,
+    );
+    return { merged: false, reason: "prNotOpen" };
+  }
+
+  // Guard 1: Live pull.head.sha === item.headSha AND item.headSha === item.lastReviewedSha
+  const liveHeadSha =
+    typeof pull?.head?.sha === "string" && pull.head.sha
+      ? pull.head.sha
+      : undefined;
+  if (
+    !item.headSha ||
+    !liveHeadSha ||
+    liveHeadSha !== item.headSha ||
+    item.headSha !== item.lastReviewedSha
+  ) {
+    logger?.warn?.(
+      `[merge] Refusing code squash merge (head SHA mismatch): ${item.repo} #${item.number} itemSha=${shortSha(item.headSha ?? "unknown")} liveSha=${shortSha(liveHeadSha ?? "unknown")} reviewedSha=${shortSha(item.lastReviewedSha ?? "unknown")}`,
+    );
+    return { merged: false, reason: "headShaMismatch", liveHeadSha };
+  }
+
+  // Guard 2: item.reviewVerdict === "approve_auto"
+  if (item.reviewVerdict !== "approve_auto") {
+    logger?.warn?.(
+      `[merge] Refusing code squash merge (review not approved): ${item.repo} #${item.number} verdict=${item.reviewVerdict ?? "none"}`,
+    );
+    return { merged: false, reason: "reviewNotApproved" };
+  }
+
+  // Guard 3: Zero open review findings
+  const openFindings = (item.reviewFindings ?? []).filter(
+    (finding) => finding.status === "open",
+  ).length;
+  if (openFindings > 0) {
+    logger?.warn?.(
+      `[merge] Refusing code squash merge (open review findings): ${item.repo} #${item.number} openFindings=${openFindings}`,
+    );
+    return { merged: false, reason: "openFindings" };
+  }
+
+  // Guard 4: Live checks are passing, not awaiting approval, not draft, not conflicted
+  const liveDraft = pull?.draft === true || item.isDraft === true;
+  const mergeable =
+    pull?.mergeable !== undefined ? pull.mergeable : item.mergeable;
+  const mergeableState =
+    typeof pull?.mergeable_state === "string"
+      ? pull.mergeable_state
+      : item.mergeableState;
+  const conflicted = isPrConflicted({ mergeable, mergeableState });
+  if (
+    item.prChecksState !== "passing" ||
+    item.checksAwaitingApproval ||
+    liveDraft ||
+    conflicted
+  ) {
+    const reason = liveDraft
+      ? "draftPr"
+      : conflicted
+        ? "mergeConflict"
+        : item.checksAwaitingApproval
+          ? "checksAwaitingApproval"
+          : "checksNotPassing";
+    logger?.warn?.(
+      `[merge] Refusing code squash merge (${reason}): ${item.repo} #${item.number} checks=${item.prChecksState ?? "unknown"} draft=${liveDraft} conflicted=${conflicted}`,
+    );
+    return { merged: false, reason };
+  }
+
+  // Guard 5: No unapproved external protected paths
+  if (
+    hasExternalProtectedPaths(item, config) &&
+    item.ownerApprovedMergeSha !== item.headSha
+  ) {
+    logger?.warn?.(
+      `[merge] Refusing code squash merge (unapproved external protected paths): ${item.repo} #${item.number} sha=${shortSha(item.headSha)}`,
+    );
+    return { merged: false, reason: "protectedPaths" };
+  }
+
+  const headSha = item.headSha;
+
+  // Dismiss any stale own CHANGES_REQUESTED review by config.owner
+  try {
+    const reviews = await api.get(
+      `/repos/${item.repo}/pulls/${item.number}/reviews`,
+    );
+    if (Array.isArray(reviews)) {
+      const ownerLogin = config.owner.trim().toLowerCase();
+      for (const review of reviews) {
+        if (
+          review?.state === "CHANGES_REQUESTED" &&
+          typeof review?.id === "number" &&
+          typeof review?.user?.login === "string" &&
+          review.user.login.trim().toLowerCase() === ownerLogin
+        ) {
+          try {
+            await api.dismissPullReview(
+              item.repo,
+              item.number,
+              review.id,
+              "Dismissed stale review after approved update.",
+            );
+          } catch (error) {
+            logger?.warn?.(
+              `[merge] Could not dismiss stale review ${review.id} on ${item.repo} #${item.number}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+      }
+    }
+  } catch (error) {
+    logger?.warn?.(
+      `[merge] Could not list reviews before merge on ${item.repo} #${item.number}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  // Submit approval for non-owner PRs (ignore errors if already approved or self-PR)
+  if (!isOwnerAuthor(item.author, config.owner)) {
+    try {
+      await api.createPullReview(item.repo, item.number, {
+        commitId: headSha,
+        event: "APPROVE",
+        body: "Approved by Repo Pulse.",
+      });
+    } catch {
+      // Ignore if already approved or cannot review own PR.
+    }
+  }
+
+  // Deterministic squash merge pinned to headSha (never retry on a different SHA)
+  try {
+    const result = await api.mergePullSquash(item.repo, item.number, headSha);
+    const mergedAt = new Date().toISOString();
+    logger?.info?.(
+      `[merge] Squash merged PR: ${item.repo} #${item.number} headSha=${shortSha(headSha)} mergeCommitSha=${shortSha(result.sha)}`,
+    );
+    return {
+      merged: true,
+      mergeCommitSha: result.sha,
+      mergedAt,
+    };
+  } catch (error) {
+    if (
+      error instanceof GithubHttpError &&
+      (error.status === 409 || error.status === 405)
+    ) {
+      logger?.warn?.(
+        `[merge] Squash merge conflict or blocked (HTTP ${error.status}): ${item.repo} #${item.number} sha=${shortSha(headSha)}`,
+      );
+      return { merged: false, reason: "mergeConflictOrBlocked" };
+    }
+    throw error;
+  }
+}

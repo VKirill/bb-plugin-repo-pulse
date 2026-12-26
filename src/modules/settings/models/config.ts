@@ -20,7 +20,10 @@ export const prAutomationSchema = z.object({
   autoIssues: z.boolean().default(true),
   reviewStrategy: reviewStrategySchema.default("closure_first"),
   maxReviewRounds: z.number().int().min(1).max(20).default(3),
-  maxTakeoverRounds: z.number().int().min(1).max(10).default(3),
+  maxTakeoverRounds: z.number().int().min(1).max(10).default(2),
+  authorReminderHours: z.number().int().min(1).max(336).default(24),
+  authorTakeoverHours: z.number().int().min(1).max(720).default(48),
+  dailyModelRunsLimit: z.number().int().min(1).max(500).default(20),
   trustedAuthors: z.array(z.string().trim().min(1)).max(100).default([]),
   maxAutoMergeChangedLines: z.number().int().min(1).max(10000).default(300),
   protectedPaths: z

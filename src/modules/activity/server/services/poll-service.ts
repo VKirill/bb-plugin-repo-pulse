@@ -8,6 +8,7 @@ import type { Config } from "../../../settings/index";
 import {
   actionable,
   githubItem,
+  hasAuthorTakeoverRequest,
   marketplaceRepo,
   mergeItem,
   type Item,
@@ -167,8 +168,22 @@ export function createPollService(deps: PollServiceDependencies) {
     };
 
     async function accept(incoming: Item, handledAt?: string) {
-      const old = deps.items.get(incoming.id);
-      let next = mergeItem(old, incoming);
+      let old = deps.items.get(incoming.id);
+      let normalized = incoming;
+      if (!old && incoming.kind === "pr") {
+        const byNumber = [...deps.items.values()].find(
+          (candidate) =>
+            candidate.kind === "pr" &&
+            candidate.repo.toLowerCase() === incoming.repo.toLowerCase() &&
+            (candidate.sourceRepo ?? "") === (incoming.sourceRepo ?? "") &&
+            candidate.number === incoming.number,
+        );
+        if (byNumber) {
+          old = byNumber;
+          normalized = { ...incoming, id: byNumber.id };
+        }
+      }
+      let next = mergeItem(old, normalized);
       // Discussion already covered by a later automated PR phase is not new.
       if (
         handledAt &&
@@ -209,6 +224,10 @@ export function createPollService(deps: PollServiceDependencies) {
       }
       parent.headSha = headSha;
       parent.isDraft = pull.draft === true;
+      if (typeof pull.mergeable === "boolean" || pull.mergeable === null)
+        parent.mergeable = pull.mergeable;
+      if (typeof pull.mergeable_state === "string" && pull.mergeable_state)
+        parent.mergeableState = pull.mergeable_state;
       let checksState: Item["prChecksState"];
       try {
         const checkRuns = await api.checkRuns(repo, headSha);
@@ -406,7 +425,14 @@ export function createPollService(deps: PollServiceDependencies) {
             row.pull_request || marketplace
               ? await api.pages(`/repos/${repo}/pulls/${row.number}/reviews`)
               : [];
-          if (!marketplace && row.pull_request)
+          const issueCommentRows = await api.pages(
+            `/repos/${repo}/issues/${row.number}/comments`,
+          );
+          const pullCommentRows =
+            row.pull_request || marketplace
+              ? await api.pages(`/repos/${repo}/pulls/${row.number}/comments`)
+              : [];
+          if (!marketplace && row.pull_request) {
             // Change requests the owner (or Repo Pulse acting as the owner)
             // already posted: the floor for the automated review round count.
             parent.reviewRounds = reviewRows.filter(
@@ -415,6 +441,65 @@ export function createPollService(deps: PollServiceDependencies) {
                   config.owner.toLowerCase() &&
                 review?.state === "CHANGES_REQUESTED",
             ).length;
+            if (row.state === "open") {
+              const authorLogin = parent.author.toLowerCase();
+              let latestAuthorActivityAt: string | undefined;
+              const considerTimestamp = (ts: unknown) => {
+                if (
+                  typeof ts === "string" &&
+                  ts &&
+                  (!latestAuthorActivityAt || ts > latestAuthorActivityAt)
+                )
+                  latestAuthorActivityAt = ts;
+              };
+              for (const entry of issueCommentRows)
+                if (entry?.user?.login?.toLowerCase() === authorLogin)
+                  considerTimestamp(entry.created_at);
+              for (const entry of pullCommentRows)
+                if (entry?.user?.login?.toLowerCase() === authorLogin)
+                  considerTimestamp(entry.created_at);
+              for (const entry of reviewRows)
+                if (entry?.user?.login?.toLowerCase() === authorLogin)
+                  considerTimestamp(entry.submitted_at ?? entry.created_at);
+              if (latestAuthorActivityAt)
+                parent.lastAuthorActivityAt = latestAuthorActivityAt;
+
+              const previousItem = deps.items.get(parent.id);
+              const previousActivityAt = previousItem?.lastAuthorActivityAt;
+              const isExternalPr =
+                authorLogin !== config.owner.toLowerCase();
+              const hasNewAuthorIssueComment =
+                isExternalPr &&
+                issueCommentRows.some(
+                  (entry: any) =>
+                    entry?.user?.login?.toLowerCase() === authorLogin &&
+                    typeof entry.created_at === "string" &&
+                    (!previousActivityAt ||
+                      entry.created_at > previousActivityAt),
+                );
+              if (hasNewAuthorIssueComment) {
+                try {
+                  const rawComments = await api.getRaw(
+                    `/repos/${repo}/issues/${row.number}/comments?per_page=100`,
+                  );
+                  if (
+                    Array.isArray(rawComments) &&
+                    rawComments.some(
+                      (entry: any) =>
+                        entry?.user?.login?.toLowerCase() === authorLogin &&
+                        typeof entry.created_at === "string" &&
+                        (!previousActivityAt ||
+                          entry.created_at > previousActivityAt) &&
+                        hasAuthorTakeoverRequest(entry?.body),
+                    )
+                  )
+                    parent.authorRequestedTakeover = true;
+                } catch {
+                  // Raw comment inspection is best-effort; never fail poll on missing mock/endpoint.
+                }
+              }
+            }
+          }
           const ownerAuthored =
             row.user?.login?.toLowerCase() === config.owner.toLowerCase();
           const ownerAutomationPr =
@@ -449,16 +534,10 @@ export function createPollService(deps: PollServiceDependencies) {
                   handledAt,
                 );
           };
-          await feedback(
-            "comment",
-            await api.pages(`/repos/${repo}/issues/${row.number}/comments`),
-          );
+          await feedback("comment", issueCommentRows);
           if (row.pull_request || marketplace) {
             await feedback("review", reviewRows);
-            await feedback(
-              "comment",
-              await api.pages(`/repos/${repo}/pulls/${row.number}/comments`),
-            );
+            await feedback("comment", pullCommentRows);
           }
         } catch (error) {
           warnRateLimit(error, "repository row");

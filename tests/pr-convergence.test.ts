@@ -12,7 +12,6 @@ import {
   maintainerTakeoverReason,
   resumableTakeoverReason,
   reviewRoundLimitReached,
-  shouldFixMainFailure,
 } from "../src/modules/policy/index";
 import { prReviewPrompt } from "../src/modules/review/index";
 import { configSchema } from "../src/modules/settings/index";
@@ -55,10 +54,18 @@ type Fixture = {
   comments: Array<{
     id: number;
     user: { login: string; type: string };
+    body?: string;
     created_at: string;
     updated_at: string;
     html_url: string;
   }>;
+  postedComments?: string[];
+  mergeCalls?: Array<{ sha: string; merge_method: string }>;
+  mergeStatus?: number;
+  mergeCommitSha?: string;
+  merged?: boolean;
+  dismissedReviews?: number[];
+  createdReviews?: Array<{ commit_id: string; event: string }>;
   issues: Array<Record<string, unknown>>;
   mainRuns: Array<{
     id: number;
@@ -89,14 +96,60 @@ const fixture = (overrides: Partial<Fixture> = {}): Fixture => ({
 });
 
 function installFetch(f: Fixture) {
-  const json = (data: unknown) =>
+  const json = (data: unknown, status = 200) =>
     new Response(JSON.stringify(data), {
-      status: 200,
+      status,
       headers: { "x-ratelimit-remaining": "4990" },
     });
-  globalThis.fetch = async (input) => {
+  globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     const path = url.pathname;
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method === "PUT" && path === "/repos/owner/repo/pulls/7/merge") {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      f.mergeCalls ??= [];
+      f.mergeCalls.push({
+        sha: String(parsed?.sha ?? ""),
+        merge_method: String(parsed?.merge_method ?? ""),
+      });
+      if (f.mergeStatus && f.mergeStatus !== 200) {
+        return json({ message: "merge conflict or blocked" }, f.mergeStatus);
+      }
+      f.merged = true;
+      f.open = false;
+      const sha = f.mergeCommitSha ?? `merged_${parsed?.sha ?? f.headSha}`;
+      f.mergeCommitSha = sha;
+      return json({ merged: true, sha, message: "Pull Request successfully merged" });
+    }
+    if (method === "POST" && path === "/repos/owner/repo/pulls/7/reviews") {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      f.createdReviews ??= [];
+      f.createdReviews.push({
+        commit_id: String(parsed?.commit_id ?? ""),
+        event: String(parsed?.event ?? ""),
+      });
+      return json({ id: 800 + f.createdReviews.length });
+    }
+    const dismissMatch =
+      method === "PUT"
+        ? path.match(/^\/repos\/owner\/repo\/pulls\/7\/reviews\/(\d+)\/dismissals$/)
+        : null;
+    if (dismissMatch) {
+      f.dismissedReviews ??= [];
+      f.dismissedReviews.push(Number(dismissMatch[1]));
+      return json({ id: Number(dismissMatch[1]), state: "DISMISSED" });
+    }
+    if (method === "POST" && path === "/repos/owner/repo/issues/7/comments") {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      if (typeof parsed?.body === "string") {
+        f.postedComments ??= [];
+        f.postedComments.push(parsed.body);
+      }
+      return json({
+        id: 900 + (f.postedComments?.length ?? 1),
+        html_url: "https://github.com/owner/repo/pull/7#issuecomment-901",
+      });
+    }
     const user = { login: f.author, type: "User" };
     const pr = {
       id: 101,
@@ -115,8 +168,10 @@ function installFetch(f: Fixture) {
     if (path === "/repos/owner/repo/pulls/7")
       return json({
         ...pr,
+        state: f.merged ? "closed" : "open",
         draft: false,
-        merged: false,
+        merged: f.merged ?? false,
+        merge_commit_sha: f.mergeCommitSha ?? null,
         head: { sha: f.headSha, repo: { full_name: "fork/repo" } },
       });
     if (path === `/repos/owner/repo/commits/${f.headSha}/check-runs`)
@@ -314,24 +369,24 @@ describe("PR review convergence", () => {
 
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(1);
-    expect(prompts(h)[0]).toContain("REVIEW ROUND 1 OF 3");
-    expect(prompts(h)[0]).toContain("SEVERITY POLICY");
+    expect(prompts(h)[0]).toContain("Round: 1/3 (search)");
+    expect(prompts(h)[0]).toContain("Evaluate plugin fit first");
     await idle("thr_1", "Нужны правки\nREPO_PULSE_VERDICT: request_changes");
     expect(await pr(h)).toMatchObject({ status: "waiting", reviewRounds: 1 });
 
     f.headSha = "sha_b";
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(2);
-    expect(prompts(h)[1]).toContain("RE-REVIEW ROUND 2 OF 3");
-    expect(prompts(h)[1]).toContain("git diff sha_a..sha_b");
-    expect(prompts(h)[1]).toContain("do not move the goalposts");
+    expect(prompts(h)[1]).toContain("Round: 2/3 (closure_first)");
+    expect(prompts(h)[1]).toContain("Re-review sha_a..sha_b");
+    expect(prompts(h)[1]).toContain("block only on real [regression]/[security]");
     await idle("thr_1", "Ещё правки\nREPO_PULSE_VERDICT: request_changes");
 
     f.headSha = "sha_c";
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(3);
-    expect(prompts(h)[2]).toContain("FINAL AUTOMATED ROUND");
-    expect(prompts(h)[2]).not.toContain("REPO_PULSE_VERDICT: request_changes when");
+    expect(prompts(h)[2]).toContain("Final round: do NOT post request_changes");
+    expect(prompts(h)[2]).toContain("REPO_PULSE_VERDICT: approve_auto | needs_owner");
     await idle("thr_1", "Остались блокеры\nREPO_PULSE_VERDICT: needs_owner");
     expect(await pr(h)).toMatchObject({
       status: "awaiting_decision",
@@ -382,7 +437,7 @@ describe("PR review convergence", () => {
 
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(1);
-    expect(prompts(h)[0]).toContain("waiting for maintainer approval");
+    expect(prompts(h)[0]).toContain("Checks awaiting approval are handled automatically");
     expect(prompts(h)[0]).toContain("checksAwaitingApproval");
     expect(await pr(h)).toMatchObject({
       prChecksState: "none",
@@ -418,9 +473,9 @@ describe("PR review convergence", () => {
     });
     expect(prompt).not.toContain("owner must approve");
     expect(prompt).toContain(
-      "never choose needs_owner because checks are awaiting approval",
+      "Checks awaiting approval are handled automatically (never needs_owner for checks).",
     );
-    expect(prompt).toContain("ESCALATION POLICY");
+    expect(prompt).toContain("Follow the repo-pulse skill");
   });
 
   it("re-reviews once a needs_owner verdict caused by checks awaiting approval", async () => {
@@ -503,51 +558,35 @@ describe("PR review convergence", () => {
 const largeFiles = [{ filename: "src/a.ts", additions: 350, deletions: 10 }];
 
 describe("Maintainer takeover", () => {
-  it("finishes a clean large external PR itself when verdict and result precede trailing AI Factory gate blocks", async () => {
+  it("finishes an owner PR itself when verdict and result precede trailing AI Factory gate blocks", async () => {
     begin();
-    installFetch(fixture({ files: largeFiles }));
+    installFetch(fixture({ author: "owner", files: largeFiles }));
     const { h, idle } = await setupHost({ takeover: true });
     host = h;
     const infoSpy = vi.spyOn(h.bb.log, "info");
     const warnSpy = vi.spyOn(h.bb.log, "warn");
 
     await h.harness.behavior.callRpc("refresh", null);
-    expect(prompts(h)[0]).toContain("MAINTAINER TAKEOVER IS ENABLED");
-    expect(prompts(h)[0]).toContain("No external writes are permitted");
+    expect(prompts(h)[0]).toContain("Maintainer takeover: do NOT post on GitHub");
+    expect(prompts(h)[0]).toContain("read-only git/files/merges");
     await idle(
       "thr_1",
-      gateResultText("Чисто\nREPO_PULSE_VERDICT: approve_auto"),
+      gateResultText("Есть блокеры\nREPO_PULSE_VERDICT: request_changes"),
     );
 
     expect(prompts(h)).toHaveLength(2);
     expect(calls(h, "threads.send")[0].threadId).toBe("thr_1");
     const takeover = prompts(h)[1];
-    expect(takeover).toContain("REPO PULSE — MAINTAINER FIX STAGE");
-    expect(takeover).toContain("test-bench https://github.com/owner/repo.git");
-    expect(takeover).toContain(
-      "First inspect gh pr view 7 --repo owner/repo --json isCrossRepository,headRepositoryOwner,headRepository,headRefName,headRefOid",
-    );
-    expect(takeover).toContain(
-      "Pass the actual repository URL that holds the verified <final-head-sha>",
-    );
-    expect(takeover).toContain("single-branch local mirror");
-    expect(takeover).toContain(
-      "infrastructure/transport/clone/checkout/Filename too long failures",
-    );
-    expect(takeover).toContain("never ship changes from an external author to .github/workflows/");
-    expect(takeover).toContain("Do not merge, approve, dismiss reviews, tag or release");
+    expect(takeover).toContain("REPO PULSE — PR FIX STAGE");
+    expect(takeover).toContain("Follow the repo-pulse skill");
+    expect(takeover).toContain("fork-safe 3-OS test-bench");
+    expect(takeover).toContain("do NOT merge");
     expect(takeover).toContain("REPO_PULSE_RESULT: ready");
-    expect(takeover).toContain("OWNER AUTHORIZATION:");
-    expect(takeover).toContain("MARKETPLACE IS OFF-LIMITS");
-    expect(takeover).toContain("never open a replacement PR for a same-repository branch");
-    expect(takeover).not.toContain("sync get-bb/marketplace");
-    expect(takeover).toContain("do them yourself instead of asking the owner");
-    expect(takeover).toContain(MAINTAINER_CONTRACT_HEADER);
+    expect(takeover).not.toContain(MAINTAINER_CONTRACT_HEADER);
     expect(takeover).not.toContain(STAGE_ONE_HEADER);
     expect(takeover).not.toContain(STAGE_ONE_ANALYSIS_RULE);
     expect(takeover).not.toContain(STAGE_TWO_HEADER);
-    expect(takeover).toContain(GATE_ORDERING_RULE);
-    expect(takeover).toContain("with nothing after the gate fence");
+    expect(takeover).toContain("immediately before any final aif-gate-result fence");
     expect(await pr(h)).toMatchObject({ status: "implementing" });
 
     const infoAfterReview = spyMessages(infoSpy);
@@ -555,8 +594,7 @@ describe("Maintainer takeover", () => {
       infoAfterReview.some(
         (message) =>
           message.startsWith("[dispatch] PR review finished:") &&
-          message.includes("verdict=approve_auto") &&
-          message.includes("lane=yellow_lane") &&
+          message.includes("verdict=request_changes") &&
           message.includes("hasGateBlock=true"),
       ),
     ).toBe(true);
@@ -631,14 +669,14 @@ describe("Maintainer takeover", () => {
 
   it("fixes on the fixer agent, verifies with the reviewer, then merges", async () => {
     begin();
-    const f = fixture({ files: largeFiles });
+    const f = fixture({ author: "owner", files: largeFiles });
     installFetch(f);
     const { h, idle } = await setupHost({ takeover: true, fixer: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     expect(calls(h, "threads.spawn")[0]).toMatchObject({ providerId: "codex" });
-    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    await idle("thr_1", "Есть блокеры\nREPO_PULSE_VERDICT: request_changes");
 
     const spawns = calls(h, "threads.spawn");
     expect(spawns).toHaveLength(2);
@@ -647,9 +685,9 @@ describe("Maintainer takeover", () => {
       model: "swe-2-1-medium",
       title: "Repo Pulse fix: owner/repo #7",
     });
-    expect(prompts(h)[1]).toContain("REPO PULSE — MAINTAINER FIX STAGE");
-    expect(prompts(h)[1]).toContain("bb thread output thr_1");
-    expect(prompts(h)[1]).toContain("maintainer round 1 of 3");
+    expect(prompts(h)[1]).toContain("REPO PULSE — PR FIX STAGE");
+    expect(prompts(h)[1]).toContain("Read reviewer thread thr_1 (read-only)");
+    expect(prompts(h)[1]).toContain("Round: 1/2");
     expect(await pr(h)).toMatchObject({
       status: "implementing",
       threadId: "thr_1",
@@ -669,45 +707,47 @@ describe("Maintainer takeover", () => {
     expect(verify.threadId).toBe("thr_1");
     expect(String(verify.input[0].text)).toContain("REPO PULSE — PR REVIEW STAGE");
     expect(String(verify.input[0].text)).toContain(
-      "MAINTAINER FIX VERIFICATION: the commits after sha_a",
+      "MAINTAINER FIX VERIFICATION: inspect sha_a..sha_b",
     );
 
     await idle("thr_1", "Правки верны\nREPO_PULSE_VERDICT: approve_auto");
-    const merge = calls(h, "threads.send").at(-1);
-    expect(merge.threadId).toBe("thr_2");
-    const mergePrompt = String(merge.input[0].text);
-    expect(mergePrompt).toContain("REPO PULSE — MAINTAINER MERGE STAGE");
-    expect(mergePrompt).toContain("--match-head-commit sha_b");
-    expect(mergePrompt).toContain("never approve fork runs that would execute on self-hosted runners");
+    expect(f.mergeCalls).toEqual([{ sha: "sha_b", merge_method: "squash" }]);
+    const release = calls(h, "threads.send").at(-1);
+    expect(release.threadId).toBe("thr_2");
+    const releasePrompt = String(release.input[0].text);
+    expect(releasePrompt).toContain("POST-MERGE RELEASE STAGE");
+    expect(releasePrompt).toContain("merged_sha_b");
 
-    await idle("thr_2", "Слито и выпущено\nREPO_PULSE_RESULT: done");
-    expect(await pr(h)).toMatchObject({ status: "done", takeoverPending: false });
+    await idle("thr_2", "Выпущено\nREPO_PULSE_RESULT: done");
+    expect(await pr(h)).toMatchObject({
+      status: "done",
+      closed: true,
+      takeoverPending: false,
+      mergeCommitSha: "merged_sha_b",
+      releasedMergeSha: "merged_sha_b",
+    });
   });
 
-  it("sends reviewer findings and merge-stage defects back to the fixer, then stops at the round limit", async () => {
+  it("sends reviewer findings back to the fixer, then stops at the round limit (max 2)", async () => {
     begin();
-    const f = fixture({ files: largeFiles });
+    const f = fixture({ author: "owner", checks: [] });
     installFetch(f);
     const { h, idle } = await setupHost({ takeover: true, fixer: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
-    // Unchanged head the reviewer already approved: merge right away on ready.
-    await idle("thr_2", "Ничего не нужно\nREPO_PULSE_RESULT: ready");
-    expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
-      "REPO PULSE — MAINTAINER MERGE STAGE",
-    );
-    await idle("thr_2", "Тест падает на Windows\nREPO_PULSE_RESULT: needs_fix");
-    expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
-      "maintainer round 2 of 3",
-    );
+    // Round 1 fixer pushes sha_b -> verifier finds issues -> fixer round 2 -> verifier finds issues -> stops at limit 2.
     f.headSha = "sha_b";
+    f.checks = [
+      { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+      { name: "test (windows)", status: "completed", conclusion: "success" },
+      { name: "test (macos)", status: "completed", conclusion: "success" },
+    ];
     await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
-
-    await idle("thr_1", "Новая ошибка\nREPO_PULSE_VERDICT: request_changes");
+    await idle("thr_1", "Найдена проблема\nREPO_PULSE_VERDICT: request_changes");
     expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
-      "maintainer round 3 of 3",
+      "Round: 2/2",
     );
     f.headSha = "sha_c";
     await idle("thr_2", "Исправил\nREPO_PULSE_RESULT: ready");
@@ -724,6 +764,7 @@ describe("Maintainer takeover", () => {
     begin();
     installFetch(
       fixture({
+        author: "owner",
         checks: [
           { name: "test (ubuntu)", status: "completed", conclusion: "success" },
           { name: "test (windows)", status: "completed", conclusion: "failure" },
@@ -737,7 +778,7 @@ describe("Maintainer takeover", () => {
     const warnSpy = vi.spyOn(h.bb.log, "warn");
 
     await h.harness.behavior.callRpc("refresh", null);
-    expect(prompts(h)[0]).toContain("REPO PULSE — MAINTAINER FIX STAGE");
+    expect(prompts(h)[0]).toContain("REPO PULSE — PR FIX STAGE");
     await idle("thr_1", gateResultText("Не удалось завершить без маркера"));
 
     const current = await pr(h);
@@ -765,16 +806,16 @@ describe("Maintainer takeover", () => {
     ]);
   });
 
-  it("fixes blocking findings itself and never sends them back to the author", async () => {
+  it("fixes owner PR blocking findings immediately and waits for external PR authors first", async () => {
     begin();
-    installFetch(fixture());
+    installFetch(fixture({ author: "owner" }));
     const { h, idle } = await setupHost({ takeover: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     await idle("thr_1", "Есть блокеры\nREPO_PULSE_VERDICT: request_changes");
     expect(prompts(h)).toHaveLength(2);
-    expect(prompts(h)[1]).toContain("the review found blocking defects");
+    expect(prompts(h)[1]).toContain("owner-authored PR");
     expect(await pr(h)).toMatchObject({ status: "implementing" });
 
     await idle("thr_1", "Не смог безопасно исправить удаление");
@@ -785,14 +826,14 @@ describe("Maintainer takeover", () => {
 
   it("keeps prRun alive across an intermediate idle (worktree switch) and completes when ready arrives", async () => {
     begin();
-    const f = fixture({ files: largeFiles });
+    const f = fixture({ author: "owner", checks: [] });
     installFetch(f);
     const { h, idle, active } = await setupHost({ takeover: true, fixer: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
-    expect(prompts(h)[1]).toContain("do not call update_environment_directory");
+    expect(prompts(h)[1]).toContain("never call update_environment_directory");
 
     // Intermediate turn ends (e.g. agent switched worktree via update_environment_directory).
     await idle("thr_2", "Переключаюсь в worktree для проверки.");
@@ -804,21 +845,29 @@ describe("Maintainer takeover", () => {
     expect(await pr(h)).toMatchObject({ status: "implementing" });
     expect((await pr(h)).riskReasons ?? []).not.toContain("takeoverBlocked");
 
-    // Already-approved unchanged head merges immediately on ready.
+    // Checks pass; already-approved unchanged head merges via code squash immediately on ready and starts post-merge release.
+    f.checks = [
+      { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+      { name: "test (windows)", status: "completed", conclusion: "success" },
+      { name: "test (macos)", status: "completed", conclusion: "success" },
+    ];
     await idle("thr_2", "Все проверки прошли\nREPO_PULSE_RESULT: ready");
+    expect(f.mergeCalls).toEqual([{ sha: "sha_a", merge_method: "squash" }]);
     expect(await pr(h)).toMatchObject({
       status: "implementing",
-      takeoverPending: true,
+      closed: true,
+      takeoverPending: false,
+      mergeCommitSha: "merged_sha_a",
     });
     expect((await pr(h)).riskReasons ?? []).not.toContain("takeoverBlocked");
     expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
-      "REPO PULSE — MAINTAINER MERGE STAGE",
+      "POST-MERGE RELEASE STAGE",
     );
   });
 
   it("recovers an unfinished prRun via reconcile() when final ready output exists on disk", async () => {
     begin();
-    const f = fixture({ files: largeFiles });
+    const f = fixture({ author: "owner", checks: [] });
     installFetch(f);
     const { h, idle, outputs } = await setupHost({ takeover: true, fixer: true });
     host = h;
@@ -828,27 +877,35 @@ describe("Maintainer takeover", () => {
     await idle("thr_2", "Промежуточный ход без маркера.");
     expect((await pr(h)).status).toBe("awaiting_decision");
 
-    // Simulate final turn finishing while a live event was missed.
+    // Checks pass and final turn finishes while a live event was missed.
+    f.checks = [
+      { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+      { name: "test (windows)", status: "completed", conclusion: "success" },
+      { name: "test (macos)", status: "completed", conclusion: "success" },
+    ];
     outputs.set("thr_2", "Готово после перезапуска\nREPO_PULSE_RESULT: ready");
     await h.harness.behavior.callRpc("list", null);
+    expect(f.mergeCalls).toEqual([{ sha: "sha_a", merge_method: "squash" }]);
     expect(await pr(h)).toMatchObject({
       status: "implementing",
-      takeoverPending: true,
+      closed: true,
+      takeoverPending: false,
+      mergeCommitSha: "merged_sha_a",
     });
     expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
-      "REPO PULSE — MAINTAINER MERGE STAGE",
+      "POST-MERGE RELEASE STAGE",
     );
   });
 
   it("spawns a fresh thread when configured provider changes and passes updated model/reasoning on same-provider sends", async () => {
     begin();
-    const f = fixture({ files: largeFiles });
+    const f = fixture({ author: "owner", files: largeFiles });
     installFetch(f);
     const { h, idle } = await setupHost({ takeover: true, fixer: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
-    await idle("thr_1", "Чисто\nREPO_PULSE_VERDICT: approve_auto");
+    await idle("thr_1", "Есть блокеры\nREPO_PULSE_VERDICT: request_changes");
     // Checks are still running when fixer reports ready, so PR waits until checks pass.
     const savedChecks = f.checks;
     f.headSha = "sha_b";
@@ -898,23 +955,23 @@ describe("Maintainer takeover", () => {
     expect((await pr(h)).status).toBe("awaiting_decision");
   });
 
-  it("fixes failing checks itself instead of asking the author", async () => {
+  it("fixes failing checks immediately for owner PRs and screens external PRs with 0 LLM spawns", async () => {
     begin();
-    installFetch(
-      fixture({
-        checks: [
-          { name: "test (ubuntu)", status: "completed", conclusion: "success" },
-          { name: "test (windows)", status: "completed", conclusion: "failure" },
-          { name: "test (macos)", status: "completed", conclusion: "success" },
-        ],
-      }),
-    );
+    const f = fixture({
+      author: "owner",
+      checks: [
+        { name: "test (ubuntu)", status: "completed", conclusion: "success" },
+        { name: "test (windows)", status: "completed", conclusion: "failure" },
+        { name: "test (macos)", status: "completed", conclusion: "success" },
+      ],
+    });
+    installFetch(f);
     const { h } = await setupHost({ takeover: true });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
     expect(prompts(h)).toHaveLength(1);
-    expect(prompts(h)[0]).toContain("REPO PULSE — MAINTAINER FIX STAGE");
+    expect(prompts(h)[0]).toContain("REPO PULSE — PR FIX STAGE");
     expect(prompts(h)[0]).toContain("GitHub checks fail on the PR head");
     expect(prompts(h)[0]).not.toContain("PR FAILURE FEEDBACK STAGE");
     expect(await pr(h)).toMatchObject({
@@ -962,21 +1019,21 @@ describe("Parked PRs, discussions and issue autopilot", () => {
     updated_at: "2026-10-16T00:00:00Z",
   };
 
-  it("resumes a PR parked for the author before takeover existed, once per head SHA", async () => {
+  it("takes over an external waiting PR when the author requests takeover via comment, once per head SHA", async () => {
     begin();
-    installFetch(
-      fixture({
-        comments: [
-          {
-            id: 9,
-            user: { login: "external-contributor", type: "User" },
-            created_at: "2026-10-17T00:00:00Z",
-            updated_at: "2026-10-17T00:00:00Z",
-            html_url: "https://github.com/owner/repo/pull/7#issuecomment-9",
-          },
-        ],
-      }),
-    );
+    const f = fixture({
+      comments: [
+        {
+          id: 9,
+          user: { login: "external-contributor", type: "User" },
+          body: "Please take over and finish this PR.",
+          created_at: "2026-10-17T00:00:00Z",
+          updated_at: "2026-10-17T00:00:00Z",
+          html_url: "https://github.com/owner/repo/pull/7#issuecomment-9",
+        },
+      ],
+    });
+    installFetch(f);
     const { h, idle } = await setupHost();
     host = h;
 
@@ -993,15 +1050,14 @@ describe("Parked PRs, discussions and issue autopilot", () => {
         prAutomation: {
           ...config.prAutomation,
           maintainerTakeover: true,
-          allowUntrustedGreenLane: true,
         },
       }),
     );
     await h.harness.behavior.callRpc("refresh", null);
     const after = prompts(h);
     expect(after).toHaveLength(before + 1);
-    expect(after.at(-1)).toContain("REPO PULSE — MAINTAINER FIX STAGE");
-    expect(after.at(-1)).toContain("merge the current base branch into the PR head");
+    expect(after.at(-1)).toContain("REPO PULSE — PR FIX STAGE");
+    expect(after.at(-1)).toContain("PR author explicitly asked Repo Pulse to take over");
     expect(await pr(h)).toMatchObject({
       status: "implementing",
       lastTakeoverSha: "sha_a",
@@ -1161,50 +1217,19 @@ describe("Default-branch failures", () => {
     expect(calls(h, "threads.spawn")).toHaveLength(0);
   });
 
-  it("keeps only the latest failing run and fixes it once through a separate PR when opted in", async () => {
+  it("never dispatches main_fix even when legacy autoFixMainFailures is set to true", async () => {
     begin();
     const f = fixture({ open: false, mainRuns: [run(1, "main_a")] });
     installFetch(f);
-    const { h, idle } = await setupHost({
+    const { h } = await setupHost({
       activePlugin: true,
       autoFixMainFailures: true,
     });
     host = h;
 
     await h.harness.behavior.callRpc("refresh", null);
-    expect(prompts(h)).toHaveLength(1);
-    expect(prompts(h)[0]).toContain("REPO PULSE — MAIN BRANCH FIX STAGE");
-    expect(prompts(h)[0]).toContain("repo-pulse/fix-main-main_a");
-    expect(prompts(h)[0]).toContain("never push to the default branch");
-    expect(prompts(h)[0]).toContain(MAINTAINER_CONTRACT_HEADER);
-    expect(prompts(h)[0]).not.toContain(STAGE_ONE_HEADER);
-    expect(prompts(h)[0]).not.toContain(STAGE_ONE_ANALYSIS_RULE);
-    expect(prompts(h)[0]).not.toContain(STAGE_TWO_HEADER);
-    expect(prompts(h)[0]).toContain(GATE_ORDERING_RULE);
-    expect(calls(h, "threads.spawn")[0].title).toBe(
-      "Repo Pulse CI fix: owner/repo main_a",
-    );
-    await idle("thr_1", "Открыл PR #8\nREPO_PULSE_RESULT: done");
-    const ci = (all: Item[]) => all.filter((entry) => entry.kind === "ci");
-    expect(ci(await items(h))[0]).toMatchObject({
-      status: "waiting",
-      lastFixSha: "main_a",
-    });
-
-    await h.harness.behavior.callRpc("refresh", null);
-    expect(prompts(h)).toHaveLength(1);
-
-    f.mainRuns = [run(2, "main_b")];
-    await h.harness.behavior.callRpc("refresh", null);
-    const open = ci(await items(h)).filter((entry) => !entry.closed);
-    expect(open.map((entry) => entry.number)).toEqual([2]);
-    expect(prompts(h)).toHaveLength(2);
-    expect(prompts(h)[1]).toContain("repo-pulse/fix-main-main_b");
-
-    await idle("thr_1", "Открыл PR #9\nREPO_PULSE_RESULT: done");
-    f.mainRuns = [run(3, "main_c", "success")];
-    await h.harness.behavior.callRpc("refresh", null);
-    expect(ci(await items(h)).every((entry) => entry.closed)).toBe(true);
+    expect(prompts(h)).toHaveLength(0);
+    expect(calls(h, "threads.spawn")).toHaveLength(0);
   });
 });
 
@@ -1274,31 +1299,17 @@ describe("Convergence helpers", () => {
     expect(reviewRoundLimitReached(2, policy)).toBe(false);
     expect(reviewRoundLimitReached(3, policy)).toBe(true);
     expect(policy.autoFixMainFailures).toBe(false);
-    expect(
-      shouldFixMainFailure(
-        { kind: "ci", headSha: "s", status: "new" },
-        policy,
-      ),
-    ).toBe(false);
-    expect(
-      shouldFixMainFailure(
-        { kind: "ci", headSha: "s", lastFixSha: "s", status: "new" },
-        { ...policy, autoFixMainFailures: true },
-      ),
-    ).toBe(false);
-    expect(
-      shouldFixMainFailure(
-        { kind: "ci", headSha: "s", status: "new" },
-        { ...policy, autoFixMainFailures: true },
-      ),
-    ).toBe(true);
+    expect(policy.maxTakeoverRounds).toBe(2);
+    expect(policy.authorReminderHours).toBe(24);
+    expect(policy.authorTakeoverHours).toBe(48);
+    expect(policy.dailyModelRunsLimit).toBe(20);
   });
 
-  it("vetoes takeover for drafts, marketplace, disabled merging, moved heads, untrusted authors and protected paths", () => {
+  it("vetoes takeover for drafts, marketplace, disabled merging, moved heads and protected paths", () => {
     const policy = configSchema.parse({}).prAutomation;
     expect(
       maintainerTakeoverReason(
-        { verdict: "approve_auto", riskReasons: ["diffTooLarge"] },
+        { verdict: "approve_auto", riskReasons: ["checksNotPassing"] },
         policy,
       ),
     ).toBe("cleanReviewBlockedByPolicy");
@@ -1307,7 +1318,6 @@ describe("Convergence helpers", () => {
       "marketplacePr",
       "autoMergeDisabled",
       "headShaChanged",
-      "untrustedAuthor",
       "protectedPath:.github/workflows/ci.yml",
     ])
       expect(
@@ -1342,7 +1352,7 @@ describe("Convergence helpers", () => {
       riskReasons: [],
       previousReviewedSha: "sha_1",
     });
-    expect(prompt).toContain("REVIEW ROUND 1 OF 3");
-    expect(prompt).not.toContain("git diff sha_1..");
+    expect(prompt).toContain("Round: 1/3 (search)");
+    expect(prompt).not.toContain("Re-review sha_1..");
   });
 });

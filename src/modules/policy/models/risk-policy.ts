@@ -22,11 +22,12 @@ export type PrRiskInput = {
   reviewVerdict?: ReviewVerdict;
   isDraft?: boolean;
   isMarketplace?: boolean;
+  ownerApprovedMergeSha?: string;
+  headSha?: string;
   policy: PrAutomation;
 };
 
 export type PrRiskEvaluation = {
-  lane: RiskLane;
   eligibleForAutoMerge: boolean;
   reasons: string[];
 };
@@ -65,6 +66,12 @@ export function isProtectedPath(
   });
 }
 
+export function isOwnerAuthor(author: string, owner: string): boolean {
+  const normalizedAuthor = author.trim().toLowerCase();
+  const normalizedOwner = owner.trim().toLowerCase();
+  return !!normalizedAuthor && normalizedAuthor === normalizedOwner;
+}
+
 export function isTrustedAuthor(
   author: string,
   owner: string,
@@ -77,6 +84,33 @@ export function isTrustedAuthor(
   );
 }
 
+/**
+ * True when an external author (not owner and not in trustedAuthors) modifies
+ * any protected path. Review and author feedback still proceed normally; only
+ * fixer takeover and automatic merge are stopped (unless owner approved the head
+ * SHA for merge).
+ */
+export function hasExternalProtectedPaths(
+  item: { author: string; prFiles?: string[] },
+  config: {
+    owner: string;
+    prAutomation: Pick<PrAutomation, "trustedAuthors" | "protectedPaths">;
+  },
+): boolean {
+  if (
+    isTrustedAuthor(
+      item.author,
+      config.owner,
+      config.prAutomation.trustedAuthors,
+    )
+  ) {
+    return false;
+  }
+  return (item.prFiles ?? []).some((file) =>
+    isProtectedPath(file, config.prAutomation.protectedPaths),
+  );
+}
+
 export function evaluatePrRisk(input: PrRiskInput): PrRiskEvaluation {
   const { policy } = input;
   const reasons: string[] = [];
@@ -84,19 +118,22 @@ export function evaluatePrRisk(input: PrRiskInput): PrRiskEvaluation {
   if (!policy.autoMergeGreenLane) reasons.push("autoMergeDisabled");
   if (input.isMarketplace) reasons.push("marketplacePr");
   if (input.isDraft) reasons.push("draftPr");
-  if (
-    !policy.allowUntrustedGreenLane &&
-    !isTrustedAuthor(input.author, input.owner, policy.trustedAuthors)
-  )
-    reasons.push("untrustedAuthor");
-  for (const file of input.changedFiles)
-    if (isProtectedPath(file, policy.protectedPaths))
-      reasons.push(`protectedPath:${file}`);
-  if (
-    input.changedLines > policy.maxAutoMergeChangedLines ||
-    input.changedFiles.length === 0
-  )
-    reasons.push("diffTooLarge");
+  const trusted = isTrustedAuthor(
+    input.author,
+    input.owner,
+    policy.trustedAuthors,
+  );
+  const ownerApproved =
+    !!input.ownerApprovedMergeSha &&
+    !!input.headSha &&
+    input.ownerApprovedMergeSha === input.headSha;
+  if (!trusted && !ownerApproved) {
+    for (const file of input.changedFiles) {
+      if (isProtectedPath(file, policy.protectedPaths)) {
+        reasons.push(`protectedPath:${file}`);
+      }
+    }
+  }
   if (
     input.checksState !== "passing" ||
     (input.missingRequiredChecks?.length ?? 0) > 0
@@ -104,10 +141,8 @@ export function evaluatePrRisk(input: PrRiskInput): PrRiskEvaluation {
     reasons.push("checksNotPassing");
   if (input.checksAwaitingApproval) reasons.push("checksAwaitingApproval");
   if (input.reviewVerdict !== "approve_auto") reasons.push("reviewNotApproved");
-  const eligibleForAutoMerge = reasons.length === 0;
   return {
-    lane: eligibleForAutoMerge ? "green_lane" : "yellow_lane",
-    eligibleForAutoMerge,
+    eligibleForAutoMerge: reasons.length === 0,
     reasons,
   };
 }
@@ -117,6 +152,7 @@ export function shouldSendFailureFeedback(
     headSha?: string;
     lastFeedbackSha?: string;
     prChecksState?: "pending" | "passing" | "failing" | "none";
+    checksAwaitingApproval?: boolean;
     closed?: boolean;
     ignored?: boolean;
     active?: boolean;
@@ -131,6 +167,7 @@ export function shouldSendFailureFeedback(
     !state.ignored &&
     !state.active &&
     !state.awaitingDecision &&
+    !state.checksAwaitingApproval &&
     state.prChecksState === "failing" &&
     !!state.headSha &&
     state.lastFeedbackSha !== state.headSha
@@ -243,15 +280,14 @@ export function reviewRoundLimitReached(
 
 // Reasons that must never be overridden by a maintainer takeover: the owner
 // disabled automation/merging, the PR is a draft or a marketplace entry, the
-// reviewed commit is no longer the PR head, the author is untrusted, or the PR
-// touches a protected path.
+// reviewed commit is no longer the PR head, or an external PR touches a
+// protected path.
 const takeoverVetoReasons = new Set([
   "prAutomationDisabled",
   "autoMergeDisabled",
   "draftPr",
   "marketplacePr",
   "headShaChanged",
-  "untrustedAuthor",
 ]);
 
 export function hasTakeoverVetoReason(riskReasons: string[]): boolean {
@@ -262,10 +298,14 @@ export function hasTakeoverVetoReason(riskReasons: string[]): boolean {
 }
 
 export type TakeoverReason =
-  | "cleanReviewBlockedByPolicy"
-  | "blockingFindings"
+  | "ownerPr"
+  | "authorRequested"
+  | "authorTimeout"
+  | "reviewRoundLimit"
+  | "minorFix"
   | "checksFailing"
-  | "reviewRoundLimit";
+  | "cleanReviewBlockedByPolicy"
+  | "blockingFindings";
 
 /**
  * Decide whether Repo Pulse stops sending work back to the author or the owner
@@ -334,29 +374,6 @@ export function resumableTakeoverReason(
   return maintainerTakeoverReason(
     { verdict: state.reviewVerdict, riskReasons: state.riskReasons ?? [] },
     policy,
-  );
-}
-
-export function shouldFixMainFailure(
-  state: {
-    kind: string;
-    headSha?: string;
-    lastFixSha?: string;
-    status?: string;
-    closed?: boolean;
-    ignored?: boolean;
-  },
-  policy: PrAutomation,
-): boolean {
-  return (
-    policy.enabled &&
-    policy.autoFixMainFailures &&
-    state.kind === "ci" &&
-    !state.closed &&
-    !state.ignored &&
-    (state.status === "new" || state.status === "waiting") &&
-    !!state.headSha &&
-    state.lastFixSha !== state.headSha
   );
 }
 

@@ -1,5 +1,86 @@
 import type { CacheEntry, RateLimits } from "../../models/item";
 
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+
+const COMPACT_FIELDS = new Set([
+  "items",
+  "details_url",
+  "completed_at",
+  "steps",
+  "output",
+  "summary",
+  "text",
+  "annotation_level",
+  "message",
+  "raw_details",
+  "type",
+  "archived",
+  "sha",
+  "filename",
+  "content",
+  "encoding",
+  "check_runs",
+  "statuses",
+  "source",
+  "git",
+  "url",
+  "id",
+  "name",
+  "full_name",
+  "default_branch",
+  "number",
+  "state",
+  "title",
+  "html_url",
+  "updated_at",
+  "created_at",
+  "submitted_at",
+  "user",
+  "login",
+  "pull_request",
+  "head",
+  "repo",
+  "base",
+  "conclusion",
+  "workflow_runs",
+  "head_sha",
+  "status",
+  "total_count",
+  "additions",
+  "deletions",
+  "changes",
+  "draft",
+  "merged",
+  "merged_at",
+  "merge_commit_sha",
+  "mergeable",
+  "mergeable_state",
+  "tag_name",
+  "prerelease",
+  "published_at",
+]);
+
+function compactGithubPayload(v: any): any {
+  if (Array.isArray(v)) return v.map(compactGithubPayload);
+  if (v && typeof v === "object") {
+    return Object.fromEntries(
+      Object.entries(v)
+        .filter(([k]) => COMPACT_FIELDS.has(k))
+        .map(([k, val]) => [k, compactGithubPayload(val)]),
+    );
+  }
+  return v;
+}
+
+export class GithubHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message = `GitHub HTTP ${status}`) {
+    super(message);
+    this.name = "GithubHttpError";
+    this.status = status;
+  }
+}
+
 export class Github {
   get remaining() {
     return this.limits.core?.remaining ?? null;
@@ -26,9 +107,11 @@ export class Github {
     path: string,
     etag?: string,
     log = false,
+    write?: { method: "POST" | "PUT"; body: unknown },
   ): Promise<Response> {
     if (!path.startsWith("/") || path.startsWith("//"))
       throw Error("Invalid GitHub endpoint");
+    if (write && !this.token) throw Error("githubTokenRequired");
     if (Date.now() > this.budget.reset) {
       this.budget.used = 0;
       this.budget.reset = Date.now() + 3600000;
@@ -48,11 +131,13 @@ export class Github {
     this.budget.used++;
     this.requests++;
     const response = await this.fetcher("https://api.github.com" + path, {
+      ...(write ? { method: write.method, body: JSON.stringify(write.body) } : {}),
       headers: {
         Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
+        ...(write ? { "Content-Type": "application/json" } : {}),
         ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-        ...(etag ? { "If-None-Match": etag } : {}),
+        ...(etag && !write ? { "If-None-Match": etag } : {}),
       },
       signal: AbortSignal.any([
         AbortSignal.timeout(20000),
@@ -93,85 +178,180 @@ export class Github {
       throw Error(rateError(actual));
     return response;
   }
-  async get(path: string): Promise<any> {
+  async getConditional(
+    path: string,
+  ): Promise<{ data: any; notModified: boolean }> {
     const old = await this.cache.get(path);
     const response = await this.request(path, old?.etag);
-    if (response.status === 304 && old) return old.data;
-    if (!response.ok) throw Error(`GitHub HTTP ${response.status}`);
+    if (response.status === 304 && old)
+      return { data: old.data, notModified: true };
+    if (!response.ok) throw new GithubHttpError(response.status);
     // Persist only the fields the collector consumes. Never persist bodies or tokens.
     const data = await response.json();
-    const compact = (v: any): any =>
-      Array.isArray(v)
-        ? v.map(compact)
-        : v && typeof v === "object"
-          ? Object.fromEntries(
-              Object.entries(v)
-                .filter(([k]) =>
-                  [
-                    "items",
-                    "details_url",
-                    "completed_at",
-                    "steps",
-                    "output",
-                    "summary",
-                    "text",
-                    "annotation_level",
-                    "message",
-                    "raw_details",
-                    "type",
-                    "archived",
-                    "sha",
-                    "filename",
-                    "content",
-                    "encoding",
-                    "check_runs",
-                    "statuses",
-                    "source",
-                    "git",
-                    "url",
-                    "id",
-                    "name",
-                    "full_name",
-                    "default_branch",
-                    "number",
-                    "state",
-                    "title",
-                    "html_url",
-                    "updated_at",
-                    "created_at",
-                    "submitted_at",
-                    "user",
-                    "login",
-                    "pull_request",
-                    "head",
-                    "repo",
-                    "base",
-                    "conclusion",
-                    "workflow_runs",
-                    "head_sha",
-                    "status",
-                    "total_count",
-                    "additions",
-                    "deletions",
-                    "changes",
-                    "draft",
-                    "merged",
-                    "merged_at",
-                    "merge_commit_sha",
-                    "tag_name",
-                    "prerelease",
-                    "published_at",
-                  ].includes(k),
-                )
-                .map(([k, v]) => [k, compact(v)]),
-            )
-          : v;
-    const value = compact(data);
+    const value = compactGithubPayload(data);
     await this.cache.set(path, {
       etag: response.headers.get("etag") ?? undefined,
       data: value,
     });
-    return value;
+    return { data: value, notModified: false };
+  }
+  async get(path: string): Promise<any> {
+    return (await this.getConditional(path)).data;
+  }
+  async getRaw(path: string): Promise<any> {
+    // Uncached GET strictly for in-memory inspection (e.g. author takeover trigger).
+    // Never persisted to KV cache.
+    const response = await this.request(path);
+    if (!response.ok) throw new GithubHttpError(response.status);
+    return response.json();
+  }
+  async postIssueComment(
+    repo: string,
+    number: number,
+    body: string,
+  ): Promise<{ id: number; html_url?: string }> {
+    if (!REPO_RE.test(repo) || !Number.isSafeInteger(number) || number <= 0)
+      throw Error("Invalid GitHub endpoint");
+    const response = await this.request(
+      `/repos/${repo}/issues/${number}/comments`,
+      undefined,
+      false,
+      { method: "POST", body: { body } },
+    );
+    if (!response.ok) throw new GithubHttpError(response.status);
+    const data = await response.json();
+    if (typeof data?.id !== "number") throw Error("Unexpected GitHub response");
+    return {
+      id: data.id,
+      ...(typeof data.html_url === "string" ? { html_url: data.html_url } : {}),
+    };
+  }
+  async createPullReview(
+    repo: string,
+    number: number,
+    input: {
+      commitId: string;
+      event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+      body: string;
+    },
+  ): Promise<{ id: number }> {
+    if (
+      !REPO_RE.test(repo) ||
+      !Number.isSafeInteger(number) ||
+      number <= 0 ||
+      !input.commitId
+    )
+      throw Error("Invalid GitHub endpoint");
+    const response = await this.request(
+      `/repos/${repo}/pulls/${number}/reviews`,
+      undefined,
+      false,
+      {
+        method: "POST",
+        body: {
+          commit_id: input.commitId,
+          event: input.event,
+          body: input.body,
+        },
+      },
+    );
+    if (!response.ok) throw new GithubHttpError(response.status);
+    const data = await response.json();
+    if (typeof data?.id !== "number") throw Error("Unexpected GitHub response");
+    return { id: data.id };
+  }
+  async dismissPullReview(
+    repo: string,
+    number: number,
+    reviewId: number,
+    message: string,
+  ): Promise<void> {
+    if (
+      !REPO_RE.test(repo) ||
+      !Number.isSafeInteger(number) ||
+      number <= 0 ||
+      !Number.isSafeInteger(reviewId) ||
+      reviewId <= 0
+    )
+      throw Error("Invalid GitHub endpoint");
+    const response = await this.request(
+      `/repos/${repo}/pulls/${number}/reviews/${reviewId}/dismissals`,
+      undefined,
+      false,
+      { method: "PUT", body: { message } },
+    );
+    if (!response.ok) throw new GithubHttpError(response.status);
+  }
+  async mergePullSquash(
+    repo: string,
+    number: number,
+    sha: string,
+    commitTitle?: string,
+  ): Promise<{ merged: true; sha: string; message?: string }> {
+    if (
+      !REPO_RE.test(repo) ||
+      !Number.isSafeInteger(number) ||
+      number <= 0 ||
+      !sha
+    )
+      throw Error("Invalid GitHub endpoint");
+    const response = await this.request(
+      `/repos/${repo}/pulls/${number}/merge`,
+      undefined,
+      false,
+      {
+        method: "PUT",
+        body: {
+          merge_method: "squash",
+          sha,
+          ...(commitTitle ? { commit_title: commitTitle } : {}),
+        },
+      },
+    );
+    if (!response.ok) throw new GithubHttpError(response.status);
+    const data = await response.json();
+    if (data?.merged !== true || typeof data?.sha !== "string" || !data.sha)
+      throw new GithubHttpError(response.status, "GitHub merge not confirmed");
+    return {
+      merged: true,
+      sha: data.sha,
+      ...(typeof data.message === "string" ? { message: data.message } : {}),
+    };
+  }
+  async createRelease(
+    repo: string,
+    input: { tagName: string; name: string; body: string },
+  ): Promise<{ id: number; html_url?: string; tag_name: string }> {
+    if (!REPO_RE.test(repo) || !input.tagName)
+      throw Error("Invalid GitHub endpoint");
+    const response = await this.request(
+      `/repos/${repo}/releases`,
+      undefined,
+      false,
+      {
+        method: "POST",
+        body: {
+          tag_name: input.tagName,
+          name: input.name,
+          body: input.body,
+          draft: false,
+          prerelease: false,
+        },
+      },
+    );
+    if (!response.ok) throw new GithubHttpError(response.status);
+    const data = await response.json();
+    if (
+      typeof data?.id !== "number" ||
+      typeof data?.tag_name !== "string" ||
+      !data.tag_name
+    )
+      throw Error("Unexpected GitHub response");
+    return {
+      id: data.id,
+      tag_name: data.tag_name,
+      ...(typeof data.html_url === "string" ? { html_url: data.html_url } : {}),
+    };
   }
   async jobLog(repo: string, jobId: string): Promise<string> {
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^\d+$/.test(jobId))

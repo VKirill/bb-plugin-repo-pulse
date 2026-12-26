@@ -61,8 +61,9 @@ const makeCi = (overrides: Partial<Item> = {}): Item => ({
 });
 
 describe("isPrAutomationCandidate", () => {
-  it("accepts open non-draft non-marketplace PRs, merged PRs awaiting release, and open CI runs", () => {
+  it("accepts open PRs (including drafts for non-LLM screening) and merged PRs awaiting release", () => {
     expect(isPrAutomationCandidate(makePr())).toBe(true);
+    expect(isPrAutomationCandidate(makePr({ isDraft: true }))).toBe(true);
     expect(
       isPrAutomationCandidate(
         makePr({
@@ -73,11 +74,9 @@ describe("isPrAutomationCandidate", () => {
         }),
       ),
     ).toBe(true);
-    expect(isPrAutomationCandidate(makeCi())).toBe(true);
   });
 
-  it("rejects draft PRs, marketplace PRs, resolved PRs, unmerged closed PRs, and closed CI runs", () => {
-    expect(isPrAutomationCandidate(makePr({ isDraft: true }))).toBe(false);
+  it("rejects marketplace PRs, resolved PRs, unmerged closed PRs, CI runs, and issues", () => {
     expect(
       isPrAutomationCandidate(makePr({ sourceRepo: "get-bb/marketplace" })),
     ).toBe(false);
@@ -85,6 +84,7 @@ describe("isPrAutomationCandidate", () => {
     expect(isPrAutomationCandidate(makePr({ status: "muted" }))).toBe(false);
     expect(isPrAutomationCandidate(makePr({ status: "rejected" }))).toBe(false);
     expect(isPrAutomationCandidate(makePr({ closed: true }))).toBe(false);
+    expect(isPrAutomationCandidate(makeCi())).toBe(false);
     expect(isPrAutomationCandidate(makeCi({ closed: true }))).toBe(false);
     expect(isPrAutomationCandidate(makePr({ kind: "issue" }))).toBe(false);
   });
@@ -119,8 +119,8 @@ describe("decideNextPrAction", () => {
     ).toEqual({ kind: "skip" });
   });
 
-  describe("main_fix", () => {
-    it("dispatches main_fix for failing CI when autoFixMainFailures is enabled", () => {
+  describe("main_fix removed", () => {
+    it("always skips CI items with reason mainFixRemoved", () => {
       const ci = makeCi();
       expect(
         decideNextPrAction({
@@ -129,11 +129,7 @@ describe("decideNextPrAction", () => {
           active: false,
           config: makeConfig({ autoFixMainFailures: true }),
         }),
-      ).toEqual({ kind: "main_fix", headSha: ci.headSha });
-    });
-
-    it("skips CI when autoFixMainFailures is disabled or SHA already fixed", () => {
-      const ci = makeCi();
+      ).toEqual({ kind: "skip", reason: "mainFixRemoved" });
       expect(
         decideNextPrAction({
           item: ci,
@@ -141,15 +137,142 @@ describe("decideNextPrAction", () => {
           active: false,
           config: makeConfig({ autoFixMainFailures: false }),
         }),
-      ).toEqual({ kind: "skip" });
+      ).toEqual({ kind: "skip", reason: "mainFixRemoved" });
+    });
+  });
+
+  describe("non-LLM screening (Step 1)", () => {
+    it("posts draft screening comment once per headSha and never starts review", () => {
+      const draft = makePr({ isDraft: true, author: "external-dev" });
       expect(
         decideNextPrAction({
-          item: makeCi({ lastFixSha: ci.headSha }),
+          item: draft,
           ignored: false,
           active: false,
-          config: makeConfig({ autoFixMainFailures: true }),
+          config: makeConfig(),
         }),
-      ).toEqual({ kind: "skip" });
+      ).toEqual({
+        kind: "screen_comment",
+        reason: "draft",
+        headSha: "abcdef1234567890",
+      });
+
+      expect(
+        decideNextPrAction({
+          item: makePr({
+            isDraft: true,
+            author: "external-dev",
+            lastFeedbackSha: "abcdef1234567890",
+            status: "waiting",
+          }),
+          ignored: false,
+          active: false,
+          config: makeConfig(),
+        }),
+      ).toEqual({ kind: "skip", reason: "draft" });
+    });
+
+    it("posts conflict screening comment once per headSha for mergeable=false or mergeableState=dirty", () => {
+      expect(
+        decideNextPrAction({
+          item: makePr({ author: "external-dev", mergeable: false }),
+          ignored: false,
+          active: false,
+          config: makeConfig(),
+        }),
+      ).toEqual({
+        kind: "screen_comment",
+        reason: "conflict",
+        headSha: "abcdef1234567890",
+      });
+
+      expect(
+        decideNextPrAction({
+          item: makePr({ author: "external-dev", mergeableState: "dirty" }),
+          ignored: false,
+          active: false,
+          config: makeConfig(),
+        }),
+      ).toEqual({
+        kind: "screen_comment",
+        reason: "conflict",
+        headSha: "abcdef1234567890",
+      });
+
+      expect(
+        decideNextPrAction({
+          item: makePr({
+            author: "external-dev",
+            mergeable: false,
+            lastFeedbackSha: "abcdef1234567890",
+            status: "waiting",
+            waitingSince: "2026-01-01T00:00:00Z",
+          }),
+          ignored: false,
+          active: false,
+          config: makeConfig(),
+          nowMs: Date.parse("2026-01-01T02:00:00Z"),
+        }),
+      ).toEqual({ kind: "skip", reason: "waitingForAuthor" });
+    });
+
+    it("posts checks_failing screening comment for external PRs and never blames fork PRs awaiting approval", () => {
+      expect(
+        decideNextPrAction({
+          item: makePr({ author: "external-dev", prChecksState: "failing" }),
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true }),
+        }),
+      ).toEqual({
+        kind: "screen_comment",
+        reason: "checks_failing",
+        headSha: "abcdef1234567890",
+      });
+
+      expect(
+        decideNextPrAction({
+          item: makePr({
+            author: "external-dev",
+            prChecksState: "failing",
+            checksAwaitingApproval: true,
+          }),
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true }),
+        }),
+      ).toEqual({ kind: "skip", reason: "checksAwaitingApproval" });
+    });
+
+    it("triggers immediate fixer takeover for owner PRs with failing checks when takeover is enabled, else screening comment", () => {
+      expect(
+        decideNextPrAction({
+          item: makePr({ author: "owner", prChecksState: "failing" }),
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true }),
+        }),
+      ).toEqual({
+        kind: "maintainer_takeover",
+        headSha: "abcdef1234567890",
+        reason: "checksFailing",
+        fromFailure: true,
+        rereviewPatch: {},
+        takeoverRounds: 0,
+      });
+
+      expect(
+        decideNextPrAction({
+          item: makePr({ author: "owner", prChecksState: "failing" }),
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: false }),
+        }),
+      ).toEqual({
+        kind: "screen_comment",
+        reason: "checks_failing",
+        headSha: "abcdef1234567890",
+      });
     });
   });
 
@@ -161,7 +284,6 @@ describe("decideNextPrAction", () => {
         lastReviewedSha: "abcdef1234567890",
         reviewVerdict: "approve_auto",
         prChecksState: "passing",
-        riskReasons: ["diffTooLarge"],
       });
       const result = decideNextPrAction({
         item,
@@ -173,7 +295,7 @@ describe("decideNextPrAction", () => {
         kind: "pending_takeover",
         action: "merge",
         headSha: "abcdef1234567890",
-        riskReasons: ["diffTooLarge"],
+        riskReasons: [],
       });
     });
 
@@ -182,7 +304,6 @@ describe("decideNextPrAction", () => {
         takeoverPending: true,
         status: "waiting",
         prChecksState: "failing",
-        riskReasons: ["diffTooLarge"],
       });
       const result = decideNextPrAction({
         item,
@@ -194,7 +315,6 @@ describe("decideNextPrAction", () => {
       if (result.kind === "pending_takeover") {
         expect(result.action).toBe("refix");
         expect(result.headSha).toBe("abcdef1234567890");
-        expect(result.riskReasons).toContain("diffTooLarge");
         expect(result.riskReasons).toContain("checksNotPassing");
       }
     });
@@ -261,29 +381,14 @@ describe("decideNextPrAction", () => {
     });
   });
 
-  describe("failure_feedback", () => {
-    it("dispatches failure_feedback when checks fail and takeover is disabled", () => {
-      const item = makePr({ prChecksState: "failing" });
-      expect(
-        decideNextPrAction({
-          item,
-          ignored: false,
-          active: false,
-          config: makeConfig({
-            autoFeedbackOnFailure: true,
-            maintainerTakeover: false,
-          }),
-        }),
-      ).toEqual({
-        kind: "failure_feedback",
-        headSha: "abcdef1234567890",
+  describe("review and rereview (Steps 2-3)", () => {
+    it("dispatches initial review on green checks (including large PRs and external protected-path PRs)", () => {
+      const item = makePr({
+        author: "external-dev",
+        prChecksState: "passing",
+        prChangedLines: 1200,
+        prFiles: [".github/workflows/ci.yml"],
       });
-    });
-  });
-
-  describe("review and rereview", () => {
-    it("dispatches initial review on green checks", () => {
-      const item = makePr({ prChecksState: "passing" });
       const result = decideNextPrAction({
         item,
         ignored: false,
@@ -295,7 +400,10 @@ describe("decideNextPrAction", () => {
         expect(result.headSha).toBe("abcdef1234567890");
         expect(result.rereview).toBe(false);
         expect(result.rereviewPatch).toEqual({});
-        expect(result.riskHint.lane).toBe("green_lane");
+        expect(result.riskHint.eligibleForAutoMerge).toBe(false);
+        expect(result.riskHint.reasons).toContain(
+          "protectedPath:.github/workflows/ci.yml",
+        );
       }
     });
 
@@ -323,158 +431,203 @@ describe("decideNextPrAction", () => {
     });
   });
 
-  describe("maintainer_takeover", () => {
-    it("takes over when checks are failing and takeover is enabled", () => {
-      const item = makePr({ prChecksState: "failing" });
-      expect(
-        decideNextPrAction({
-          item,
-          ignored: false,
-          active: false,
-          config: makeConfig({
-            autoFeedbackOnFailure: true,
-            maintainerTakeover: true,
-          }),
-        }),
-      ).toEqual({
-        kind: "maintainer_takeover",
-        headSha: "abcdef1234567890",
-        reason: "checksFailing",
-        fromFailure: true,
-        rereviewPatch: {},
-        takeoverRounds: 0,
-      });
-    });
+  describe("author-first wait, 24h reminder, and gated fixer takeover (Step 4)", () => {
+    const t0 = "2026-01-01T00:00:00Z";
+    const hoursAfter = (hours: number) => Date.parse(t0) + hours * 3_600_000;
 
-    it("takes over on reviewRoundLimit when takeover is enabled", () => {
-      const item = makePr({ reviewRounds: 3, prChecksState: "passing" });
-      expect(
-        decideNextPrAction({
-          item,
-          ignored: false,
-          active: false,
-          config: makeConfig({
-            maintainerTakeover: true,
-            maxReviewRounds: 3,
-          }),
-        }),
-      ).toEqual({
-        kind: "maintainer_takeover",
-        headSha: "abcdef1234567890",
-        reason: "reviewRoundLimit",
-        fromFailure: false,
-        rereviewPatch: {},
-        takeoverRounds: 0,
-      });
-    });
-
-    it("resumes a parked clean review blocked by policy", () => {
-      const item = makePr({
-        status: "awaiting_decision",
-        lastReviewedSha: "abcdef1234567890",
-        reviewVerdict: "approve_auto",
-        prChangedLines: 500,
-        riskReasons: ["diffTooLarge"],
-      });
-      expect(
-        decideNextPrAction({
-          item,
-          ignored: false,
-          active: false,
-          config: makeConfig({ maintainerTakeover: true }),
-        }),
-      ).toEqual({
-        kind: "maintainer_takeover",
-        headSha: "abcdef1234567890",
-        reason: "cleanReviewBlockedByPolicy",
-        fromFailure: false,
-        rereviewPatch: {},
-        takeoverRounds: 0,
-      });
-    });
-
-    it("resumes a parked request_changes review with blockingFindings", () => {
-      const item = makePr({
+    it("waits before 24h, sends 24h reminder once, then triggers authorTimeout takeover at 48h", () => {
+      const base = makePr({
+        author: "external-dev",
         status: "waiting",
         lastReviewedSha: "abcdef1234567890",
         reviewVerdict: "request_changes",
+        reviewRounds: 1,
+        waitingSince: t0,
       });
+
+      // Before 24h -> wait
       expect(
         decideNextPrAction({
-          item,
+          item: base,
           ignored: false,
           active: false,
           config: makeConfig({ maintainerTakeover: true }),
+          nowMs: hoursAfter(12),
+        }),
+      ).toEqual({ kind: "skip", reason: "waitingForAuthor" });
+
+      // At 24h -> author_reminder
+      expect(
+        decideNextPrAction({
+          item: base,
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true }),
+          nowMs: hoursAfter(24),
+        }),
+      ).toEqual({
+        kind: "author_reminder",
+        headSha: "abcdef1234567890",
+        waitingSince: t0,
+        hoursWaiting: 24,
+      });
+
+      // Reminder already sent for this waitingSince -> wait until 48h
+      expect(
+        decideNextPrAction({
+          item: { ...base, reminderSentForWaitingSince: t0 },
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true }),
+          nowMs: hoursAfter(36),
+        }),
+      ).toEqual({ kind: "skip", reason: "waitingForAuthor" });
+
+      // At 48h -> authorTimeout takeover
+      expect(
+        decideNextPrAction({
+          item: { ...base, reminderSentForWaitingSince: t0 },
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true }),
+          nowMs: hoursAfter(48),
         }),
       ).toEqual({
         kind: "maintainer_takeover",
         headSha: "abcdef1234567890",
-        reason: "blockingFindings",
+        reason: "authorTimeout",
         fromFailure: false,
         rereviewPatch: {},
         takeoverRounds: 0,
       });
     });
-  });
 
-  describe("takeover veto", () => {
-    it("vetoes takeover for protected paths and falls back to failure_feedback or review", () => {
-      const failingProtected = makePr({
-        prChecksState: "failing",
-        prFiles: [".github/workflows/ci.yml"],
+    it("triggers immediate takeover on authorRequestedTakeover, reviewRoundLimit, minorFix, and ownerPr", () => {
+      const waitingExternal = makePr({
+        author: "external-dev",
+        status: "waiting",
+        lastReviewedSha: "abcdef1234567890",
+        reviewVerdict: "request_changes",
+        reviewRounds: 1,
+        waitingSince: t0,
       });
+
       expect(
         decideNextPrAction({
-          item: failingProtected,
+          item: { ...waitingExternal, authorRequestedTakeover: true },
           ignored: false,
           active: false,
           config: makeConfig({ maintainerTakeover: true }),
+          nowMs: hoursAfter(1),
         }),
-      ).toEqual({
-        kind: "failure_feedback",
-        headSha: "abcdef1234567890",
+      ).toMatchObject({
+        kind: "maintainer_takeover",
+        reason: "authorRequested",
       });
 
-      const parkedProtected = makePr({
+      expect(
+        decideNextPrAction({
+          item: { ...waitingExternal, reviewRounds: 3 },
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true, maxReviewRounds: 3 }),
+          nowMs: hoursAfter(1),
+        }),
+      ).toMatchObject({
+        kind: "maintainer_takeover",
+        reason: "reviewRoundLimit",
+      });
+
+      expect(
+        decideNextPrAction({
+          item: {
+            ...waitingExternal,
+            reviewRounds: 2,
+            reviewFindings: [
+              {
+                id: "111122223333",
+                source: "code",
+                text: "Small bug",
+                status: "open",
+                introducedSha: "abcdef1234567890",
+              },
+            ],
+          },
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true }),
+          nowMs: hoursAfter(1),
+        }),
+      ).toMatchObject({
+        kind: "maintainer_takeover",
+        reason: "minorFix",
+      });
+
+      expect(
+        decideNextPrAction({
+          item: makePr({
+            author: "owner",
+            status: "waiting",
+            lastReviewedSha: "abcdef1234567890",
+            reviewVerdict: "request_changes",
+            waitingSince: t0,
+          }),
+          ignored: false,
+          active: false,
+          config: makeConfig({ maintainerTakeover: true }),
+          nowMs: hoursAfter(0),
+        }),
+      ).toMatchObject({
+        kind: "maintainer_takeover",
+        reason: "ownerPr",
+      });
+    });
+
+    it("never triggers takeover for external PRs touching protected paths", () => {
+      const protectedExternal = makePr({
+        author: "external-dev",
         status: "waiting",
         lastReviewedSha: "abcdef1234567890",
         reviewVerdict: "request_changes",
         prFiles: ["package.json"],
+        waitingSince: t0,
+        authorRequestedTakeover: true,
       });
       expect(
         decideNextPrAction({
-          item: parkedProtected,
+          item: protectedExternal,
           ignored: false,
           active: false,
           config: makeConfig({ maintainerTakeover: true }),
+          nowMs: hoursAfter(72),
         }),
-      ).toEqual({ kind: "skip" });
+      ).toEqual({ kind: "skip", reason: "protectedPaths" });
     });
 
-    it("vetoes takeover for untrusted authors when allowUntrustedGreenLane is false", () => {
-      const externalFailing = makePr({
-        author: "external-user",
+    it("parks on takeover round limit with default maxTakeoverRounds=2", () => {
+      const defaultConfig = makeConfig({ maintainerTakeover: true });
+      expect(defaultConfig.prAutomation.maxTakeoverRounds).toBe(2);
+      const item = makePr({
+        author: "owner",
         prChecksState: "failing",
+        takeoverRounds: 2,
       });
       expect(
         decideNextPrAction({
-          item: externalFailing,
+          item,
           ignored: false,
           active: false,
-          config: makeConfig({
-            maintainerTakeover: true,
-            allowUntrustedGreenLane: false,
-          }),
+          config: defaultConfig,
         }),
       ).toEqual({
-        kind: "failure_feedback",
+        kind: "park_takeover_round_limit",
         headSha: "abcdef1234567890",
+        rereviewPatch: {},
+        takeoverRounds: 2,
       });
     });
-  });
 
-  describe("round limit parking", () => {
-    it("parks on review round limit when takeover is disabled or vetoed", () => {
+    it("parks on review round limit when takeover is disabled", () => {
       const item = makePr({ reviewRounds: 3, prChecksState: "passing" });
       expect(
         decideNextPrAction({
@@ -490,29 +643,6 @@ describe("decideNextPrAction", () => {
         kind: "park_review_round_limit",
         headSha: "abcdef1234567890",
         rereviewPatch: {},
-      });
-    });
-
-    it("parks on takeover round limit when takeoverRounds >= maxTakeoverRounds", () => {
-      const item = makePr({
-        prChecksState: "failing",
-        takeoverRounds: 3,
-      });
-      expect(
-        decideNextPrAction({
-          item,
-          ignored: false,
-          active: false,
-          config: makeConfig({
-            maintainerTakeover: true,
-            maxTakeoverRounds: 3,
-          }),
-        }),
-      ).toEqual({
-        kind: "park_takeover_round_limit",
-        headSha: "abcdef1234567890",
-        rereviewPatch: {},
-        takeoverRounds: 3,
       });
     });
   });

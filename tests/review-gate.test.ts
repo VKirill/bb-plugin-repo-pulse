@@ -187,7 +187,7 @@ describe("AI Factory structured review contract & closure-first gate", () => {
     expect(round2.openCount).toBe(1);
   });
 
-  it("search_then_close allows new [code] findings on intermediate rounds and enforces closure_first on final round", () => {
+  it("always applies single built-in rule (round 1 = search, round 2+ = closure_first) regardless of legacy strategy", () => {
     const round1 = evaluateReviewGate({
       text: "## Blocking Findings\n- [code] src/a.ts:1 — First bug.",
       verdict: "request_changes",
@@ -196,6 +196,7 @@ describe("AI Factory structured review contract & closure-first gate", () => {
       maxRounds: 3,
       headSha: "sha_1",
     });
+    expect(round1.effectiveRoundMode).toBe("search");
     const [f1] = round1.findings;
 
     const round2 = evaluateReviewGate({
@@ -203,38 +204,36 @@ describe("AI Factory structured review contract & closure-first gate", () => {
         "## Previous Findings",
         `- [${f1.id}] resolved | Fixed first bug.`,
         "## Blocking Findings",
-        "- [code] src/b.ts:2 — Second real bug found in round 2.",
+        "- [code] src/b.ts:2 — Unrelated code nitpick on round 2.",
       ].join("\n"),
-      verdict: "request_changes",
-      strategy: "search_then_close",
+      verdict: "approve_auto",
+      strategy: "full_re_review",
       round: 2,
       maxRounds: 3,
       headSha: "sha_2",
       previousFindings: round1.findings,
     });
-    expect(round2.effectiveRoundMode).toBe("search");
-    expect(round2.verdict).toBe("request_changes");
-    expect(round2.openCount).toBe(1);
-    const f2 = round2.findings.find((f) => f.status === "open")!;
+    expect(round2.effectiveRoundMode).toBe("closure_first");
+    expect(round2.verdict).toBe("approve_auto");
+    expect(round2.openCount).toBe(0);
+    expect(round2.downgradedToAdvisories).toBe(1);
 
-    const round3 = evaluateReviewGate({
+    const round2WithoutStrategy = evaluateReviewGate({
       text: [
         "## Previous Findings",
-        `- [${f2.id}] resolved | Fixed second bug.`,
+        `- [${f1.id}] resolved | Fixed first bug.`,
         "## Blocking Findings",
-        "- [code] Minor style polish idea.",
+        "- [regression] src/b.ts:2 — Regression introduced in round 2.",
       ].join("\n"),
-      verdict: "approve_auto",
-      strategy: "search_then_close",
-      round: 3,
+      verdict: "request_changes",
+      round: 2,
       maxRounds: 3,
       headSha: "sha_3",
-      previousFindings: round2.findings,
+      previousFindings: round1.findings,
     });
-    expect(round3.effectiveRoundMode).toBe("closure_first");
-    expect(round3.verdict).toBe("approve_auto");
-    expect(round3.openCount).toBe(0);
-    expect(round3.downgradedToAdvisories).toBe(1);
+    expect(round2WithoutStrategy.effectiveRoundMode).toBe("closure_first");
+    expect(round2WithoutStrategy.verdict).toBe("request_changes");
+    expect(round2WithoutStrategy.openCount).toBe(1);
   });
 
   it("never synthesizes approve_auto when openCount is 0 and verdict is request_changes", () => {
@@ -450,8 +449,19 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
         headers: { "x-ratelimit-remaining": "4990" },
       });
 
-    globalThis.fetch = async (input) => {
+    let merged = false;
+    let mergeCalls = 0;
+    globalThis.fetch = async (input, init) => {
       const path = new URL(String(input)).pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PUT" && path === "/repos/owner/repo/pulls/7/merge") {
+        mergeCalls++;
+        merged = true;
+        return json({ merged: true, sha: "sha_merged_round2" });
+      }
+      if (method === "POST" && path === "/repos/owner/repo/pulls/7/reviews") {
+        return json({ id: 801 });
+      }
       const pr = {
         id: 101,
         number: 7,
@@ -471,8 +481,10 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
       if (path === "/repos/owner/repo/pulls/7")
         return json({
           ...pr,
+          state: merged ? "closed" : "open",
           draft: false,
-          merged: false,
+          merged,
+          merge_commit_sha: merged ? "sha_merged_round2" : null,
           head: { sha: headSha, repo: { full_name: "fork/repo" } },
         });
       if (path === `/repos/owner/repo/commits/${headSha}/check-runs`)
@@ -628,16 +640,17 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
       ].join("\n"),
     });
 
-    // Server approves under closure_first with explicit approve_auto and dispatches green_lane_merge automatically!
+    // Server approves under closure_first with explicit approve_auto, merges via code squash merge, and immediately dispatches post_merge_release!
+    expect(mergeCalls).toBe(1);
     expect(prompts).toHaveLength(3);
-    expect(prompts[2]).toContain("GREEN-LANE MERGE STAGE");
-    expect(prompts[2]).toContain("--match-head-commit sha_round2");
+    expect(prompts[2]).toContain("POST-MERGE RELEASE STAGE");
+    expect(prompts[2]).toContain("sha_merged_round2");
 
-    // 5. green_lane_merge finishes cleanly -> PR is done with all findings resolved.
+    // 5. post_merge_release finishes cleanly -> PR is done with all findings resolved.
     statuses.set("thr_pr_1", "idle");
     await h.harness.behavior.emitThreadEvent("thread.idle", {
       thread: makeThreadResponse({ id: "thr_pr_1", status: "idle" }),
-      lastAssistantText: "Слито и выпущено.\n\nREPO_PULSE_RESULT: done",
+      lastAssistantText: "Выпущено.\n\nREPO_PULSE_RESULT: done",
     });
 
     const finalSnap = (await h.harness.behavior.callRpc("list", null)) as {
