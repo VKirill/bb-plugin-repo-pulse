@@ -61,6 +61,7 @@ type Fixture = {
     html_url: string;
   }>;
   postedComments?: string[];
+  patchCalls?: Array<{ path: string; body: Record<string, unknown> }>;
   mergeCalls?: Array<{ sha: string; merge_method: string }>;
   mergeStatus?: number;
   mergeCommitSha?: string;
@@ -145,6 +146,22 @@ function installFetch(f: Fixture) {
         id: 700,
         tag_name: "v1.0.1",
         html_url: "https://github.com/owner/repo/releases/tag/v1.0.1",
+      });
+    }
+    if (
+      method === "PATCH" &&
+      (path === "/repos/owner/repo/issues/7" ||
+        path === "/repos/owner/repo/pulls/7")
+    ) {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      f.patchCalls ??= [];
+      f.patchCalls.push({ path, body: parsed });
+      if (parsed?.state === "closed") f.open = false;
+      return json({
+        id: 101,
+        number: 7,
+        state: parsed?.state ?? "open",
+        html_url: "https://github.com/owner/repo/pull/7",
       });
     }
     if (method === "POST" && path === "/repos/owner/repo/issues/7/comments") {
@@ -345,7 +362,7 @@ async function setupHost(
       }),
     });
   };
-  return { h, idle, active, outputs };
+  return { h, idle, active, outputs, statuses };
 }
 
 const calls = (h: FakePluginHost, path: string) =>
@@ -1864,5 +1881,617 @@ describe("Convergence helpers", () => {
     });
     expect(prompt).toContain("Round: 1/3 (search)");
     expect(prompt).not.toContain("Re-review sha_1..");
+  });
+});
+
+describe("owner simple home screen decisions & legacy backfill", () => {
+  it("PR Accept on scope needs_owner resets reviewRounds, saves ownerScopeApproved, runs Round 1 search review, and clears approval on later scope drift", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "sha_scope_1" });
+    installFetch(f);
+    const { h, idle } = await setupHost({ activePlugin: true, takeover: false });
+    host = h;
+
+    // Poll triggers Round 1 review
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(calls(h, "threads.spawn")).toHaveLength(1);
+
+    // Reviewer asks owner about plugin fit with owner-summary
+    await idle(
+      "thr_1",
+      [
+        "Нужно решить, стоит ли добавлять эту функцию.",
+        "```owner-summary",
+        JSON.stringify({
+          whatChangesRu: "Добавляет переименование групп в списке проектов.",
+          whyAskRu: "Функция может дублировать отдельный плагин.",
+          recommendation: "reject",
+          recommendationReasonRu: "Лучше оставить это отдельным плагином.",
+          rejectReasonRu: "Лучше оставить отдельным плагином.",
+          rejectReplyEn: "Thanks @Karatt! Better kept as a separate plugin.",
+        }),
+        "```",
+        "REPO_PULSE_VERDICT: needs_owner",
+      ].join("\n"),
+    );
+
+    const parked = await pr(h);
+    expect(parked.status).toBe("awaiting_decision");
+    expect(parked.ownerSummary?.whatChangesRu).toBe(
+      "Добавляет переименование групп в списке проектов.",
+    );
+    expect(parked.reviewRounds).toBe(1);
+
+    // Owner clicks "Принять" (decide implement)
+    const acceptResult = (await h.harness.behavior.callRpc("decide", {
+      id: parked.id,
+      decision: "implement",
+      note: "",
+    })) as any;
+    expect(acceptResult).toMatchObject({
+      action: "review_started",
+      status: "analysis",
+    });
+
+    const afterAccept = await pr(h);
+    expect(afterAccept.ownerScopeApproved).toBe(true);
+    expect(afterAccept.ownerScopeApprovedSummary).toBe(
+      "Добавляет переименование групп в списке проектов.",
+    );
+    expect(afterAccept.ownerScopeApprovedSha).toBe("sha_scope_1");
+    expect(afterAccept.ownerActedAt).toBeTruthy();
+    expect(afterAccept.reviewRounds).toBe(0);
+    expect(afterAccept.ownerSummary).toBeUndefined();
+
+    // Must trigger Round 1 search review (NOT decisionPrompt) and pass ownerScopeApproved
+    const allPrompts = prompts(h);
+    const reviewPrompt = allPrompts[allPrompts.length - 1];
+    expect(reviewPrompt).toContain("REPO PULSE — PR REVIEW STAGE");
+    expect(reviewPrompt).toContain("Round: 1/3 (search)");
+    expect(reviewPrompt).toContain("Owner approved plugin fit");
+    expect(reviewPrompt).toContain(
+      "Добавляет переименование групп в списке проектов.",
+    );
+    expect(reviewPrompt).not.toContain("OWNER DECISION — STAGE 2");
+
+    // Reviewer finds blocking defects — owner scope approval must NOT bypass open blockers
+    await idle(
+      "thr_1",
+      [
+        "## Blocking Findings",
+        "- [code] src/a.ts:10 — Missing validation for empty name.",
+        "REPO_PULSE_VERDICT: request_changes",
+      ].join("\n"),
+    );
+    const blocked = await pr(h);
+    expect(blocked.status).toBe("waiting");
+    expect(blocked.reviewVerdict).toBe("request_changes");
+    expect(f.mergeCalls ?? []).toHaveLength(0);
+
+    // Author pushes new commit with expanded scope; reviewer detects scope drift and returns needs_owner
+    f.headSha = "sha_scope_2";
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle(
+      "thr_1",
+      [
+        "Автор расширил задачу: добавил ещё и удаление проектов.",
+        "```owner-summary",
+        JSON.stringify({
+          whatChangesRu: "Теперь добавляет ещё и удаление проектов.",
+          whyAskRu: "Суть предложения заметно расширилась.",
+          recommendation: "reject",
+          recommendationReasonRu: "Слишком рискованно объединять две задачи.",
+        }),
+        "```",
+        "REPO_PULSE_VERDICT: needs_owner",
+      ].join("\n"),
+    );
+
+    const drifted = await pr(h);
+    expect(drifted.status).toBe("awaiting_decision");
+    expect(drifted.ownerScopeApproved).toBeUndefined();
+    expect(drifted.ownerScopeApprovedSummary).toBeUndefined();
+    expect(drifted.ownerSummary?.whatChangesRu).toBe(
+      "Теперь добавляет ещё и удаление проектов.",
+    );
+  });
+
+  it("PR Accept on external protected paths with approve_auto delegates to SHA-pinned merge and rejects on SHA mismatch", async () => {
+    original = globalThis.fetch;
+    const f = fixture({
+      author: "external-dev",
+      headSha: "sha_prot_1",
+      files: [{ filename: ".github/workflows/ci.yml", additions: 5, deletions: 1 }],
+    });
+    installFetch(f);
+    const { h, idle } = await setupHost({ activePlugin: true, takeover: false });
+    host = h;
+
+    await h.harness.behavior.callRpc("refresh", null);
+    await idle("thr_1", "## Blocking Findings\n- none\nREPO_PULSE_VERDICT: approve_auto");
+
+    const parked = await pr(h);
+    expect(parked.status).toBe("awaiting_decision");
+    expect(parked.reviewVerdict).toBe("approve_auto");
+    expect(parked.riskReasons).toContain("protectedPath:.github/workflows/ci.yml");
+
+    // SHA mismatch via direct approve_protected_merge is rejected
+    await expect(
+      h.harness.behavior.callRpc("approve_protected_merge", {
+        id: parked.id,
+        headSha: "sha_wrong",
+      }),
+    ).rejects.toThrow("headShaMismatch");
+    expect(f.mergeCalls ?? []).toHaveLength(0);
+
+    // Owner Accept delegates to SHA-pinned merge on exact headSha
+    const res = (await h.harness.behavior.callRpc("decide", {
+      id: parked.id,
+      decision: "implement",
+      note: "",
+    })) as any;
+    expect(res).toMatchObject({ action: "merge_started" });
+    expect(f.mergeCalls).toEqual([
+      { sha: "sha_prot_1", merge_method: "squash" },
+    ]);
+  });
+
+  it("PR Reject with unchanged Russian reason posts prepared rejectReplyEn and closes PR with 0 model calls, even without threadId", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "sha_rej_1" });
+    installFetch(f);
+    const { h } = await setupHost({ activePlugin: true, takeover: false });
+    host = h;
+
+    const parkedItem: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "Karatt",
+      title: "Add renaming",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T00:00:00Z",
+      fingerprint: "fp_rej_1",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_rej_1",
+      // threadId intentionally omitted
+      ownerSummary: {
+        forSha: "sha_rej_1",
+        whatChangesRu: "Добавляет переименование групп.",
+        whyAskRu: "Может дублировать отдельный плагин.",
+        recommendation: "reject",
+        recommendationReasonRu: "Лучше оставить отдельным плагином.",
+        rejectReasonRu: "Лучше оставить переименование отдельным плагином.",
+        rejectReplyEn:
+          "Thanks @Karatt! We prefer to keep renaming as a separate plugin.",
+      },
+    };
+    await h.bb.storage.kv.set("item:" + parkedItem.id, parkedItem);
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+
+    const result = (await reloaded.harness.behavior.callRpc("decide", {
+      id: parkedItem.id,
+      decision: "reject",
+      note: "Лучше оставить переименование отдельным плагином.",
+    })) as any;
+
+    expect(result).toMatchObject({
+      threadId: null,
+      status: "rejected",
+      action: "rejected",
+    });
+    expect(calls(reloaded, "threads.spawn")).toHaveLength(0);
+    expect(f.postedComments).toEqual([
+      "Thanks @Karatt! We prefer to keep renaming as a separate plugin.",
+    ]);
+    expect(f.patchCalls).toEqual([
+      { path: "/repos/owner/repo/issues/7", body: { state: "closed" } },
+    ]);
+
+    const updated = await pr(reloaded);
+    expect(updated.status).toBe("rejected");
+    expect(updated.closed).toBe(true);
+    expect(updated.ownerActedAt).toBeTruthy();
+  });
+
+  it("PR Reject with edited Russian reason spawns 1 hidden translation thread, posts English reply, and closes PR", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "sha_rej_2" });
+    installFetch(f);
+    const { h, outputs, statuses } = await setupHost({
+      activePlugin: true,
+      takeover: false,
+    });
+    host = h;
+
+    h.harness.sdk.stub("threads.wait", async ({ threadId }: any) => {
+      statuses.set(threadId, "idle");
+      outputs.set(
+        threadId,
+        "```reject-reply-en\nThank you @Karatt! We will handle renaming in a separate plugin instead.\n```",
+      );
+      return makeThreadResponse({ id: threadId, status: "idle" });
+    });
+    h.harness.sdk.stub("threads.archive", async () => ({}) as any);
+
+    const parkedItem: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "Karatt",
+      title: "Add renaming",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T00:00:00Z",
+      fingerprint: "fp_rej_2",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_rej_2",
+      ownerSummary: {
+        forSha: "sha_rej_2",
+        whatChangesRu: "Добавляет переименование групп.",
+        whyAskRu: "Может дублировать отдельный плагин.",
+        recommendation: "reject",
+        recommendationReasonRu: "Лучше оставить отдельным плагином.",
+        rejectReasonRu: "Старая причина.",
+        rejectReplyEn: "Old English reply.",
+      },
+    };
+    await h.bb.storage.kv.set("item:" + parkedItem.id, parkedItem);
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+    reloaded.harness.sdk.stub("threads.wait", async ({ threadId }: any) => {
+      statuses.set(threadId, "idle");
+      outputs.set(
+        threadId,
+        "```reject-reply-en\nThank you @Karatt! We will handle renaming in a separate plugin instead.\n```",
+      );
+      return makeThreadResponse({ id: threadId, status: "idle" });
+    });
+    reloaded.harness.sdk.stub("threads.archive", async () => ({}) as any);
+
+    const result = (await reloaded.harness.behavior.callRpc("decide", {
+      id: parkedItem.id,
+      decision: "reject",
+      note: "Спасибо, но мы сделаем переименование в отдельном плагине.",
+    })) as any;
+
+    expect(result).toMatchObject({ status: "rejected", action: "rejected" });
+    const spawns = calls(reloaded, "threads.spawn");
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0].visibility).toBe("hidden");
+    expect(f.postedComments).toEqual([
+      "Thank you @Karatt! We will handle renaming in a separate plugin instead.",
+    ]);
+    expect(f.patchCalls).toEqual([
+      { path: "/repos/owner/repo/issues/7", body: { state: "closed" } },
+    ]);
+  });
+
+  it("PR Reject fails closed when translation fails or returns Cyrillic/provider warning, making 0 GitHub writes", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "sha_rej_fail" });
+    installFetch(f);
+    const { h, outputs, statuses } = await setupHost({
+      activePlugin: true,
+      takeover: false,
+    });
+    host = h;
+
+    const parkedItem: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "Karatt",
+      title: "Add renaming",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T00:00:00Z",
+      fingerprint: "fp_rej_fail",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_rej_fail",
+    };
+    await h.bb.storage.kv.set("item:" + parkedItem.id, parkedItem);
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+    reloaded.harness.sdk.stub("threads.archive", async () => ({}) as any);
+
+    // Case 1: Translation returns Cyrillic text
+    reloaded.harness.sdk.stub("threads.wait", async ({ threadId }: any) => {
+      statuses.set(threadId, "idle");
+      outputs.set(threadId, "```reject-reply-en\nСпасибо, но отклоняем.\n```");
+      return makeThreadResponse({ id: threadId, status: "idle" });
+    });
+    await expect(
+      reloaded.harness.behavior.callRpc("decide", {
+        id: parkedItem.id,
+        decision: "reject",
+        note: "Отклоняем по новой причине.",
+      }),
+    ).rejects.toThrow("rejectTranslateFailed");
+
+    // Case 2: Translation returns provider warning
+    reloaded.harness.sdk.stub("threads.wait", async ({ threadId }: any) => {
+      statuses.set(threadId, "idle");
+      outputs.set(threadId, "⚠ Model quota exceeded");
+      return makeThreadResponse({ id: threadId, status: "idle" });
+    });
+    await expect(
+      reloaded.harness.behavior.callRpc("decide", {
+        id: parkedItem.id,
+        decision: "reject",
+        note: "Другая причина отказа.",
+      }),
+    ).rejects.toThrow("rejectTranslateFailed");
+
+    // Case 3: Translation thread fails
+    reloaded.harness.sdk.stub("threads.wait", async ({ threadId }: any) => {
+      statuses.set(threadId, "failed");
+      return makeThreadResponse({ id: threadId, status: "failed" });
+    });
+    await expect(
+      reloaded.harness.behavior.callRpc("decide", {
+        id: parkedItem.id,
+        decision: "reject",
+        note: "Третья причина отказа.",
+      }),
+    ).rejects.toThrow("rejectTranslateFailed");
+
+    // Zero GitHub writes and item stays open in awaiting_decision
+    expect(f.postedComments ?? []).toHaveLength(0);
+    expect(f.patchCalls ?? []).toHaveLength(0);
+    const stillOpen = await pr(reloaded);
+    expect(stillOpen.status).toBe("awaiting_decision");
+    expect(stillOpen.closed).toBe(false);
+  });
+
+  it("backfills legacy PR #52 ownerSummary once with 0 model calls and does not re-read on subsequent list() calls", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "sha_legacy_52" });
+    installFetch(f);
+    const { h, outputs } = await setupHost({
+      activePlugin: true,
+      takeover: false,
+    });
+    host = h;
+
+    const legacyItem: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "Karatt",
+      title: "Add renaming to project folders",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T00:00:00Z",
+      fingerprint: "fp_legacy_52",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_legacy_52",
+      threadId: "thr_legacy_52",
+    };
+    outputs.set(
+      "thr_legacy_52",
+      [
+        "Рекомендую **оставить переименование отдельным плагином** и не объединять PR #52 автоматически.",
+        "- PR добавляет встроенное переименование разделов и групп.",
+        "**Нужно ваше решение:** добавлять ли эту функцию в основной плагин?",
+        "REPO_PULSE_VERDICT: needs_owner",
+      ].join("\n"),
+    );
+
+    await h.bb.storage.kv.set("item:" + legacyItem.id, legacyItem);
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+
+    let outputReadCount = 0;
+    reloaded.harness.sdk.stub("threads.output", async ({ threadId }: any) => {
+      outputReadCount += 1;
+      return { output: outputs.get(threadId) ?? "" } as any;
+    });
+
+    const firstList = (await reloaded.harness.behavior.callRpc("list", null)) as any;
+    const backfilled = firstList.items.find((i: Item) => i.id === legacyItem.id);
+    expect(backfilled.status).toBe("awaiting_decision");
+    expect(backfilled.ownerSummary).toBeDefined();
+    expect(backfilled.ownerSummary.recommendation).toBe("reject");
+    expect(backfilled.ownerSummary.whatChangesRu).toContain("переименование");
+    expect(outputReadCount).toBe(1);
+    expect(calls(reloaded, "threads.spawn")).toHaveLength(0);
+    expect(f.postedComments ?? []).toHaveLength(0);
+    expect(f.patchCalls ?? []).toHaveLength(0);
+
+    // Subsequent list() must NOT re-read thread output
+    await reloaded.harness.behavior.callRpc("list", null);
+    expect(outputReadCount).toBe(1);
+  });
+
+  it("rejects stale-card decide when headSha changed before protected merge or scope accept (V1)", async () => {
+    original = globalThis.fetch;
+    const f = fixture({
+      author: "external",
+      headSha: "sha_new_unseen",
+      files: [".github/workflows/ci.yml"],
+    });
+    installFetch(f);
+    const { h } = await setupHost({ activePlugin: true, takeover: false });
+    host = h;
+
+    const parkedItem: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "external",
+      title: "Protected workflow change",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T00:00:00Z",
+      fingerprint: "fp_v1",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_new_unseen",
+      lastReviewedSha: "sha_new_unseen",
+      reviewVerdict: "approve_auto",
+      prChecksState: "passing",
+      prFiles: [".github/workflows/ci.yml"],
+      riskReasons: ["protectedPath:.github/workflows/ci.yml"],
+      reviewFindings: [],
+    };
+    await h.bb.storage.kv.set("item:" + parkedItem.id, parkedItem);
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+
+    await expect(
+      reloaded.harness.behavior.callRpc("decide", {
+        id: parkedItem.id,
+        decision: "implement",
+        note: "",
+        headSha: "sha_seen_earlier",
+      }),
+    ).rejects.toThrow("headShaMismatch");
+    expect(f.mergeCalls ?? []).toHaveLength(0);
+    expect((await pr(reloaded)).status).toBe("awaiting_decision");
+  });
+
+  it("keeps safe independent PR review pipeline on Accept even when automatic work is toggled off (V2)", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "sha_v2_off" });
+    installFetch(f);
+    const { h } = await setupHost({ activePlugin: true, takeover: false });
+    host = h;
+
+    const cfg = (await h.harness.behavior.callRpc("config", null)) as any;
+    await h.harness.behavior.callRpc("save_config", {
+      ...cfg,
+      prAutomation: { ...cfg.prAutomation, enabled: false },
+    });
+
+    const parkedItem: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "Karatt",
+      title: "Name new chats",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T00:00:00Z",
+      fingerprint: "fp_v2_off",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_v2_off",
+      lastReviewedSha: "sha_v2_off",
+      reviewVerdict: "needs_owner",
+      reviewRounds: 1,
+      prChecksState: "passing",
+      threadId: "thr_reviewer_v2",
+    };
+    await h.bb.storage.kv.set("item:" + parkedItem.id, parkedItem);
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+
+    const res = (await reloaded.harness.behavior.callRpc("decide", {
+      id: parkedItem.id,
+      decision: "implement",
+      note: "",
+      headSha: "sha_v2_off",
+    })) as any;
+
+    expect(res.action).toBe("review_started");
+    const saved = await pr(reloaded);
+    expect(saved.ownerScopeApproved).toBe(true);
+    expect(saved.status).toBe("analysis");
+    const sent = calls(reloaded, "threads.send");
+    const spawned = calls(reloaded, "threads.spawn");
+    const promptText =
+      sent[0]?.input?.[0]?.text ?? spawned[0]?.prompt ?? "";
+    expect(promptText).not.toContain("OWNER DECISION — STAGE 2");
+    expect(promptText).toContain("REPO PULSE — PR REVIEW STAGE");
+  });
+
+  it("routes chat message.dispatch owner decisions through the shared safe PR accept/reject flow (V3)", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "sha_v3_chat" });
+    installFetch(f);
+    const { h } = await setupHost({ activePlugin: true, takeover: false });
+    host = h;
+
+    // 1. Scope accept via chat ("внедряй") -> runs independent review and rejects raw pass-through
+    const scopeItem: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "Karatt",
+      title: "Chat accept PR",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T00:00:00Z",
+      fingerprint: "fp_v3_accept",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_v3_chat",
+      lastReviewedSha: "sha_v3_chat",
+      reviewVerdict: "needs_owner",
+      reviewRounds: 1,
+      prChecksState: "passing",
+      threadId: "thr_chat_v3",
+    };
+    await h.bb.storage.kv.set("item:" + scopeItem.id, scopeItem);
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+
+    const acceptHookRes = await reloaded.harness.registrations.hooks[
+      "message.dispatch"
+    ]!({
+      thread: { id: "thr_chat_v3" },
+      initiator: "user",
+      senderThreadId: null,
+      input: { text: "внедряй" },
+    } as any);
+    expect(acceptHookRes.action).toBe("reject");
+    const afterAccept = await pr(reloaded);
+    expect(afterAccept.ownerScopeApproved).toBe(true);
+    expect(afterAccept.reviewVerdict).toBeUndefined();
+    expect(afterAccept.reviewRounds).toBe(0);
+    expect(afterAccept.status).toBe("analysis");
+
+    // 2. Reject via chat ("не надо") -> posts prepared English comment & PATCH closes PR
+    const rejectItem: Item = {
+      ...scopeItem,
+      status: "awaiting_decision",
+      closed: false,
+      ownerScopeApproved: undefined,
+      ownerSummary: {
+        forSha: "sha_v3_chat",
+        whatChangesRu: "Добавляет переименование.",
+        whyAskRu: "Стоит ли добавлять?",
+        recommendation: "reject",
+        recommendationReasonRu: "Уже есть отдельный плагин.",
+        rejectReasonRu: "Уже есть отдельный плагин.",
+        rejectReplyEn:
+          "Thanks @Karatt, this is already covered by a separate plugin so we are closing this PR.",
+      },
+    };
+    await reloaded.bb.storage.kv.set("item:" + rejectItem.id, rejectItem);
+    const reloaded2 = await reloaded.harness.lifecycle.reload(plugin);
+    host = reloaded2;
+
+    const rejectHookRes = await reloaded2.harness.registrations.hooks[
+      "message.dispatch"
+    ]!({
+      thread: { id: "thr_chat_v3" },
+      initiator: "user",
+      senderThreadId: null,
+      input: { text: "не надо" },
+    } as any);
+    expect(rejectHookRes.action).toBe("reject");
+    expect(f.postedComments).toHaveLength(1);
+    expect(f.patchCalls).toHaveLength(1);
+    const afterReject = await pr(reloaded2);
+    expect(afterReject.status).toBe("rejected");
+    expect(afterReject.closed).toBe(true);
   });
 });

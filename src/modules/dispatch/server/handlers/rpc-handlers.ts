@@ -53,8 +53,10 @@ export function registerDispatchHandlers({
     batch: () => queue.run(() => dispatchService.batchUnlocked()),
     track: ({ repo, number }) =>
       queue.run(() => dispatchService.track(repo, number)),
-    decide: ({ id, decision, note }) =>
-      queue.run(() => dispatchService.decideUnlocked(id, decision, note)),
+    decide: ({ id, decision, note, headSha }) =>
+      queue.run(() =>
+        dispatchService.decideUnlocked(id, decision, note, headSha),
+      ),
     mark: ({ id, status }) =>
       queue.run(() => dispatchService.mark(id, status)),
     approve_protected_merge: ({ id, headSha }) =>
@@ -71,9 +73,22 @@ export function registerDispatchHandlers({
       return { action: "proceed" };
     const decision = ownerDecision(context.input.text);
     if (!decision) return { action: "proceed" };
-    await queue.run(() =>
-      dispatchService.applyOwnerDecision(context.thread.id, decision),
+    const handled = await queue.run(() =>
+      dispatchService.applyOwnerDecision(
+        context.thread.id,
+        decision,
+        context.input.text,
+      ),
     );
+    if (handled) {
+      return {
+        action: "reject",
+        message:
+          decision === "implement"
+            ? "Repo Pulse приняло решение и передало предложение в безопасный цикл проверки."
+            : "Repo Pulse отклонило предложение, отправило ответ автору и закрыло его.",
+      };
+    }
     return { action: "proceed" };
   });
 
@@ -123,6 +138,8 @@ export function registerDispatchHandlers({
         await queue.run(async () => {
           const config = getConfig();
           if (signal.aborted || !config.projectId) return;
+          await dispatchService.backfillLegacyOwnerSummaries();
+          if (signal.aborted) return;
           if (
             config.schedule.mode !== "off" &&
             startupDue(getMeta().lastCheck, Date.now())

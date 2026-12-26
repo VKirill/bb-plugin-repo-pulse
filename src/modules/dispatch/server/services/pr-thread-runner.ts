@@ -18,6 +18,7 @@ import {
   completion,
   evaluateReviewGate,
   hasAifGateResultBlock,
+  parseOwnerSummary,
   parseReviewVerdict,
   prCompletion,
   prFailureFeedbackPrompt,
@@ -785,6 +786,8 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
               ? { maintainerFixesSince: item.lastTakeoverSha }
               : {}),
             finalizing: Boolean(item.takeoverPending) && (item.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds,
+            ownerScopeApproved: item.ownerScopeApproved,
+            ownerScopeApprovedSummary: item.ownerScopeApprovedSummary,
           }),
       });
       return;
@@ -1059,6 +1062,8 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
               ),
               maintainerFixesSince: updated.lastTakeoverSha,
               finalizing: (updated.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds,
+              ownerScopeApproved: updated.ownerScopeApproved,
+              ownerScopeApprovedSummary: updated.ownerScopeApprovedSummary,
             }),
         });
       }
@@ -1150,6 +1155,10 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
 
       if (prRun.phase === "review") {
         const parsedVerdict = parseReviewVerdict(assistantText);
+        const parsedOwnerSummary = parseOwnerSummary(
+          assistantText,
+          prRun.headSha,
+        );
         if (!parsedVerdict && hasGateBlock)
           deps.logger?.warn?.(
             `[dispatch] PR review had aif-gate-result without REPO_PULSE_VERDICT: ${item.repo} #${item.number} sha=${shortSha(prRun.headSha)}`,
@@ -1261,6 +1270,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             : (item.reviewRounds ?? 0);
         const baseFields: Partial<Item> = {
           ...findingFields,
+          ...(parsedOwnerSummary ? { ownerSummary: parsedOwnerSummary } : {}),
           lastReviewedSha: prRun.headSha,
           ...(verdict && verdict !== "approve_auto"
             ? { reviewRounds: nextReviewRounds }
@@ -1368,7 +1378,22 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             deps.logger?.warn?.(
               `[dispatch] PR auto-merge skipped: ${item.repo} #${item.number} reasons=${effectiveReasons.join(",") || "unparsedVerdict"}`,
             );
-          await put({ ...item, ...baseFields, status: "awaiting_decision", ...(item.takeoverPending ? { takeoverPending: false } : {}) });
+          const {
+            ownerScopeApproved: _ownerScopeApproved,
+            ownerScopeApprovedSummary: _ownerScopeApprovedSummary,
+            ownerScopeApprovedSha: _ownerScopeApprovedSha,
+            ...itemWithoutScopeApproval
+          } = item;
+          const parkedBase =
+            verdict === "needs_owner" && item.ownerScopeApproved
+              ? itemWithoutScopeApproval
+              : item;
+          await put({
+            ...parkedBase,
+            ...baseFields,
+            status: "awaiting_decision",
+            ...(item.takeoverPending ? { takeoverPending: false } : {}),
+          });
         }
         publish();
         return;

@@ -28,6 +28,7 @@ export const snapshotSchema = z.object({
   nextCheck: z.string().nullable(),
   timeZone: z.string(),
   modelBudget: modelBudgetSchema.optional(),
+  pluginNames: z.record(z.string(), z.string()).optional(),
 });
 export const rpcContract = defineRpcContract({
   list: { input: z.null(), output: snapshotSchema },
@@ -79,8 +80,15 @@ export const rpcContract = defineRpcContract({
       id: z.string(),
       decision: z.enum(["implement", "reject"]),
       note: z.string().max(10000).default(""),
+      headSha: z.string().min(1).optional(),
     }),
-    output: z.object({ threadId: z.string() }),
+    output: z.object({
+      threadId: z.string().nullable(),
+      status: itemSchema.shape.status.optional(),
+      action: z
+        .enum(["review_started", "merge_started", "rejected", "thread_continued"])
+        .optional(),
+    }),
   },
   mark: {
     input: z.object({

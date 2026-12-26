@@ -916,7 +916,7 @@ describe("PR automation lifecycle", () => {
     }
   });
 
-  it("allows owner implement decision on a PR waiting after request_changes and keeps waiting across review updated_at bumps", async () => {
+  it("rejects owner decide on a PR waiting after request_changes and keeps waiting across review updated_at bumps", async () => {
     const original = globalThis.fetch;
     let h: FakePluginHost | undefined;
     try {
@@ -951,16 +951,15 @@ describe("PR automation lifecycle", () => {
       await h.harness.behavior.callRpc("refresh", null);
       expect((await item(h)).status).toBe("waiting");
 
-      await h.harness.behavior.callRpc("decide", {
-        id: "owner/repo:pr:101",
-        decision: "implement",
-        note: "Доработай сам и выпусти релиз",
-      });
-      expect(sendInputs(h)).toHaveLength(1);
-      const prompt = JSON.stringify(sendInputs(h)[0]);
-      expect(prompt).toContain("OWNER DECISION — STAGE 2: IMPLEMENT");
-      expect(prompt).toContain("bb plugin update");
-      expect((await item(h)).status).toBe("implementing");
+      await expect(
+        h.harness.behavior.callRpc("decide", {
+          id: "owner/repo:pr:101",
+          decision: "implement",
+          note: "Доработай сам и выпусти релиз",
+        }),
+      ).rejects.toThrow("decisionRequired");
+      expect(sendInputs(h)).toHaveLength(0);
+      expect((await item(h)).status).toBe("waiting");
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();

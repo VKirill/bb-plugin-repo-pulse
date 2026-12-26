@@ -107,7 +107,7 @@ export class Github {
     path: string,
     etag?: string,
     log = false,
-    write?: { method: "POST" | "PUT"; body: unknown },
+    write?: { method: "POST" | "PUT" | "PATCH"; body: unknown },
   ): Promise<Response> {
     if (!path.startsWith("/") || path.startsWith("//"))
       throw Error("Invalid GitHub endpoint");
@@ -226,6 +226,23 @@ export class Github {
       ...(typeof data.html_url === "string" ? { html_url: data.html_url } : {}),
       ...(typeof data.created_at === "string" ? { created_at: data.created_at } : {}),
     };
+  }
+  async closeIssueOrPull(
+    repo: string,
+    number: number,
+  ): Promise<{ state: "closed" }> {
+    if (!REPO_RE.test(repo) || !Number.isSafeInteger(number) || number <= 0)
+      throw Error("Invalid GitHub endpoint");
+    const response = await this.request(
+      `/repos/${repo}/issues/${number}`,
+      undefined,
+      false,
+      { method: "PATCH", body: { state: "closed" } },
+    );
+    if (!response.ok) throw new GithubHttpError(response.status);
+    const data = await response.json();
+    if (data?.state !== "closed") throw Error("Unexpected GitHub response");
+    return { state: "closed" };
   }
   async createPullReview(
     repo: string,

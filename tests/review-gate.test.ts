@@ -9,8 +9,12 @@ import { mergeItem, type Item } from "../src/modules/activity/index";
 import type { Section } from "../src/modules/placement/index";
 import {
   createReviewFindingId,
+  describeProtectedPathsRisk,
   evaluateReviewGate,
+  parseLegacyOwnerSummary,
+  parseOwnerSummary,
   parseStructuredReviewOutput,
+  parseTranslatedRejectReply,
   prReviewPrompt,
 } from "../src/modules/review/index";
 import { configSchema } from "../src/modules/settings/index";
@@ -397,6 +401,214 @@ describe("AI Factory structured review contract & closure-first gate", () => {
     expect(reviewPrompt).toContain("## Previous Findings");
     expect(reviewPrompt).toContain("[abc123def456] [code] Missing guard");
     expect(reviewPrompt).toContain("closure_first");
+  });
+});
+
+describe("owner summary, legacy backfill, reject translation, and protected-path risk", () => {
+  const FORBIDDEN_RU_RE = /\bPR\b|\bCI\b|\bcheckout\b|ревью|блокер|коммит/iu;
+
+  it("parses valid fenced owner-summary JSON, redacts secrets/paths/threads, sanitizes Russian jargon, and drops Cyrillic rejectReplyEn", () => {
+    const text = [
+      "Анализ завершён.",
+      "```owner-summary",
+      JSON.stringify({
+        whatChangesRu:
+          "PR #52 добавляет переименование групп в /Users/alice/repo (thr_abc123) с проверкой CI и без коммитов.",
+        whatChangesEn: "Adds group renaming in the sidebar.",
+        whyAskRu: "На ревью возник вопрос про блокер и checkout.",
+        whyAskEn: "Needs product scope decision.",
+        recommendation: "reject",
+        recommendationReasonRu:
+          "Лучше оставить отдельным плагином (токен ghp_secret123456).",
+        recommendationReasonEn: "Better kept as a separate plugin.",
+        rejectReasonRu: "Этот PR лучше вынести отдельным плагином.",
+        rejectReplyEn:
+          "Thanks @Karatt! We prefer to keep this feature as a separate plugin.",
+      }),
+      "```",
+      "REPO_PULSE_VERDICT: needs_owner",
+    ].join("\n");
+
+    const parsed = parseOwnerSummary(text, "sha_52");
+    expect(parsed).toBeDefined();
+    expect(parsed?.forSha).toBe("sha_52");
+    expect(parsed?.recommendation).toBe("reject");
+    expect(parsed?.whatChangesRu).not.toContain("/Users/alice/repo");
+    expect(parsed?.whatChangesRu).not.toContain("thr_abc123");
+    expect(parsed?.whatChangesRu).toContain("[redacted-path]");
+    expect(parsed?.whatChangesRu).toContain("[redacted]");
+    expect(parsed?.recommendationReasonRu).not.toContain("ghp_secret123456");
+    expect(parsed?.whatChangesRu).not.toMatch(FORBIDDEN_RU_RE);
+    expect(parsed?.whyAskRu).not.toMatch(FORBIDDEN_RU_RE);
+    expect(parsed?.recommendationReasonRu).not.toMatch(FORBIDDEN_RU_RE);
+    expect(parsed?.rejectReasonRu).not.toMatch(FORBIDDEN_RU_RE);
+    expect(parsed?.rejectReplyEn).toBe(
+      "Thanks @Karatt! We prefer to keep this feature as a separate plugin.",
+    );
+
+    // Drops Cyrillic rejectReplyEn
+    const withCyrillicReply = [
+      "```owner-summary",
+      JSON.stringify({
+        whatChangesRu: "Добавляет кнопку.",
+        whyAskRu: "Нужно ваше решение.",
+        recommendation: "reject",
+        recommendationReasonRu: "Не подходит плагину.",
+        rejectReplyEn: "Спасибо, но мы отклоняем это предложение.",
+      }),
+      "```",
+    ].join("\n");
+    const parsedCyr = parseOwnerSummary(withCyrillicReply, "sha_cyr");
+    expect(parsedCyr).toBeDefined();
+    expect(parsedCyr?.rejectReplyEn).toBeUndefined();
+
+    // Malformed / missing -> undefined
+    expect(parseOwnerSummary("no fenced block here", "sha_1")).toBeUndefined();
+    expect(
+      parseOwnerSummary("```owner-summary\n{not json\n```", "sha_1"),
+    ).toBeUndefined();
+    expect(
+      parseOwnerSummary(
+        '```owner-summary\n{"recommendation":"maybe"}\n```',
+        "sha_1",
+      ),
+    ).toBeUndefined();
+    expect(parseOwnerSummary(undefined, "sha_1")).toBeUndefined();
+  });
+
+  it("extracts clean Russian summary from legacy PR #52 thread output with zero forbidden jargon", () => {
+    const legacyPr52Output = [
+      "Рекомендую **оставить переименование отдельным плагином** и не объединять PR #52 автоматически.",
+      "",
+      "- PR добавляет встроенное переименование разделов и групп прямо в плагин «Проекты и разделы».",
+      "- Для этого уже существует отдельный плагин, поэтому дублирование усложнит поддержку и ревью будущих коммитов.",
+      "- Проверку кода остановил до вашего решения. Комментариев на GitHub не оставлял.",
+      "",
+      "**Нужно ваше решение:** добавлять ли встроенное переименование в «Проекты и разделы» или оставить его отдельным плагином?",
+      "",
+      "REPO_PULSE_VERDICT: needs_owner",
+    ].join("\n");
+
+    const parsed = parseLegacyOwnerSummary(legacyPr52Output, "sha_52_legacy");
+    expect(parsed).toBeDefined();
+    expect(parsed?.forSha).toBe("sha_52_legacy");
+    expect(parsed?.recommendation).toBe("reject");
+    expect(parsed?.rejectReplyEn).toBeUndefined();
+    expect(parsed?.whatChangesRu).toContain("переименование");
+    expect(parsed?.whyAskRu).toContain("переименование");
+    expect(parsed?.recommendationReasonRu).toContain("отдельным плагином");
+    expect(parsed?.rejectReasonRu).toBeTruthy();
+
+    for (const field of [
+      parsed?.whatChangesRu,
+      parsed?.whyAskRu,
+      parsed?.recommendationReasonRu,
+      parsed?.rejectReasonRu,
+    ]) {
+      expect(field ?? "").not.toMatch(FORBIDDEN_RU_RE);
+    }
+
+    // Non-matching or empty output -> undefined
+    expect(parseLegacyOwnerSummary("Just a random log line", "sha_x")).toBeUndefined();
+    expect(parseLegacyOwnerSummary("", "sha_x")).toBeUndefined();
+    expect(parseLegacyOwnerSummary(null, "sha_x")).toBeUndefined();
+  });
+
+  it("validates translated English reject replies fail-closed and redacts sensitive tokens", () => {
+    const valid = [
+      "Here is the translation:",
+      "```reject-reply-en",
+      "Thank you @Karatt! We prefer to keep renaming in a separate plugin, so we are closing this proposal.",
+      "```",
+    ].join("\n");
+    expect(parseTranslatedRejectReply(valid)).toBe(
+      "Thank you @Karatt! We prefer to keep renaming in a separate plugin, so we are closing this proposal.",
+    );
+
+    // Redacts internal paths and thread IDs
+    const withLeaks = [
+      "```reject-reply-en",
+      "Thanks! See /Users/vechkasov/secret and thr_xyz999 for details.",
+      "```",
+    ].join("\n");
+    const redacted = parseTranslatedRejectReply(withLeaks);
+    expect(redacted).toContain("[redacted-path]");
+    expect(redacted).toContain("[redacted]");
+    expect(redacted).not.toContain("/Users/vechkasov");
+    expect(redacted).not.toContain("thr_xyz999");
+
+    // Rejects Cyrillic, provider errors, NOT_FOUND 404, and < 10 chars
+    expect(
+      parseTranslatedRejectReply(
+        "```reject-reply-en\nСпасибо, но отклоняем.\n```",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseTranslatedRejectReply("⚠ Provider overloaded, retry later"),
+    ).toBeUndefined();
+    expect(
+      parseTranslatedRejectReply("NOT_FOUND (code 404): model missing"),
+    ).toBeUndefined();
+    expect(
+      parseTranslatedRejectReply("```reject-reply-en\nToo short\n```"),
+    ).toBeUndefined();
+    expect(parseTranslatedRejectReply("")).toBeUndefined();
+    expect(parseTranslatedRejectReply(undefined)).toBeUndefined();
+  });
+
+  it("describes protected paths risk in plain RU (zero forbidden words) and EN", () => {
+    const ruDesc = describeProtectedPathsRisk(
+      [".github/workflows/ci.yml", "package.json", ".env.production"],
+      "ru",
+    );
+    expect(ruDesc).toContain("автоматические проверки");
+    expect(ruDesc).toContain("список библиотек");
+    expect(ruDesc).toContain("ключи доступа");
+    expect(ruDesc).not.toMatch(FORBIDDEN_RU_RE);
+
+    const enDesc = describeProtectedPathsRisk(
+      [".github/workflows/ci.yml", "package.json", ".env"],
+      "en",
+    );
+    expect(enDesc).toContain("automated checks and plugin publishing");
+    expect(enDesc).toContain("plugin dependencies and startup commands");
+    expect(enDesc).toContain("access keys and environment settings");
+  });
+
+  it("extracts exact verbatim live PR #52 thread output cleanly with zero forbidden jargon", () => {
+    const exactPr52Output = [
+      "Рекомендую **оставить переименование отдельным плагином** и не объединять [PR #52](https://github.com/VKirill/bb-plugin-project-folders/pull/52) автоматически.",
+      "",
+      "- [Retitle](https://github.com/chug2k/bb-plugin-retitle) **уже называет чаты по переписке** после первого ответа.",
+      "- BB **уже позволяет обновлять название** через меню чата.",
+      "- Предложение добавляет **отмену переименования и выбор модели**, но не связано с организацией папок.",
+      "",
+      "**Нужно ваше решение:** стоит ли встраивать эту функцию в Projects & Sections?",
+      "",
+      "Проверку кода остановил на этапе оценки необходимости. Комментариев на GitHub не оставлял.",
+      "",
+      "REPO_PULSE_VERDICT: needs_owner",
+    ].join("\n");
+
+    const parsed = parseLegacyOwnerSummary(
+      exactPr52Output,
+      "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
+    );
+    expect(parsed).toBeDefined();
+    expect(parsed?.recommendation).toBe("reject");
+    expect(parsed?.whatChangesRu).toContain("отмену переименования");
+    expect(parsed?.whyAskRu).toContain("Projects & Sections");
+    expect(parsed?.recommendationReasonRu).toContain("Retitle");
+    expect(parsed?.rejectReasonRu).toContain("Retitle");
+    expect(parsed?.rejectReplyEn).toBeUndefined();
+    for (const field of [
+      parsed?.whatChangesRu,
+      parsed?.whyAskRu,
+      parsed?.recommendationReasonRu,
+      parsed?.rejectReasonRu,
+    ]) {
+      expect(field ?? "").not.toMatch(FORBIDDEN_RU_RE);
+    }
   });
 });
 

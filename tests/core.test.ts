@@ -1044,4 +1044,87 @@ describe("legacy KV backward compatibility", () => {
       expect(v, `key ${k} must not be explicit undefined`).not.toBeUndefined();
     }
   });
+
+  it("preserves ownerSummary on same headSha, clears on new headSha, and preserves scope approval, releasedVersion, and ownerActedAt", () => {
+    const summary = {
+      forSha: "sha_v1",
+      whatChangesRu: "Добавляет переименование групп в списке проектов.",
+      whyAskRu: "Нужно решить, стоит ли добавлять эту функцию в плагин.",
+      recommendation: "reject" as const,
+      recommendationReasonRu: "Лучше оставить это отдельным плагином.",
+      rejectReasonRu: "Лучше оставить переименование отдельным плагином.",
+      rejectReplyEn: "Thanks! We prefer to keep renaming as a separate plugin.",
+    };
+    const previous: Item = {
+      id: "VKirill/bb-plugin-project-folders:pr:52",
+      repo: "VKirill/bb-plugin-project-folders",
+      kind: "pr",
+      number: 52,
+      author: "Karatt",
+      title: "feat: rename groups",
+      url: "https://github.com/VKirill/bb-plugin-project-folders/pull/52",
+      updated: "2026-12-26T08:00:00Z",
+      fingerprint: "fp1",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_v1",
+      ownerSummary: summary,
+      ownerScopeApproved: true,
+      ownerScopeApprovedSummary: "Переименование групп",
+      ownerScopeApprovedSha: "sha_v1",
+      releasedVersion: "0.27.0",
+      ownerActedAt: "2026-12-26T09:00:00Z",
+    };
+
+    // Same headSha preserves ownerSummary
+    const sameHead = mergeItem(previous, {
+      ...previous,
+      ownerSummary: undefined,
+      ownerScopeApproved: undefined,
+      ownerScopeApprovedSummary: undefined,
+      ownerScopeApprovedSha: undefined,
+      releasedVersion: undefined,
+      ownerActedAt: undefined,
+      status: "new",
+    });
+    expect(sameHead.ownerSummary).toEqual(summary);
+    expect(sameHead.ownerScopeApproved).toBe(true);
+    expect(sameHead.ownerScopeApprovedSummary).toBe("Переименование групп");
+    expect(sameHead.ownerScopeApprovedSha).toBe("sha_v1");
+    expect(sameHead.releasedVersion).toBe("0.27.0");
+    expect(sameHead.ownerActedAt).toBe("2026-12-26T09:00:00Z");
+
+    // New headSha clears stale ownerSummary, preserves ownerScopeApproved*
+    const nextHead = mergeItem(previous, {
+      ...previous,
+      headSha: "sha_v2",
+      fingerprint: "fp2",
+      ownerSummary: undefined,
+      ownerScopeApproved: undefined,
+      ownerScopeApprovedSummary: undefined,
+      ownerScopeApprovedSha: undefined,
+      releasedVersion: undefined,
+      ownerActedAt: undefined,
+      status: "new",
+    });
+    expect("ownerSummary" in nextHead).toBe(false);
+    expect(nextHead.ownerScopeApproved).toBe(true);
+    expect(nextHead.ownerScopeApprovedSummary).toBe("Переименование групп");
+    expect(nextHead.ownerScopeApprovedSha).toBe("sha_v1");
+    expect(nextHead.releasedVersion).toBe("0.27.0");
+    expect(nextHead.ownerActedAt).toBe("2026-12-26T09:00:00Z");
+
+    // Closed incoming item still preserves releasedVersion and ownerActedAt
+    const closedMerged = mergeItem(previous, {
+      ...previous,
+      closed: true,
+      status: "done",
+      releasedVersion: undefined,
+      ownerActedAt: undefined,
+      ownerSummary: undefined,
+    });
+    expect(closedMerged.closed).toBe(true);
+    expect(closedMerged.releasedVersion).toBe("0.27.0");
+    expect(closedMerged.ownerActedAt).toBe("2026-12-26T09:00:00Z");
+  });
 });

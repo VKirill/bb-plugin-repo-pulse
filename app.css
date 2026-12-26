@@ -214,6 +214,51 @@
   .rp-text-success { color: var(--rp-success-text); }
   .rp-text-warning { color: var(--rp-warning-text); }
   .rp-text-danger { color: var(--rp-danger-text); }
+
+  /* Owner decision card & calm advice highlight. */
+  .rp-decision-card {
+    min-width: 0;
+  }
+
+  .rp-advice-box {
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--rp-hairline);
+    border-radius: 10px;
+    background-color: var(--rp-well);
+  }
+
+  .rp-card-details {
+    min-width: 0;
+    margin-left: auto;
+  }
+
+  .rp-card-details[open] {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+
+  .rp-details-summary {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 8px;
+    border-radius: 6px;
+    color: var(--muted-foreground);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+  }
+
+  .rp-details-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .rp-details-summary:hover {
+    color: var(--foreground);
+    text-decoration: underline;
+  }
 }
 
 .rp-settings { display:grid; gap:12px; } .rp-settings textarea { min-height:96px; } .rp-actions { display:flex; gap:6px; flex-wrap:wrap; } .rp-title { overflow-wrap:anywhere; }
@@ -224,4 +269,7 @@
   .rp-items tr { display: flex; flex-direction: column; width: 100%; }
   .rp-items td { width: 100%; min-width: 0; max-width: none; }
   .rp-pill { white-space: normal; overflow-wrap: anywhere; }
+  .rp-decision-actions { flex-direction: column; align-items: stretch; }
+  .rp-decision-actions > button { width: 100%; }
+  .rp-card-details { margin-left: 0; width: 100%; }
 }

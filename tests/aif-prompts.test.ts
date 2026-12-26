@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_CONTRACT,
@@ -397,6 +399,89 @@ describe("AI Factory prompt builders", () => {
     expect(prompt).toContain("UNTRUSTED GITHUB DATA");
     expect(prompt).toContain("--- BEGIN UNTRUSTED GITHUB DATA ---");
     expect(prompt).toContain("--- END UNTRUSTED GITHUB DATA ---");
+    expect(prompt).toContain("/aif-fix");
+    expect(prompt).toContain("reproducing the defect first");
+    expect(prompt).toContain(`${checkout}/.claude/skills/aif-fix/SKILL.md`);
+
+    const finalizingPrompt = prMaintainerTakeoverPrompt({
+      config: defaultConfig,
+      item: makeItem(),
+      checkout,
+      headSha: "0123456789abcdef",
+      reason: "blockingFindings",
+      runTestBench: true,
+      protectedPaths: [],
+      round: 2,
+      maxRounds: 2,
+      finalizing: true,
+      openFindings: [
+        {
+          id: "finding_123",
+          source: "code",
+          text: "Fix null check",
+          status: "open",
+          introducedSha: "0123456789abcdef",
+        },
+      ],
+    });
+    expect(finalizingPrompt).toContain("FINALIZING ROUND");
+    expect(finalizingPrompt).toContain("/aif-fix");
+    expect(finalizingPrompt).toContain("reproducing the defect first");
+    expect(finalizingPrompt).toContain(
+      `${checkout}/.claude/skills/aif-fix/SKILL.md`,
+    );
+  });
+
+  it("prReviewPrompt includes scope-bound owner approval instructions and owner-summary block reminder", () => {
+    const prompt = prReviewPrompt({
+      config: defaultConfig,
+      item: makeItem(),
+      checkout,
+      headSha: "0123456789abcdef",
+      changedFiles: ["src/example.ts"],
+      changedLines: 12,
+      riskLaneHint: "green_lane",
+      riskReasons: [],
+      ownerScopeApproved: true,
+      ownerScopeApprovedSummary: "Добавляет переименование групп в списке",
+    });
+
+    expect(prompt).toContain("Owner approved plugin fit");
+    expect(prompt).toContain("Добавляет переименование групп в списке");
+    expect(prompt).toContain("skip repeating the plugin-fit question");
+    expect(prompt).toContain("noticeably changed the feature's essence");
+    expect(prompt).toContain("```owner-summary");
+
+    // Re-review with ownerScopeApproved also reminds about scope drift
+    const rereviewPrompt = prReviewPrompt({
+      config: defaultConfig,
+      item: makeItem(),
+      checkout,
+      headSha: "fedcba9876543210",
+      previousReviewedSha: "0123456789abcdef",
+      round: 2,
+      maxRounds: 3,
+      changedFiles: ["src/example.ts"],
+      changedLines: 20,
+      riskReasons: [],
+      ownerScopeApproved: true,
+      ownerScopeApprovedSummary: "Добавляет переименование групп в списке",
+    });
+    expect(rereviewPrompt).toContain(
+      "If the author noticeably changed the feature essence/scope beyond approved fit, return needs_owner with a fresh owner-summary.",
+    );
+    expect(rereviewPrompt).toContain("```owner-summary");
+  });
+
+  it("skills/repo-pulse/SKILL.md instructs fixer and finalizing rounds to use /aif-fix with regression test first", () => {
+    const skillText = readFileSync(
+      resolve(process.cwd(), "skills/repo-pulse/SKILL.md"),
+      "utf8",
+    );
+    expect(skillText).toContain("/aif-fix");
+    expect(skillText).toContain("regression test reproducing the defect first");
+    expect(skillText).toContain("${checkout}/.claude/skills/aif-fix/SKILL.md");
+    expect(skillText).toContain("```owner-summary");
   });
 
   it("issueAutopilotPrompt is concise, references repo-pulse skill, omits config.prompt, and preserves all security/scope guards", () => {

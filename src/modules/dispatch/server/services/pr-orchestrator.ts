@@ -525,9 +525,17 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
 
   async function runPrAutomation(options?: {
     onlyItemIds?: ReadonlySet<string>;
+    force?: boolean;
   }) {
-    const config = deps.getConfig();
-    if (!config.prAutomation.enabled) return;
+    const rawConfig = deps.getConfig();
+    if (!rawConfig.prAutomation.enabled && !options?.force) return;
+    const config =
+      options?.force && !rawConfig.prAutomation.enabled
+        ? {
+            ...rawConfig,
+            prAutomation: { ...rawConfig.prAutomation, enabled: true },
+          }
+        : rawConfig;
     let rows: Section[];
     try {
       rows = await deps.projectFolders.list();
@@ -782,6 +790,8 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
                     ),
                     maintainerFixesSince: item.lastTakeoverSha,
                     finalizing: (item.takeoverRounds ?? 0) > config.prAutomation.maxTakeoverRounds,
+                    ownerScopeApproved: item.ownerScopeApproved,
+                    ownerScopeApprovedSummary: item.ownerScopeApprovedSummary,
                   }),
               });
               activeReviewCount++;
@@ -904,6 +914,8 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
               openFindings: (item.reviewFindings ?? []).filter(
                 (finding) => finding.status === "open",
               ),
+              ownerScopeApproved: item.ownerScopeApproved,
+              ownerScopeApprovedSummary: item.ownerScopeApprovedSummary,
             });
             await prThreadRunner.dispatchPrPhase({
               item,

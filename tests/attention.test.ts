@@ -4,10 +4,13 @@ import plugin from "../server";
 import { configSchema } from "../src/modules/settings/index";
 import {
   actionable,
+  isAutomatedInProgress,
   isBot,
   marketplaceRepo,
   installedRepo,
   githubItem,
+  needsAttention,
+  needsOwnerDecision,
 } from "../src/modules/activity/index";
 import {
   DEFAULT_CONTRACT,
@@ -36,6 +39,91 @@ it("separates dependency bots, calm marketplace waiting and muted/disabled items
   expect(
     actionable({ ...item, kind: "ci", author: "github-actions", bot: false }),
   ).toBe(true);
+});
+
+it("distinguishes needsOwnerDecision and isAutomatedInProgress from generic actionable items", () => {
+  const base = githubItem("owner/repo", "pr", {
+    id: 10,
+    number: 10,
+    user: { login: "contributor" },
+    html_url: "https://github.com/owner/repo/pull/10",
+  });
+
+  // needsOwnerDecision: ONLY open, non-ignored, non-bot, non-ci, non-maintainerLabel items in awaiting_decision
+  expect(needsOwnerDecision({ ...base, status: "awaiting_decision" })).toBe(
+    true,
+  );
+  expect(needsOwnerDecision({ ...base, status: "new" })).toBe(false);
+  expect(needsOwnerDecision({ ...base, status: "waiting" })).toBe(false);
+  expect(needsOwnerDecision({ ...base, status: "analysis" })).toBe(false);
+  expect(needsOwnerDecision({ ...base, status: "implementing" })).toBe(false);
+  expect(
+    needsOwnerDecision({ ...base, kind: "ci", status: "awaiting_decision" }),
+  ).toBe(false);
+  expect(
+    needsOwnerDecision({ ...base, closed: true, status: "awaiting_decision" }),
+  ).toBe(false);
+  expect(
+    needsOwnerDecision({ ...base, ignored: true, status: "awaiting_decision" }),
+  ).toBe(false);
+  expect(
+    needsOwnerDecision({
+      ...base,
+      author: "dependabot[bot]",
+      bot: true,
+      status: "awaiting_decision",
+    }),
+  ).toBe(false);
+  expect(
+    needsOwnerDecision({
+      ...base,
+      reason: "maintainerLabel",
+      status: "awaiting_decision",
+    }),
+  ).toBe(false);
+
+  // needsAttention still covers new/waiting/awaiting_decision
+  expect(needsAttention({ ...base, status: "new" })).toBe(true);
+  expect(needsAttention({ ...base, status: "waiting" })).toBe(true);
+  expect(needsAttention({ ...base, status: "awaiting_decision" })).toBe(true);
+
+  // isAutomatedInProgress: open, non-ignored, non-bot, non-ci, non-maintainerLabel in new/running/analysis/implementing/waiting
+  for (const status of [
+    "new",
+    "running",
+    "analysis",
+    "implementing",
+    "waiting",
+  ] as const) {
+    expect(isAutomatedInProgress({ ...base, status }), status).toBe(true);
+  }
+  for (const status of [
+    "awaiting_decision",
+    "done",
+    "rejected",
+    "muted",
+    "marketplace_waiting",
+    "maintainer_waiting",
+  ] as const) {
+    expect(isAutomatedInProgress({ ...base, status }), status).toBe(false);
+  }
+  expect(isAutomatedInProgress({ ...base, kind: "ci", status: "new" })).toBe(
+    false,
+  );
+  expect(isAutomatedInProgress({ ...base, closed: true, status: "waiting" })).toBe(
+    false,
+  );
+  expect(isAutomatedInProgress({ ...base, ignored: true, status: "waiting" })).toBe(
+    false,
+  );
+  expect(
+    isAutomatedInProgress({
+      ...base,
+      author: "dependabot[bot]",
+      bot: true,
+      status: "new",
+    }),
+  ).toBe(false);
 });
 it("maps marketplace entry to source repo and fails closed for unrelated or ambiguous entries", () => {
   expect(
@@ -212,19 +300,23 @@ describe("marketplace collector policy", () => {
       expect(result.count).toBe(0);
       feedback = true;
       result = await h.harness.behavior.callRpc("refresh", null);
-      expect(result.count).toBe(1);
+      expect(result.count).toBe(0);
+      expect(result.items.filter(actionable)).toHaveLength(1);
       expect(result.items.find((i: any) => i.kind === "comment")).toMatchObject(
         { repo: "owner/bb-plugin-test", sourceRepo: "get-bb/marketplace" },
       );
       failed = true;
       result = await h.harness.behavior.callRpc("refresh", null);
-      expect(result.count).toBe(2);
+      expect(result.count).toBe(0);
+      expect(result.items.filter(actionable)).toHaveLength(2);
       failed = false;
       result = await h.harness.behavior.callRpc("refresh", null);
-      expect(result.count).toBe(1);
+      expect(result.count).toBe(0);
+      expect(result.items.filter(actionable)).toHaveLength(1);
       closed = true;
       result = await h.harness.behavior.callRpc("refresh", null);
       expect(result.count).toBe(0);
+      expect(result.items.filter(actionable)).toHaveLength(0);
       expect(result.items.every((i: any) => i.closed)).toBe(true);
     } finally {
       globalThis.fetch = original;

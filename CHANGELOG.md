@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0 — 2026-12-26
+
+- **Simple owner home screen (RU + EN, desktop & 420 px):** Show only items awaiting an explicit owner decision (`needsOwnerDecision`, excluding CI check errors and active automated PRs), with friendly plugin names, plain-language user impact, reason for asking (including plain-language protected-file risk), system recommendation, at most 2 primary buttons («Принять» / «Отклонить»), honest «Описание ещё не готово» fallback, calm empty state with automated counter, live post-action status strip persisted across reloads (`ownerActedAt`, `releasedVersion`, `releasedAt`), and collapsed «Подробнее» technical tools.
+- **Russian Reject dialog + fail-closed conditional translation:** Owners review and edit the rejection reason in Russian. Unchanged reasons send the reviewer's prepared English reply with 0 model calls and close the PR deterministically via `PATCH /repos/{repo}/issues/{number}`; edited Russian reasons run one short hidden translation call and abort without commenting or closing on translation failure (`rejectTranslateFailed`).
+- **Safe scope-bound Accept & chat decision alignment:** Clicking «Принять» (or replying in a linked PR review thread via `message.dispatch`) binds to the visible `headSha`, routes external protected paths through SHA-pinned `approveProtectedMerge`, and routes scope `needs_owner` PRs back into an independent Round 1 `search` code review (preserving `ownerScopeApproved` across ordinary code fixes while re-asking the owner if the proposal's essence or product scope noticeably changes; never sending `decisionPrompt` to the reviewer even when background automation is toggled off).
+- **One-time zero-model backfill & simplified Settings:** Populate plain-language cards once without model calls for pre-upgrade `awaiting_decision` PRs, keep only 2–3 plain controls at the top of Settings (folding specialist controls into a closed «Для специалиста» section without mutating saved values or custom `intervalMinutes`), and restore explicit `/aif-fix` (regression test first) guidance in `skills/repo-pulse/SKILL.md` and `prMaintainerTakeoverPrompt` (regular & finalizing rounds).
+
 ## 0.11.8 — 2026-12-26
 
 - Replace the unsupported `"Activity"` icon name (which fell back to BB's default `Zap` lightning bolt) with a dedicated monochrome SVG heartbeat-and-nodes icon (`./assets/icon.svg`, registered via `bb.branding.icon` and `bb.branding.experimental_icons.pulse` for `navPanel`).

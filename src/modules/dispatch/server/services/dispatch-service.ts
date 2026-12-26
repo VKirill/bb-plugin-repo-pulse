@@ -5,6 +5,7 @@ import {
   githubItem,
   installedRepo,
   mergeItem,
+  needsOwnerDecision,
   type Item,
 } from "../../../activity/index";
 import {
@@ -28,8 +29,12 @@ import {
   analysisPrompt,
   decisionPrompt,
   issueAutopilotPrompt,
+  parseLegacyOwnerSummary,
+  parseTranslatedRejectReply,
   type Decision,
 } from "../../../review/index";
+import { hasExternalProtectedPaths } from "../../../policy/index";
+import { en, ru } from "../../../../shared/messages";
 import { nextCheck } from "../../../schedule/index";
 import type { Config } from "../../../settings/index";
 import {
@@ -45,6 +50,11 @@ import type {
   UpdateHubHostInput,
   UpdateHubHostOutput,
 } from "../../../../contracts/host";
+import {
+  buildDefaultRejectReplyEn,
+  buildRejectTranslatePrompt,
+  executeOwnerReject,
+} from "./github-actions-executor";
 import {
   createPrOrchestrator,
   type PrOrchestrator,
@@ -138,10 +148,24 @@ export type DispatchServiceDependencies = {
   logger?: Logger;
 };
 
+function formatRepoFallback(repo: string): string {
+  const slug = (repo.split("/")[1] ?? repo)
+    .replace(/^bb-plugin-/, "")
+    .replace(/^bb-/, "")
+    .replace(/-/g, " ")
+    .trim();
+  if (!slug) return repo;
+  return slug
+    .split(/\s+/)
+    .map((word) => (word ? `${word[0].toUpperCase()}${word.slice(1)}` : ""))
+    .join(" ");
+}
+
 export function createDispatchService(deps: DispatchServiceDependencies) {
   let inactivePlugins = new Set<string>();
   let activePlugins = new Set<string>();
   let aliases: { repo: string; names: string[] }[] = [];
+  let pluginNames: Record<string, string> = {};
 
   async function loadInstalled(
     repos = [
@@ -153,6 +177,13 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   ): Promise<PollPluginInventory> {
     const config = deps.getConfig();
     const { plugins } = await deps.plugins.list();
+    const nextPluginNames: Record<string, string> = {};
+    for (const plugin of plugins) {
+      const repo = installedRepo(plugin, config.owner, repos);
+      if (!repo) continue;
+      nextPluginNames[repo] = plugin.name?.trim() || formatRepoFallback(repo);
+    }
+    pluginNames = nextPluginNames;
     aliases = plugins.flatMap((plugin) => {
       const repo = installedRepo(plugin, config.owner, repos);
       return repo
@@ -211,8 +242,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   };
 
   const attention = () =>
-    [...deps.items.values()].filter((item) => actionable(displayItem(item)))
-      .length;
+    [...deps.items.values()].filter((item) =>
+      needsOwnerDecision(displayItem(item)),
+    ).length;
 
   const budgetRepo = createBudgetRepository({ kv: deps.kv });
   let cachedModelBudget: ModelBudgetSummary | undefined;
@@ -271,17 +303,26 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     return status;
   }
 
-  const snapshot = () => ({
-    ...deps.getMeta(),
-    nextCheck: deps.getScheduledAt(),
-    timeZone: deps.getConfig().schedule.timeZone,
-    ...(cachedModelBudget ? { modelBudget: cachedModelBudget } : {}),
-    items: [...deps.items.values()]
-      .map(displayItem)
-      .sort((a, b) => b.updated.localeCompare(a.updated))
-      .slice(0, 2000),
-    count: attention(),
-  });
+  const snapshot = () => {
+    const names: Record<string, string> = { ...pluginNames };
+    for (const item of deps.items.values()) {
+      if (!names[item.repo]) {
+        names[item.repo] = formatRepoFallback(item.repo);
+      }
+    }
+    return {
+      ...deps.getMeta(),
+      nextCheck: deps.getScheduledAt(),
+      timeZone: deps.getConfig().schedule.timeZone,
+      ...(cachedModelBudget ? { modelBudget: cachedModelBudget } : {}),
+      pluginNames: names,
+      items: [...deps.items.values()]
+        .map(displayItem)
+        .sort((a, b) => b.updated.localeCompare(a.updated))
+        .slice(0, 2000),
+      count: attention(),
+    };
+  };
 
   const publish = () =>
     deps.realtime.publish("changed", { count: attention() });
@@ -714,25 +755,289 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     };
   }
 
+  async function translateRejectReason(
+    reasonRu: string,
+    item: Item,
+  ): Promise<string> {
+    const config = deps.getConfig();
+    if (!config.projectId) {
+      deps.logger?.warn?.(
+        `[dispatch] Reject translation aborted (missing projectId): ${item.repo} #${item.number}`,
+      );
+      throw Error("rejectTranslateFailed");
+    }
+    deps.logger?.info?.(
+      `[dispatch] Translating owner reject reason to English: ${item.repo} #${item.number}`,
+    );
+    const environment = config.hostId
+      ? ({
+          type: "host",
+          hostId: config.hostId,
+          workspace: { type: "unmanaged", path: null },
+        } as const)
+      : ({ type: "project-default" } as const);
+    let threadId: string | undefined;
+    try {
+      const thread = await deps.threads.spawn({
+        projectId: config.projectId,
+        visibility: "hidden",
+        environment,
+        providerId: config.provider,
+        model: config.model,
+        reasoningLevel: "low",
+        permissionMode: "auto",
+        title: "Repo Pulse translate rejection",
+        prompt: buildRejectTranslatePrompt({
+          reasonRu,
+          author: item.author,
+          repo: item.repo,
+          number: item.number,
+          title: item.title,
+          kind: item.kind,
+        }),
+      });
+      threadId = thread.id;
+      if (typeof deps.threads.wait === "function") {
+        try {
+          await deps.threads.wait({
+            threadId: thread.id,
+            status: "idle",
+            timeoutMs: 90_000,
+            signal: deps.lifecycle.signal,
+          });
+        } catch (waitError) {
+          deps.logger?.warn?.(
+            `[dispatch] Reject translation wait ended early: ${item.repo} #${item.number} thread=${thread.id} reason=${errorMessage(waitError, "waitFailed")}`,
+          );
+        }
+      }
+      const state = await deps.threads.get({ threadId: thread.id });
+      const status = String(state.status);
+      if (
+        status === "failed" ||
+        status === "error" ||
+        isActiveThread(status)
+      ) {
+        deps.logger?.warn?.(
+          `[dispatch] Reject translation thread did not reach idle: ${item.repo} #${item.number} thread=${thread.id} status=${status}`,
+        );
+        throw Error("rejectTranslateFailed");
+      }
+      const { output } = await deps.threads.output({ threadId: thread.id });
+      const translated = parseTranslatedRejectReply(output);
+      if (!translated) {
+        deps.logger?.warn?.(
+          `[dispatch] Reject translation output failed validation: ${item.repo} #${item.number} thread=${thread.id}`,
+        );
+        throw Error("rejectTranslateFailed");
+      }
+      deps.logger?.info?.(
+        `[dispatch] Translated owner reject reason to English: ${item.repo} #${item.number} thread=${thread.id}`,
+      );
+      return translated;
+    } catch (error) {
+      if (error instanceof Error && error.message === "rejectTranslateFailed") {
+        throw error;
+      }
+      deps.logger?.warn?.(
+        `[dispatch] Reject translation failed: ${item.repo} #${item.number} reason=${errorMessage(error, "rejectTranslateFailed")}`,
+      );
+      throw Error("rejectTranslateFailed");
+    } finally {
+      if (threadId) {
+        try {
+          await deps.threads.archive?.({ threadId });
+        } catch {}
+      }
+    }
+  }
+
+  const isPrPipelineItem = (item: Item, config: Config) =>
+    item.kind === "pr" &&
+    item.sourceRepo !== "get-bb/marketplace" &&
+    (config.prAutomation.enabled ||
+      item.reviewVerdict !== undefined ||
+      item.lastReviewedSha !== undefined ||
+      item.ownerSummary !== undefined);
+
   async function decideUnlocked(
     id: string,
     decision: Decision,
     note: string,
+    expectedHeadSha?: string,
   ) {
     await prThreadRunner.reconcile();
     const item = deps.items.get(id);
     await loadInstalled();
-    if (item && displayItem(item).ignored) throw Error("notWatching");
-    if (!item?.threadId) throw Error("itemMissing");
-    const canDecide =
-      item.status === "awaiting_decision" ||
-      (item.kind === "pr" &&
-        (item.status === "waiting" || item.status === "new") &&
-        item.reviewVerdict === "request_changes");
-    if (!canDecide || item.closed) throw Error("decisionRequired");
+    if (!item) throw Error("itemMissing");
+    if (displayItem(item).ignored) throw Error("notWatching");
+    if (item.status !== "awaiting_decision" || item.closed)
+      throw Error("decisionRequired");
+
+    const config = deps.getConfig();
+    const isManagedPr =
+      item.kind === "pr" && item.sourceRepo !== "get-bb/marketplace";
+    if (isManagedPr && expectedHeadSha && item.headSha !== expectedHeadSha) {
+      throw Error("headShaMismatch");
+    }
+    const runAutomatedPrAccept =
+      decision === "implement" && isPrPipelineItem(item, config);
+    const runDeterministicReject =
+      decision === "reject" &&
+      (isManagedPr || (item.kind === "issue" && !item.threadId));
+
+    if (runAutomatedPrAccept || runDeterministicReject) {
+      if (item.threadId) {
+        try {
+          const thread = await deps.threads.get({ threadId: item.threadId });
+          if (isActiveThread(thread.status)) throw Error("repoBusy");
+        } catch (error) {
+          if (error instanceof Error && error.message === "repoBusy") {
+            throw error;
+          }
+        }
+      }
+
+      if (runAutomatedPrAccept) {
+        const nowIso = new Date().toISOString();
+        if (
+          item.reviewVerdict === "approve_auto" &&
+          item.headSha &&
+          hasExternalProtectedPaths(item, config)
+        ) {
+          await put({ ...item, ownerActedAt: nowIso });
+          let updated: Item;
+          try {
+            updated = await approveProtectedMerge(
+              id,
+              expectedHeadSha ?? item.headSha,
+            );
+          } catch (error) {
+            await put(item);
+            throw error;
+          }
+          return {
+            threadId: item.threadId ?? null,
+            status: updated.status,
+            action: "merge_started" as const,
+          };
+        }
+
+        const approvedSummary =
+          item.ownerSummary?.whatChangesRu ||
+          item.ownerSummary?.whatChangesEn ||
+          item.title;
+        const {
+          lastReviewedSha: _lastReviewedSha,
+          reviewVerdict: _reviewVerdict,
+          decision: _decision,
+          ownerSummary: _ownerSummary,
+          ...restItem
+        } = item;
+        const filteredRiskReasons = (item.riskReasons ?? []).filter(
+          (reason) =>
+            reason !== "needsOwner" &&
+            reason !== "scope" &&
+            reason !== "unparsedVerdict",
+        );
+        const openFindingsCount = (item.reviewFindings ?? []).filter(
+          (finding) => finding.status === "open",
+        ).length;
+        const accepted: Item = {
+          ...restItem,
+          ...(item.riskReasons ? { riskReasons: filteredRiskReasons } : {}),
+          ownerScopeApproved: true,
+          ownerScopeApprovedSummary: approvedSummary,
+          ...(item.headSha ? { ownerScopeApprovedSha: item.headSha } : {}),
+          ownerActedAt: nowIso,
+          status: "new",
+          ...(openFindingsCount === 0 ? { reviewRounds: 0 } : {}),
+        };
+        await put(accepted);
+        publish();
+        deps.logger?.info?.(
+          `[dispatch] Owner approved PR scope; returning to automated review pipeline: ${item.repo} #${item.number} sha=${shortSha(item.headSha ?? "unknown")}`,
+        );
+        await prOrchestrator.runPrAutomation({
+          onlyItemIds: new Set([item.id]),
+          force: true,
+        });
+        const latest = deps.items.get(id) ?? accepted;
+        return {
+          threadId: latest.threadId ?? null,
+          status: latest.status,
+          action: "review_started" as const,
+        };
+      }
+
+      const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+      const trimmedNote = note.trim();
+      const preparedRu =
+        item.ownerSummary?.rejectReasonRu ||
+        item.ownerSummary?.recommendationReasonRu ||
+        "";
+      const preparedEn = item.ownerSummary?.rejectReplyEn?.trim() || "";
+      const CYRILLIC_RE = /\p{Script=Cyrillic}/u;
+
+      let replyEn: string;
+      if (!trimmedNote) {
+        if (preparedEn) {
+          replyEn = preparedEn;
+        } else if (preparedRu) {
+          replyEn = await translateRejectReason(preparedRu, item);
+        } else {
+          replyEn = buildDefaultRejectReplyEn(item.author);
+        }
+      } else if (
+        preparedEn &&
+        preparedRu &&
+        norm(trimmedNote) === norm(preparedRu)
+      ) {
+        replyEn = preparedEn;
+      } else if (
+        !preparedEn &&
+        (norm(trimmedNote) === norm(ru.rejectDefaultReason) ||
+          norm(trimmedNote) === norm(en.rejectDefaultReason))
+      ) {
+        replyEn = buildDefaultRejectReplyEn(item.author);
+      } else if (CYRILLIC_RE.test(trimmedNote)) {
+        replyEn = await translateRejectReason(trimmedNote, item);
+      } else {
+        replyEn = trimmedNote;
+      }
+
+      let githubState: GithubSession | null = null;
+      try {
+        githubState = await createGithub(deps.lifecycle.signal);
+        await executeOwnerReject(githubState.api, item, replyEn);
+      } finally {
+        if (githubState) {
+          try {
+            await persistGithub(githubState);
+          } catch {}
+        }
+      }
+      await put({
+        ...item,
+        status: "rejected",
+        closed: true,
+        decision: "reject",
+        ownerActedAt: new Date().toISOString(),
+      });
+      publish();
+      deps.logger?.info?.(
+        `[dispatch] Owner rejected ${item.kind === "pr" ? "PR" : "issue"} deterministically: ${item.repo} #${item.number}`,
+      );
+      return {
+        threadId: item.threadId ?? null,
+        status: "rejected" as const,
+        action: "rejected" as const,
+      };
+    }
+
+    if (!item.threadId) throw Error("itemMissing");
     const thread = await deps.threads.get({ threadId: item.threadId });
     if (isActiveThread(thread.status)) throw Error("repoBusy");
-    const config = deps.getConfig();
     const route = resolveRoute(
       item.repo,
       config,
@@ -745,7 +1050,12 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       { hostId: route.hostId, signal: deps.lifecycle.signal },
     );
     // Persist before send; our dispatch hook recognizes pluginSubmission and never re-enters this queue.
-    await put({ ...item, status: "implementing", decision });
+    await put({
+      ...item,
+      status: "implementing",
+      decision,
+      ownerActedAt: new Date().toISOString(),
+    });
     try {
       await deps.threads.send({
         threadId: item.threadId,
@@ -771,7 +1081,11 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
       throw error;
     }
     publish();
-    return { threadId: item.threadId };
+    return {
+      threadId: item.threadId,
+      status: "implementing" as const,
+      action: "thread_continued" as const,
+    };
   }
 
   async function batchUnlocked(automatic = false, autopilot = false) {
@@ -910,6 +1224,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     const approved: Item = {
       ...item,
       ownerApprovedMergeSha: headSha,
+      ownerActedAt: item.ownerActedAt ?? new Date().toISOString(),
     };
     await put(approved);
     deps.logger?.info?.(
@@ -941,18 +1256,150 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     return toBudgetSummary(latest);
   }
 
-  async function applyOwnerDecision(threadId: string, decision: Decision) {
-    for (const item of deps.items.values())
-      if (
-        item.threadId === threadId &&
+  const LEGACY_OWNER_SUMMARY_BACKFILL_KEY = "legacy-owner-summary-backfill:v1";
+  const LEGACY_OWNER_SUMMARY_BACKFILL_MAX = 500;
+  let legacyBackfillProcessed: Set<string> | null = null;
+  let legacyBackfillPromise: Promise<void> | null = null;
+
+  async function backfillLegacyOwnerSummaries(): Promise<void> {
+    if (legacyBackfillPromise) return legacyBackfillPromise;
+    const candidates = [...deps.items.values()].filter(
+      (item): item is Item & { threadId: string; headSha: string } =>
         !item.closed &&
-        (item.status === "awaiting_decision" ||
-          (item.kind === "pr" &&
-            (item.status === "waiting" || item.status === "new") &&
-            item.reviewVerdict === "request_changes"))
+        item.status === "awaiting_decision" &&
+        !item.ownerSummary &&
+        !!item.threadId &&
+        !!item.headSha,
+    );
+    if (candidates.length === 0) return;
+    if (
+      legacyBackfillProcessed &&
+      candidates.every((item) =>
+        legacyBackfillProcessed!.has(`${item.id}@${item.headSha}`),
       )
-        await put({ ...item, status: "implementing", decision });
-    publish();
+    ) {
+      return;
+    }
+
+    legacyBackfillPromise = (async () => {
+      if (!legacyBackfillProcessed) {
+        const stored = await deps.kv.get<{ processedIds?: unknown }>(
+          LEGACY_OWNER_SUMMARY_BACKFILL_KEY,
+        );
+        const existing = Array.isArray(stored?.processedIds)
+          ? stored.processedIds.filter(
+              (entry): entry is string => typeof entry === "string",
+            )
+          : [];
+        legacyBackfillProcessed = new Set(existing);
+      }
+
+      let updatedCount = 0;
+      let kvDirty = false;
+
+      for (const item of candidates) {
+        const key = `${item.id}@${item.headSha}`;
+        if (legacyBackfillProcessed.has(key)) continue;
+        if (typeof deps.threads.output !== "function") break;
+
+        let output: string | null;
+        try {
+          const result = await deps.threads.output({ threadId: item.threadId });
+          output = result.output;
+        } catch (error) {
+          deps.logger?.warn?.(
+            `[dispatch] Legacy owner summary backfill skipped (thread output unavailable): ${item.repo} #${item.number} reason=${errorMessage(error, "outputFailed")}`,
+          );
+          continue;
+        }
+
+        const parsed = parseLegacyOwnerSummary(output, item.headSha);
+        if (parsed) {
+          const latest = deps.items.get(item.id);
+          if (
+            latest &&
+            !latest.closed &&
+            latest.status === "awaiting_decision" &&
+            !latest.ownerSummary &&
+            latest.headSha === item.headSha
+          ) {
+            await put({ ...latest, ownerSummary: parsed });
+            updatedCount += 1;
+            deps.logger?.info?.(
+              `[dispatch] Backfilled legacy owner summary: ${item.repo} #${item.number}`,
+            );
+          }
+        }
+
+        legacyBackfillProcessed.delete(key);
+        legacyBackfillProcessed.add(key);
+        kvDirty = true;
+      }
+
+      if (kvDirty) {
+        const entries = [...legacyBackfillProcessed];
+        const trimmed =
+          entries.length > LEGACY_OWNER_SUMMARY_BACKFILL_MAX
+            ? entries.slice(-LEGACY_OWNER_SUMMARY_BACKFILL_MAX)
+            : entries;
+        legacyBackfillProcessed = new Set(trimmed);
+        await deps.kv.set(LEGACY_OWNER_SUMMARY_BACKFILL_KEY, {
+          processedIds: trimmed,
+        });
+      }
+
+      if (updatedCount > 0) {
+        publish();
+      }
+    })().finally(() => {
+      legacyBackfillPromise = null;
+    });
+
+    return legacyBackfillPromise;
+  }
+
+  function stripDecisionPrefix(text: string): string {
+    return text
+      .replace(
+        /^\s*(?:не\s+надо|отклони(?:ть)?|отклоняем|reject|decline|внедр(?:яй|ить|яем)|реализ(?:уй|овать)|делай|принимаем|вариант\s+\d+|implement|proceed)(?:[\s.,:;!?—–-]+|$)/iu,
+        "",
+      )
+      .trim();
+  }
+
+  async function applyOwnerDecision(
+    threadId: string,
+    decision: Decision,
+    rawText = "",
+  ): Promise<boolean> {
+    const config = deps.getConfig();
+    const cleanedNote = stripDecisionPrefix(rawText);
+    let changed = false;
+    let handledManagedPr = false;
+    for (const item of [...deps.items.values()]) {
+      if (
+        item.threadId !== threadId ||
+        item.closed ||
+        item.status !== "awaiting_decision"
+      ) {
+        continue;
+      }
+      if (isPrPipelineItem(item, config)) {
+        await decideUnlocked(item.id, decision, cleanedNote, item.headSha);
+        handledManagedPr = true;
+        continue;
+      }
+
+      await put({
+        ...item,
+        status: "implementing",
+        decision,
+        ownerActedAt: new Date().toISOString(),
+      });
+      changed = true;
+    }
+    if (changed) publish();
+    return handledManagedPr;
   }
 
   async function retryRelease(repo: string): Promise<RetryReleaseResult> {
@@ -991,13 +1438,14 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
   async function list() {
     await loadInstalled();
     await prThreadRunner.reconcile();
+    await backfillLegacyOwnerSummaries();
     await refreshBudgetCache();
     return snapshot();
   }
 
   function attentionItems(limit: number) {
     return [...deps.items.values()]
-      .filter((item) => actionable(displayItem(item)))
+      .filter((item) => needsOwnerDecision(displayItem(item)))
       .slice(0, limit)
       .map(({ id, repo, kind, title, url, status, threadId }) => ({
         id,
@@ -1043,6 +1491,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     saveConfig,
     getConfig: deps.getConfig,
     applyOwnerDecision,
+    backfillLegacyOwnerSummaries,
     list,
     attentionItems,
   };

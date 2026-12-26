@@ -5,6 +5,20 @@ import {
 } from "../../../contracts/review-contract";
 import type { Config } from "../../settings/index";
 
+export const ownerSummarySchema = z.object({
+  forSha: z.string(),
+  whatChangesRu: z.string(),
+  whatChangesEn: z.string().optional(),
+  whyAskRu: z.string(),
+  whyAskEn: z.string().optional(),
+  recommendation: z.enum(["accept", "reject"]),
+  recommendationReasonRu: z.string(),
+  recommendationReasonEn: z.string().optional(),
+  rejectReasonRu: z.string().optional(),
+  rejectReplyEn: z.string().optional(),
+});
+export type OwnerSummary = z.infer<typeof ownerSummarySchema>;
+
 export const itemSchema = z.object({
   id: z.string(),
   repo: z.string(),
@@ -76,6 +90,13 @@ export const itemSchema = z.object({
   roundResetBaseline: z.number().int().nonnegative().optional(),
   releaseFailedStep: z.string().optional(),
   releaseFailedError: z.string().optional(),
+  ownerSummary: ownerSummarySchema.optional(),
+  ownerScopeApproved: z.boolean().optional(),
+  ownerScopeApprovedSummary: z.string().optional(),
+  ownerScopeApprovedSha: z.string().optional(),
+  releasedVersion: z.string().optional(),
+  releasedAt: z.string().optional(),
+  ownerActedAt: z.string().optional(),
 });
 export type Item = z.infer<typeof itemSchema>;
 
@@ -148,6 +169,13 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     ownerApprovedMergeSha: incomingOwnerApprovedMergeSha,
     releaseFailedStep: incomingReleaseFailedStep,
     releaseFailedError: incomingReleaseFailedError,
+    ownerSummary: incomingOwnerSummary,
+    ownerScopeApproved: incomingOwnerScopeApproved,
+    ownerScopeApprovedSummary: incomingOwnerScopeApprovedSummary,
+    ownerScopeApprovedSha: incomingOwnerScopeApprovedSha,
+    releasedVersion: incomingReleasedVersion,
+    releasedAt: incomingReleasedAt,
+    ownerActedAt: incomingOwnerActedAt,
     mergeable: incomingMergeable,
     mergeableState: incomingMergeableState,
     ...incomingBase
@@ -203,6 +231,25 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     incomingReleaseFailedStep ?? previous.releaseFailedStep;
   const nextReleaseFailedError =
     incomingReleaseFailedError ?? previous.releaseFailedError;
+  const nextOwnerSummary =
+    incomingOwnerSummary !== undefined
+      ? incomingOwnerSummary
+      : sameHeadSha &&
+          previous.ownerSummary &&
+          (!incoming.headSha ||
+            previous.ownerSummary.forSha === incoming.headSha)
+        ? previous.ownerSummary
+        : undefined;
+  const nextOwnerScopeApproved =
+    incomingOwnerScopeApproved ?? previous.ownerScopeApproved;
+  const nextOwnerScopeApprovedSummary =
+    incomingOwnerScopeApprovedSummary ?? previous.ownerScopeApprovedSummary;
+  const nextOwnerScopeApprovedSha =
+    incomingOwnerScopeApprovedSha ?? previous.ownerScopeApprovedSha;
+  const nextReleasedVersion =
+    incomingReleasedVersion ?? previous.releasedVersion;
+  const nextReleasedAt = incomingReleasedAt ?? previous.releasedAt;
+  const nextOwnerActedAt = incomingOwnerActedAt ?? previous.ownerActedAt;
   const nextMergeable = typeof incomingMergeable === "boolean" ? incomingMergeable : sameHeadSha && previous.mergeable === false ? false : incomingMergeable !== undefined ? incomingMergeable : sameHeadSha ? previous.mergeable : undefined;
   const nextMergeableState = incomingMergeableState && incomingMergeableState !== "unknown" ? incomingMergeableState : sameHeadSha && previous.mergeableState === "dirty" ? "dirty" : incomingMergeableState !== undefined ? incomingMergeableState : sameHeadSha ? previous.mergeableState : undefined;
 
@@ -276,6 +323,27 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
       : {}),
     ...(nextReleaseFailedError !== undefined
       ? { releaseFailedError: nextReleaseFailedError }
+      : {}),
+    ...(nextOwnerSummary !== undefined
+      ? { ownerSummary: nextOwnerSummary }
+      : {}),
+    ...(nextOwnerScopeApproved !== undefined
+      ? { ownerScopeApproved: nextOwnerScopeApproved }
+      : {}),
+    ...(nextOwnerScopeApprovedSummary !== undefined
+      ? { ownerScopeApprovedSummary: nextOwnerScopeApprovedSummary }
+      : {}),
+    ...(nextOwnerScopeApprovedSha !== undefined
+      ? { ownerScopeApprovedSha: nextOwnerScopeApprovedSha }
+      : {}),
+    ...(nextReleasedVersion !== undefined
+      ? { releasedVersion: nextReleasedVersion }
+      : {}),
+    ...(nextReleasedAt !== undefined
+      ? { releasedAt: nextReleasedAt }
+      : {}),
+    ...(nextOwnerActedAt !== undefined
+      ? { ownerActedAt: nextOwnerActedAt }
       : {}),
     ...(sameHeadSha && previous.reviewVerdict !== undefined
       ? { reviewVerdict: previous.reviewVerdict }
@@ -436,6 +504,34 @@ export function githubItem(
 export function isBot(login: string) {
   return /\[bot\]$|^(dependabot|renovate|github-actions|dependabot-preview)(?:-|$)/i.test(
     login,
+  );
+}
+
+export function needsOwnerDecision(item: Item): boolean {
+  return (
+    !item.closed &&
+    !item.ignored &&
+    item.reason !== "maintainerLabel" &&
+    !item.bot &&
+    !isBot(item.author) &&
+    item.kind !== "ci" &&
+    item.status === "awaiting_decision"
+  );
+}
+
+export function isAutomatedInProgress(item: Item): boolean {
+  return (
+    !item.closed &&
+    !item.ignored &&
+    item.reason !== "maintainerLabel" &&
+    !item.bot &&
+    !isBot(item.author) &&
+    item.kind !== "ci" &&
+    (item.status === "new" ||
+      item.status === "running" ||
+      item.status === "analysis" ||
+      item.status === "implementing" ||
+      item.status === "waiting")
   );
 }
 

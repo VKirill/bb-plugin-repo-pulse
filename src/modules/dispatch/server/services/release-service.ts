@@ -109,7 +109,8 @@ export function createReleaseService(ctx: ReleaseServiceContext) {
     return { status: "failed", step, error };
   }
 
-  async function markPrsReleased(prs: Item[]) {
+  async function markPrsReleased(prs: Item[], version?: string) {
+    const normalizedVersion = version?.trim().replace(/^v/i, "") || undefined;
     for (const pr of prs) {
       const latest = deps.items.get(pr.id) ?? pr;
       const {
@@ -117,12 +118,15 @@ export function createReleaseService(ctx: ReleaseServiceContext) {
         releaseFailedError: _err,
         ...rest
       } = latest;
+      const releasedAt = new Date().toISOString();
       await put({
         ...rest,
         status: "done",
+        releasedAt,
         ...(latest.mergeCommitSha
           ? { releasedMergeSha: latest.mergeCommitSha }
           : {}),
+        ...(normalizedVersion ? { releasedVersion: normalizedVersion } : {}),
       });
     }
     publish();
@@ -370,7 +374,7 @@ export function createReleaseService(ctx: ReleaseServiceContext) {
         }
       }
 
-      await markPrsReleased(releasedPrs);
+      await markPrsReleased(releasedPrs, version);
       if (hostRelease.status === "already_released") {
         deps.logger?.info?.(
           `[release] Completed idempotent post-tag release: repo=${repo} trigger=${trigger} tag=${tagName} prs=${releasedPrs.map((p) => `#${p.number}`).join(",")}`,

@@ -430,6 +430,72 @@ describe("decideNextPrAction", () => {
         });
       }
     });
+
+    it("dispatches review after owner scope approval resets status/reviewRounds/lastReviewedSha, and still screens conflicts/failing checks/drafts", () => {
+      const scopeApproved = makePr({
+        author: "external-dev",
+        status: "new",
+        reviewRounds: 0,
+        lastReviewedSha: undefined,
+        reviewVerdict: undefined,
+        ownerScopeApproved: true,
+        ownerScopeApprovedSummary: "Добавляет переименование групп",
+        ownerScopeApprovedSha: "abcdef1234567890",
+        prChecksState: "passing",
+      });
+
+      const reviewAction = decideNextPrAction({
+        item: scopeApproved,
+        ignored: false,
+        active: false,
+        config: makeConfig({ autoReviewOnGreen: true }),
+      });
+      expect(reviewAction.kind).toBe("review");
+      if (reviewAction.kind === "review") {
+        expect(reviewAction.headSha).toBe("abcdef1234567890");
+        expect(reviewAction.rereview).toBe(false);
+      }
+
+      // Owner scope approval must NEVER bypass screening for conflicts, failing checks, or drafts
+      expect(
+        decideNextPrAction({
+          item: { ...scopeApproved, mergeable: false, mergeableState: "dirty" },
+          ignored: false,
+          active: false,
+          config: makeConfig({ autoReviewOnGreen: true }),
+        }),
+      ).toEqual({
+        kind: "screen_comment",
+        reason: "conflict",
+        headSha: "abcdef1234567890",
+      });
+
+      expect(
+        decideNextPrAction({
+          item: { ...scopeApproved, prChecksState: "failing" },
+          ignored: false,
+          active: false,
+          config: makeConfig({ autoReviewOnGreen: true }),
+        }),
+      ).toEqual({
+        kind: "screen_comment",
+        reason: "checks_failing",
+        headSha: "abcdef1234567890",
+      });
+
+      expect(
+        decideNextPrAction({
+          item: { ...scopeApproved, isDraft: true },
+          ignored: false,
+          active: false,
+          config: makeConfig({ autoReviewOnGreen: true }),
+        }),
+      ).toEqual({
+        kind: "screen_comment",
+        reason: "draft",
+        headSha: "abcdef1234567890",
+      });
+    });
   });
 
   describe("author-first wait, 24h reminder, and gated fixer takeover (Step 4)", () => {

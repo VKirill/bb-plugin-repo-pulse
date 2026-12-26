@@ -24,6 +24,12 @@ export type {
   ReviewGateResult,
 } from "./models/review-gate";
 export {
+  describeProtectedPathsRisk,
+  parseLegacyOwnerSummary,
+  parseOwnerSummary,
+  parseTranslatedRejectReply,
+} from "./models/owner-summary";
+export {
   reviewFindingSchema,
   reviewFindingSourceSchema,
   reviewStrategySchema,

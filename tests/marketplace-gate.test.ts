@@ -1,6 +1,7 @@
 import { it, expect } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
+import { actionable } from "../src/modules/activity/index";
 import { configSchema } from "../src/modules/settings/index";
 it("classifies all five PRs equally, caches completed evidence, and surfaces other failures even for a disabled plugin", async () => {
   const original = globalThis.fetch;
@@ -145,7 +146,8 @@ it("classifies all five PRs equally, caches completed evidence, and surfaces oth
     mode = "schema";
     revision++;
     d = await h.harness.behavior.callRpc("refresh", null);
-    expect(d.count).toBe(1);
+    expect(d.count).toBe(0);
+    expect(d.items.filter(actionable)).toHaveLength(1);
     expect(d.items.find((i: any) => i.number === 582)).toMatchObject({
       status: "new",
       reason: "checksFailed",
@@ -154,14 +156,16 @@ it("classifies all five PRs equally, caches completed evidence, and surfaces oth
     mode = "unavailable";
     revision++;
     d = await h.harness.behavior.callRpc("refresh", null);
-    expect(d.count).toBe(1);
+    expect(d.count).toBe(0);
+    expect(d.items.filter(actionable)).toHaveLength(1);
     expect(d.errors).toEqual([
       "get-bb/marketplace #582: gateEvidenceUnavailable",
     ]);
     mode = "status";
     revision++;
     d = await h.harness.behavior.callRpc("refresh", null);
-    expect(d.count).toBe(5);
+    expect(d.count).toBe(0);
+    expect(d.items.filter(actionable)).toHaveLength(5);
     expect(h.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
   } finally {
     globalThis.fetch = original;

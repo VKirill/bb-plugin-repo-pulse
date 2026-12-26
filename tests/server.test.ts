@@ -183,11 +183,13 @@ describe("collector integration", () => {
         }),
       );
       const first = (await h.harness.behavior.callRpc("refresh", null)) as any;
-      expect(first.count).toBe(2);
+      expect(first.count).toBe(0);
+      expect(first.items).toHaveLength(2);
       expect(first.authenticated).toBe(true);
       expect(first.errors).toEqual([]);
       const second = (await h.harness.behavior.callRpc("refresh", null)) as any;
-      expect(second.count).toBe(2);
+      expect(second.count).toBe(0);
+      expect(second.items).toHaveLength(2);
       expect(headers.some((h) => h["If-None-Match"] === '"test"')).toBe(true);
       closed = true;
       const third = (await h.harness.behavior.callRpc("refresh", null)) as any;
@@ -481,7 +483,13 @@ it.each(["implement", "reject"] as const)(
       ).rejects.toThrow("decisionRequired");
       expect(
         await h.harness.behavior.callRpc("decide", { id: first.id, decision }),
-      ).toEqual({ threadId: "thr_safe" });
+      ).toEqual(
+        expect.objectContaining({
+          threadId: "thr_safe",
+          status: "implementing",
+          action: "thread_continued",
+        }),
+      );
       expect(h.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
       expect(h.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
       expect(
