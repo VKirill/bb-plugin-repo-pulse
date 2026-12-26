@@ -1112,7 +1112,7 @@ describe("Maintainer takeover", () => {
       return baseFetch(input, init);
     };
     const outputs = new Map<string, string>([
-      ["thr_51", "Финальная проверка 3/3.\nФункция подходит плагину.\nПроверка безопасности: подтверждённых проблем не обнаружено.\n```aif-gate-result\n{\"gate\":\"security\",\"status\":\"warn\",\"blocking\":false}\n```\n```aif-gate-result\n{\"gate\":\"review\",\"status\":\"fail\",\"blocking\":true}\n```"],
+      ["thr_51", "Финальная проверка 3/3.\nФункция подходит плагину.\nПроверка безопасности: подтверждённых проблем не обнаружено.\n```aif-gate-result\n{\"gate\":\"security\",\"status\":\"warn\",\"blocking\":false,\"suggested_next\":{\"command\":null,\"reason\":\"Static security review found no confirmed security blocker.\"}}\n```\n```aif-gate-result\n{\"gate\":\"review\",\"status\":\"fail\",\"blocking\":true}\n```"],
       ["thr_52", "Финальная проверка 3/3.\nФункция подходит плагину, но объём изменений требует решения владельца.\n```aif-gate-result\n{\"gate\":\"review\",\"status\":\"fail\",\"blocking\":true}\n```"],
       ["thr_53", "Финальная проверка 3/3.\nФункция подходит плагину. Найдена уязвимость; решение о безопасности остаётся владельцу.\n```aif-gate-result\n{\"gate\":\"security\",\"status\":\"fail\",\"blocking\":true}\n```"],
       ["thr_54", "Неясная остановка без обоснования."],

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.6 — 2026-12-26
+
+- Strip fenced `aif-gate-result` JSON blocks before running prose security/fit keyword checks in `isLegacyFinalRoundNeedsOwner` so non-blocking security gate notes (e.g. `"no confirmed security blocker"`) do not falsely block one-time recovery of legacy final-round `needs_owner` PRs.
+
 ## 0.11.5 — 2026-12-26
 
 - Preserve confirmed PR merge conflicts (`mergeable: false` / `mergeableState: "dirty"`) on the same `headSha` when GitHub transiently returns `mergeable: null` / `"unknown"`, and re-query only that single PR via `recheck_mergeable` instead of launching any model when mergeability is unknown (aborting cleanly if the PR moved to a newer `headSha`).
