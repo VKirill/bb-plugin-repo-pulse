@@ -723,4 +723,49 @@ describe("parallel PR review orchestrator", () => {
     expect(items.get(merged1.id)?.status).toBe("implementing");
     expect(items.get(merged2.id)?.status).toBe("waiting");
   });
+
+  it("ignores third-party checkouts outside config.owner when config.repositories is empty", async () => {
+    const { kv } = makeKv();
+    const repository = createItemRepository({ kv });
+    const items = new Map<string, Item>();
+    const config = configSchema.parse({
+      owner: "VKirill",
+      repositories: [],
+      checkouts: {
+        "VKirill/bb-plugin-project-folders": "/tmp/project-folders",
+        "vercel-labs/agent-desktop": "/tmp/agent-desktop",
+        "browser-use/jev-ultrafast": "/tmp/jev-ultrafast",
+      },
+      projectId: "project",
+    });
+
+    const requestedRepos: string[] = [];
+    const fetcher: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      requestedRepos.push(url.pathname);
+      if (url.pathname === "/repos/VKirill/bb-plugin-project-folders/pulls") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { ETag: '"pf-etag"' },
+        });
+      }
+      return new Response("unexpected third-party fetch", { status: 500 });
+    };
+
+    const fastPoller = createFastPollService({
+      items,
+      archivedRepos: new Set(),
+      repository,
+      getConfig: () => config,
+      resolveGithubToken: async () => "tok",
+      commitUpdate: async (fn) => fn(),
+      fetcher,
+    });
+
+    const res = await fastPoller.fastPoll();
+    expect(res.repos).toBe(1);
+    expect(requestedRepos).toEqual([
+      "/repos/VKirill/bb-plugin-project-folders/pulls",
+    ]);
+  });
 });

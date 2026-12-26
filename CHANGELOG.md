@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1 — 2026-12-26
+
+- Restricted `fast-poll` checkout auto-discovery strictly to repositories owned by `config.owner` when `config.repositories` is empty (preventing third-party reference checkouts from ever being polled).
+- Added bounded concurrency (6 parallel requests) to `fast-poll` repository checks so 30+ owned repositories complete in seconds instead of blocking the 1-minute schedule.
+
 ## 0.10.0 — 2026-12-26
 
 - Added lightweight 1-minute GitHub fast-poll (`fast-poll-service.ts`, independent `"fast-poll"` schedule running outside the ~60s full poll): 1 ETag-conditional request per repo (`304 Not Modified` skips detail fetches), selective detail refreshes only for changed PRs, and separate pending-check/mergeability tracking.

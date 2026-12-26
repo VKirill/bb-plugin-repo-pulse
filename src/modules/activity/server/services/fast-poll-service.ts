@@ -28,6 +28,8 @@ export type FastPollServiceDependencies = {
   logger?: PollLogger;
 };
 
+const FAST_POLL_CONCURRENCY = 6;
+
 const errorMessage = (error: unknown, fallback = "fastPollFailed") =>
   error instanceof Error ? error.message : fallback;
 
@@ -69,10 +71,13 @@ export function createFastPollService(deps: FastPollServiceDependencies) {
       ]);
       pollSignal.throwIfAborted();
 
+      const ownerPrefix = `${config.owner.trim().toLowerCase()}/`;
       const candidateRepos =
         config.repositories.length > 0
           ? config.repositories
-          : Object.keys(config.checkouts);
+          : Object.keys(config.checkouts).filter((repo) =>
+              repo.toLowerCase().startsWith(ownerPrefix),
+            );
       const seenRepos = new Set<string>();
       const watchedRepos: string[] = [];
       for (const repo of candidateRepos) {
@@ -153,15 +158,15 @@ export function createFastPollService(deps: FastPollServiceDependencies) {
         };
       }
 
-      for (const repo of watchedRepos) {
-        if (pollSignal.aborted) break;
+      const pollOneRepo = async (repo: string) => {
+        if (pollSignal.aborted) return;
         try {
           const res = await api.getConditional(
             `/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=30`,
           );
           if (res.notModified) {
             cacheHits304++;
-            continue;
+            return;
           }
           const rows = Array.isArray(res.data) ? res.data : [];
           const existingByNumber = new Map<number, Item>();
@@ -368,7 +373,19 @@ export function createFastPollService(deps: FastPollServiceDependencies) {
             `[fast-poll] Repo fast-poll failed: ${repo} reason=${errorMessage(error)}`,
           );
         }
-      }
+      };
+
+      const workerCount = Math.min(FAST_POLL_CONCURRENCY, watchedRepos.length);
+      let nextRepoIndex = 0;
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!pollSignal.aborted) {
+            const idx = nextRepoIndex++;
+            if (idx >= watchedRepos.length) break;
+            await pollOneRepo(watchedRepos[idx]);
+          }
+        }),
+      );
 
       // Separately poll pending checks (or unresolved mergeable === null) even
       // when the repo's PR list returned 304.
