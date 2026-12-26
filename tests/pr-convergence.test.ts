@@ -1030,6 +1030,159 @@ describe("Maintainer takeover", () => {
     expect(resetFrom503.status).toBe("new");
   });
 
+  it("preserves confirmed merge conflict across mergeable=null on the same headSha and re-queries unknown mergeability without launching a model", async () => {
+    begin();
+    const basePr: Item = {
+      id: "owner/repo:pr:51",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 51,
+      author: "external-contributor",
+      title: "Shared tabs",
+      url: "https://github.com/owner/repo/pull/51",
+      updated: "2026-12-26T00:44:07Z",
+      fingerprint: "fp1",
+      status: "waiting",
+      closed: false,
+      headSha: "sha_51",
+      prChecksState: "passing",
+      mergeable: false,
+      mergeableState: "dirty",
+      lastFeedbackSha: "sha_51",
+    };
+    const mergedNull = mergeItem(basePr, { ...basePr, mergeable: null, mergeableState: "unknown", fingerprint: "fp2" });
+    expect(mergedNull.mergeable).toBe(false);
+    expect(mergedNull.mergeableState).toBe("dirty");
+
+    // Without prior conflict: mergeable=null re-queries that single PR instead of launching a model.
+    const f = fixture({ headSha: "sha_null" });
+    installFetch(f);
+    const baseFetch = globalThis.fetch;
+    let pullCalls = 0;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/repos/owner/repo/pulls/7" && (init?.method ?? "GET").toUpperCase() === "GET") {
+        pullCalls++;
+        const resolved = pullCalls >= 2;
+        return new Response(
+          JSON.stringify({
+            number: 7,
+            state: "open",
+            draft: false,
+            mergeable: resolved ? false : null,
+            mergeable_state: resolved ? "dirty" : "unknown",
+            head: { sha: f.headSha },
+          }),
+          { status: 200, headers: { "x-ratelimit-remaining": "4990" } },
+        );
+      }
+      return baseFetch(input, init);
+    };
+    const { h } = await setupHost({ takeover: false });
+    host = h;
+    await h.harness.behavior.callRpc("refresh", null);
+    expect(prompts(h)).toHaveLength(0);
+    expect(pullCalls).toBe(2);
+    const after = await pr(h);
+    expect(after.mergeable).toBe(false);
+    expect(after.mergeableState).toBe("dirty");
+    expect(after.status).toBe("waiting");
+    expect(f.postedComments).toHaveLength(1);
+    expect(f.postedComments?.[0]).toContain("merge conflicts");
+  });
+
+  it("recovers legacy final-round needs_owner PRs with confirmed plugin fit once to author handoff, while leaving fit/security/unclear needs_owner PRs untouched", async () => {
+    begin();
+    const f = fixture({ author: "Karatt", headSha: "sha_51" });
+    installFetch(f);
+    const baseFetch = globalThis.fetch;
+    const posted: Array<{ number: number; body: string }> = [];
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET" && url.pathname === "/repos/owner/repo/pulls/51") {
+        return new Response(JSON.stringify({ number: 51, state: "open", draft: false, mergeable: false, mergeable_state: "dirty", head: { sha: "sha_51" } }), { status: 200 });
+      }
+      if (method === "POST" && /^\/repos\/owner\/repo\/issues\/(\d+)\/comments$/.test(url.pathname)) {
+        const num = Number(url.pathname.match(/issues\/(\d+)/)![1]);
+        const body = JSON.parse(String(init?.body ?? "{}")).body;
+        posted.push({ number: num, body });
+        return new Response(JSON.stringify({ id: 900 + num, html_url: `https://github.com/owner/repo/pull/${num}#issuecomment-${num}` }), { status: 201 });
+      }
+      return baseFetch(input, init);
+    };
+    const outputs = new Map<string, string>([
+      ["thr_51", "Финальная проверка 3/3.\nФункция подходит плагину.\nПроверка безопасности: подтверждённых проблем не обнаружено.\n```aif-gate-result\n{\"gate\":\"security\",\"status\":\"warn\",\"blocking\":false}\n```\n```aif-gate-result\n{\"gate\":\"review\",\"status\":\"fail\",\"blocking\":true}\n```"],
+      ["thr_52", "Финальная проверка 3/3.\nФункция подходит плагину, но объём изменений требует решения владельца.\n```aif-gate-result\n{\"gate\":\"review\",\"status\":\"fail\",\"blocking\":true}\n```"],
+      ["thr_53", "Финальная проверка 3/3.\nФункция подходит плагину. Найдена уязвимость; решение о безопасности остаётся владельцу.\n```aif-gate-result\n{\"gate\":\"security\",\"status\":\"fail\",\"blocking\":true}\n```"],
+      ["thr_54", "Неясная остановка без обоснования."],
+      ["thr_55", "Финальная проверка 3/3.\nФункция подходит плагину.\n```aif-gate-result\n{\"gate\":\"review\",\"status\":\"fail\",\"blocking\":true}\n```"],
+    ]);
+    const h = createFakePluginHost({
+      settings: { githubToken: "tok" },
+      experimental_callHostRpc: async (call: any) => ({ path: call.input.path }),
+      sdk: {
+        plugins: { list: async () => ({ plugins: [] }), callRpc: async () => ({ sections }) },
+        threads: {
+          get: async (input: any) => makeThreadResponse({ id: input.threadId, status: "idle" }),
+          output: async (input: any) => ({ output: outputs.get(input.threadId) ?? "" }) as any,
+        },
+      },
+    } as any);
+    host = h;
+    await h.bb.storage.kv.set("config", configSchema.parse({ owner: "owner", projectId: "project", hostId: "host", repositories: ["owner/repo"], checkouts: { "owner/repo": "/work/repo" }, marketplace: false, prAutomation: { maintainerTakeover: true, maxReviewRounds: 3 } }));
+    await h.bb.storage.kv.set("meta", { lastCheck: new Date().toISOString(), errors: [], authenticated: true, remaining: 4990 });
+    const makeLegacy = (num: number, threadId: string, source: "code" | "security" = "code"): Item => ({
+      id: `owner/repo:pr:${num}`,
+      repo: "owner/repo",
+      kind: "pr",
+      number: num,
+      author: "Karatt",
+      title: `PR #${num}`,
+      url: `https://github.com/owner/repo/pull/${num}`,
+      updated: "2026-12-26T00:44:07Z",
+      fingerprint: `fp_${num}`,
+      status: "awaiting_decision",
+      closed: false,
+      headSha: `sha_${num}`,
+      lastReviewedSha: `sha_${num}`,
+      prChecksState: "passing",
+      reviewVerdict: "needs_owner",
+      reviewRounds: 3,
+      riskReasons: ["reviewNotApproved"],
+      mergeable: num === 51 || num === 55 ? null : true,
+      mergeableState: num === 51 || num === 55 ? "unknown" : "clean",
+      threadId,
+      reviewFindings: [{ id: `finding_${num}`, source, text: "technical defect", status: "open", introducedSha: `sha_${num}` }],
+    });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/repos/owner/repo/pulls/55") {
+        return new Response(JSON.stringify({ number: 55, state: "open", draft: false, mergeable: false, mergeable_state: "dirty", head: { sha: "sha_55_moved" } }), { status: 200 });
+      }
+      return origFetch(input, init);
+    };
+    for (const item of [makeLegacy(51, "thr_51"), makeLegacy(52, "thr_52"), makeLegacy(53, "thr_53"), makeLegacy(54, "thr_54"), makeLegacy(55, "thr_55")]) {
+      await h.bb.storage.kv.set(`item:${item.id}`, item);
+    }
+
+    await plugin(h.bb);
+    await h.harness.behavior.runService("startup").done;
+
+    expect(posted).toHaveLength(1);
+    expect(posted[0].number).toBe(51);
+    expect(posted[0].body).toContain("Merge conflict with the base branch");
+    expect(posted[0].body).toContain("technical defect");
+    const items = (await h.harness.behavior.callRpc("list", null) as any).items as Item[];
+    expect(items.find((i) => i.number === 51)).toMatchObject({ status: "waiting", mergeable: false, mergeableState: "dirty", roundLimitHandoffSha: "sha_51" });
+    expect(items.find((i) => i.number === 52)?.status).toBe("awaiting_decision");
+    expect(items.find((i) => i.number === 53)?.status).toBe("awaiting_decision");
+    expect(items.find((i) => i.number === 54)?.status).toBe("awaiting_decision");
+    // #55 moved to a new headSha on GitHub -> must NOT stamp old headSha as conflicted or post stale handoff.
+    expect(items.find((i) => i.number === 55)).toMatchObject({ status: "awaiting_decision", headSha: "sha_55", mergeable: null });
+  });
+
   it("warns when a takeover gate block has no matching REPO_PULSE_RESULT", async () => {
     begin();
     installFetch(

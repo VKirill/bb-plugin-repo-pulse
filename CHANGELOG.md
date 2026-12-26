@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.5 — 2026-12-26
+
+- Preserve confirmed PR merge conflicts (`mergeable: false` / `mergeableState: "dirty"`) on the same `headSha` when GitHub transiently returns `mergeable: null` / `"unknown"`, and re-query only that single PR via `recheck_mergeable` instead of launching any model when mergeability is unknown (aborting cleanly if the PR moved to a newer `headSha`).
+- Extend one-time startup recovery (`round-limit-recovery:v1`) to also recover legacy 0.11.3 PRs parked in `awaiting_decision` with `needs_owner` strictly due to hitting the final review round (confirmed plugin fit, no security/scope/owner-decision issues, open technical blockers or conflict), handing them off once to the author in `waiting` while leaving genuine owner/security/unclear escalations untouched.
+
 ## 0.11.4 — 2026-12-26
 
 - After `maxTakeoverRounds`, Repo Pulse now runs ONE finalizing round instead of parking in `awaiting_decision`: the fixer receives only open blocking findings (fix directly, or remove the offending part if a fix is large/risky without touching anything else), and the finalizing reviewer checks only closure of those `[id]` findings plus reproduced data-loss/security/core-flow defects in new lines.

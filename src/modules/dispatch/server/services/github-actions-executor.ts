@@ -150,17 +150,17 @@ export async function postAuthorReminder(
 
 const redactPublic = (v: string, max = 280) => sanitizeText(v, max).replace(/(?:[A-Za-z]:\\[^\s`'"()]+|\/(?:Users|home|private\/tmp|tmp|var\/folders)\/[^\s`'"()]+|\bthr_[a-z0-9]+\b)/gi, "[redacted]");
 
-export function buildAuthorHandoffComment(input: { author: string; headSha: string; reason: "takeoverRoundLimit" | "reviewRoundLimit"; openFindings?: Array<{ source: string; text: string }>; failedCheckNames?: string[] }): string {
+export function buildAuthorHandoffComment(input: { author: string; headSha: string; reason: "takeoverRoundLimit" | "reviewRoundLimit"; openFindings?: Array<{ source: string; text: string }>; failedCheckNames?: string[]; conflicted?: boolean }): string {
   const handle = sanitizeText(input.author.replace(/^@+/, ""), 64);
   const findings = (input.openFindings ?? []).slice(0, 10).map((f) => `- [${f.source}] ${redactPublic(f.text)}`);
   const checks = (input.failedCheckNames ?? []).map((n) => `- \`${redactPublic(n, 100)}\``).filter(Boolean).slice(0, 10);
   const intro = `${handle ? `Hi @${handle},` : "Hi,"} ${input.reason === "takeoverRoundLimit" ? `automated fix and review rounds for commit \`${shortSha(input.headSha)}\` are complete, but blocking items remain:` : `the automated review round limit was reached for commit \`${shortSha(input.headSha)}\` with blocking items remaining:`}`;
-  return [intro, ...(findings.length ? ["", ...findings] : []), ...(checks.length ? ["", "Failing checks:", ...checks] : []), "", "No further automated rounds will run on this commit. Push a new commit addressing these items to reset the round counters and restart automated review."].join("\n");
+  return [intro, ...(input.conflicted ? ["", "- Merge conflict with the base branch (please merge/rebase the latest base branch)."] : []), ...(findings.length ? ["", ...findings] : []), ...(checks.length ? ["", "Failing checks:", ...checks] : []), "", "No further automated rounds will run on this commit. Push a new commit addressing these items to reset the round counters and restart automated review."].join("\n");
 }
 
-export async function postAuthorHandoffComment(api: Pick<Github, "postIssueComment">, item: Pick<Item, "repo" | "number" | "author" | "headSha" | "roundLimitHandoffSha" | "reviewFindings" | "failedCheckNames">, reason: "takeoverRoundLimit" | "reviewRoundLimit") {
+export async function postAuthorHandoffComment(api: Pick<Github, "postIssueComment">, item: Pick<Item, "repo" | "number" | "author" | "headSha" | "roundLimitHandoffSha" | "reviewFindings" | "failedCheckNames" | "mergeable" | "mergeableState">, reason: "takeoverRoundLimit" | "reviewRoundLimit") {
   if (!item.headSha || item.roundLimitHandoffSha === item.headSha) return { posted: false };
-  const body = buildAuthorHandoffComment({ author: item.author, headSha: item.headSha, reason, openFindings: (item.reviewFindings ?? []).filter((f) => f.status === "open"), failedCheckNames: item.failedCheckNames });
+  const body = buildAuthorHandoffComment({ author: item.author, headSha: item.headSha, reason, openFindings: (item.reviewFindings ?? []).filter((f) => f.status === "open"), failedCheckNames: item.failedCheckNames, conflicted: isPrConflicted(item) });
   const result = await api.postIssueComment(item.repo, item.number, body);
   return { posted: true, commentId: result.id, commentUrl: result.html_url };
 }

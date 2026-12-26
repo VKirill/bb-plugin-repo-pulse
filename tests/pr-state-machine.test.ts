@@ -743,5 +743,17 @@ describe("decideNextPrAction", () => {
         }),
       ).toEqual({ kind: "skip" });
     });
+
+    it("returns recheck_mergeable instead of launching any model when mergeable is null/unknown", () => {
+      const cfg = makeConfig({ maintainerTakeover: true });
+      for (const item of [
+        makePr({ mergeable: null, mergeableState: "unknown" }),
+        makePr({ author: "owner", prChecksState: "failing", mergeable: null, mergeableState: "unknown" }),
+        makePr({ author: "external-dev", status: "waiting", lastReviewedSha: "abcdef1234567890", reviewVerdict: "request_changes", reviewRounds: 3, mergeable: null, mergeableState: "unknown" }),
+        makePr({ status: "awaiting_decision", lastReviewedSha: "abcdef1234567890", reviewVerdict: "needs_owner", riskReasons: ["checksAwaitingApproval"], mergeable: null, mergeableState: "unknown" }),
+      ]) {
+        expect(decideNextPrAction({ item, ignored: false, active: false, config: cfg })).toEqual({ kind: "recheck_mergeable", headSha: "abcdef1234567890" });
+      }
+    });
   });
 });

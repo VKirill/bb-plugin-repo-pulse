@@ -203,18 +203,8 @@ export function mergeItem(previous: Item | undefined, incoming: Item): Item {
     incomingReleaseFailedStep ?? previous.releaseFailedStep;
   const nextReleaseFailedError =
     incomingReleaseFailedError ?? previous.releaseFailedError;
-  const nextMergeable =
-    incomingMergeable !== undefined
-      ? incomingMergeable
-      : sameHeadSha
-        ? previous.mergeable
-        : undefined;
-  const nextMergeableState =
-    incomingMergeableState !== undefined
-      ? incomingMergeableState
-      : sameHeadSha
-        ? previous.mergeableState
-        : undefined;
+  const nextMergeable = typeof incomingMergeable === "boolean" ? incomingMergeable : sameHeadSha && previous.mergeable === false ? false : incomingMergeable !== undefined ? incomingMergeable : sameHeadSha ? previous.mergeable : undefined;
+  const nextMergeableState = incomingMergeableState && incomingMergeableState !== "unknown" ? incomingMergeableState : sameHeadSha && previous.mergeableState === "dirty" ? "dirty" : incomingMergeableState !== undefined ? incomingMergeableState : sameHeadSha ? previous.mergeableState : undefined;
 
   return {
     ...incomingBase,

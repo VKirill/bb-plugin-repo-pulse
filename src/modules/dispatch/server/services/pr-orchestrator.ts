@@ -1,4 +1,4 @@
-import type { Item } from "../../../activity/index";
+import { isPrConflicted, type Item } from "../../../activity/index";
 import { summarizePrChecks } from "../../../checks/index";
 import {
   decideNextPrAction,
@@ -461,7 +461,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
       await put({ ...base, status: "waiting", takeoverPending: false, roundLimitHandoffSha: headSha, riskReasons: cleanReasons });
       deps.logger?.info?.(`[orchestrator] Handed PR back to author after round limit: ${item.repo} #${item.number} reason=${reason} sha=${shortSha(headSha)}`);
     } catch (error) {
-      await put({ ...item, status: "waiting", takeoverPending: false, riskReasons: [...cleanReasons, reason] });
+      if (item.status !== "awaiting_decision") await put({ ...item, status: "waiting", takeoverPending: false, riskReasons: [...cleanReasons, reason] });
       deps.logger?.error?.(`[orchestrator] Author handoff comment failed: ${item.repo} #${item.number} reason=${errorMessage(error)}`);
     } finally {
       publish();
@@ -469,25 +469,48 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     }
   }
 
-  async function recoverRoundLimitParkedPrs(): Promise<Set<string>> {
-    const maxRounds = deps.getConfig().prAutomation.maxTakeoverRounds;
-    const recovered = new Set<string>();
-    const stored = await deps.kv.get<{ processedIds?: string[] }>(ROUND_LIMIT_RECOVERY_KEY);
-    const processed = new Set(Array.isArray(stored?.processedIds) ? stored.processedIds : []);
+  const isLegacyFinalRoundNeedsOwner = (item: Item, output: string | null | undefined, config: ReturnType<typeof deps.getConfig>) => {
+    const open = (item.reviewFindings ?? []).filter((f) => f.status === "open");
+    if (!output || !item.headSha || item.lastReviewedSha !== item.headSha || item.reviewVerdict !== "needs_owner" || (item.reviewRounds ?? 0) < config.prAutomation.maxReviewRounds || hasExternalProtectedPaths(item, config) || hasTakeoverVetoReason(item.riskReasons ?? []) || open.some((f) => f.source === "security") || !/(?:финальн\S*\s+(?:проверк|ревью|круг|раунд)|final\s+(?:round|review)|(?:круг|раунд|round)\s+\d+\/\d+)/i.test(output) || !/(?:функция подходит плагину|fits? the plugin|plugin fit[:\s]+(?:yes|ok|confirmed|good))/i.test(output) || /(?:не подходит|out of scope|not needed|нужна ли функция|решени[ея]\s+(?:о\s+\S+\s+остаётся\s+)?владельц|требует\s+решени[яе]\s+владельц|owner\s+decision|уязвимост|угроз\S*\s+безопасност|security\s+(?:risk|flaw|vulnerability|blocker))/i.test(output)) return false;
+    const gates = [...output.matchAll(/```aif-gate-result\s*([\s\S]*?)```/gi)].flatMap((m) => { try { return [JSON.parse(m[1])]; } catch { return []; } });
+    return !gates.some((g) => g?.gate === "security" && (g.blocking === true || g.status === "fail")) && (gates.some((g) => g?.gate === "review" && (g.blocking === true || g.status === "fail")) || /\bstill_blocking\b/i.test(output));
+  };
+  async function refreshMergeable(item: Item, github: () => Promise<GithubSession>): Promise<Item | undefined> {
+    const pull = await (await github()).api.getRaw(`/repos/${item.repo}/pulls/${item.number}`);
+    if (typeof pull?.head?.sha === "string" && pull.head.sha && pull.head.sha !== item.headSha) return undefined;
+    const m = typeof pull?.mergeable === "boolean" ? pull.mergeable : item.mergeable === false ? false : pull?.mergeable === null ? null : item.mergeable;
+    const ms = typeof pull?.mergeable_state === "string" && pull.mergeable_state ? pull.mergeable_state : undefined;
+    const updated: Item = { ...item, ...(m !== undefined ? { mergeable: m } : {}), ...(ms && ms !== "unknown" ? { mergeableState: ms } : item.mergeableState === "dirty" ? { mergeableState: "dirty" } : ms ? { mergeableState: ms } : {}) };
+    return await put(updated), updated;
+  }
+  async function recoverRoundLimitParkedPrs(github?: () => Promise<GithubSession>): Promise<Set<string>> {
+    const config = deps.getConfig(), recovered = new Set<string>(), stored = await deps.kv.get<{ processedIds?: string[] }>(ROUND_LIMIT_RECOVERY_KEY), processed = new Set(Array.isArray(stored?.processedIds) ? stored.processedIds : []);
+    let owned: GithubSession | null = null;
+    const ensureGithub = async () => (github ? github() : (owned ??= await createGithub(deps.lifecycle.signal)));
     for (const item of [...deps.items.values()]) {
-      if (processed.has(item.id) || item.kind !== "pr" || item.sourceRepo === "get-bb/marketplace" || item.closed || item.decision || item.status !== "awaiting_decision" || !(item.riskReasons ?? []).some((r) => r === "takeoverRoundLimit" || r === "reviewRoundLimit")) continue;
+      if (processed.has(item.id) || item.kind !== "pr" || item.sourceRepo === "get-bb/marketplace" || item.closed || item.decision || item.status !== "awaiting_decision") continue;
+      const hasLimit = (item.riskReasons ?? []).some((r) => r === "takeoverRoundLimit" || r === "reviewRoundLimit"), legacyOwner = !hasLimit && item.reviewVerdict === "needs_owner" && (item.reviewRounds ?? 0) >= config.prAutomation.maxReviewRounds;
+      if (!hasLimit && !legacyOwner) continue;
       let busy = false;
-      for (const tid of itemThreadIds(item)) {
-        try { if (isActiveThread((await deps.threads.get({ threadId: tid })).status)) { busy = true; break; } } catch {}
-      }
+      for (const tid of itemThreadIds(item)) { try { if (isActiveThread((await deps.threads.get({ threadId: tid })).status)) { busy = true; break; } } catch {} }
       if (busy) continue;
+      if (legacyOwner) {
+        const output = item.threadId ? await deps.threads.output({ threadId: item.threadId }).then((r) => r.output).catch(() => undefined) : undefined;
+        if (!item.headSha || !isLegacyFinalRoundNeedsOwner(item, output, config)) continue;
+        const r = item.mergeable === null || item.mergeableState === "unknown" ? await refreshMergeable(item, ensureGithub).catch(() => item) : item;
+        if (!r || (!(r.reviewFindings ?? []).some((f) => f.status === "open") && !isPrConflicted(r))) continue;
+        await handoffToAuthor({ ...r, reviewVerdict: "request_changes" }, item.headSha, "reviewRoundLimit", ensureGithub);
+        if (deps.items.get(item.id)?.roundLimitHandoffSha === item.headSha) processed.add(item.id);
+        continue;
+      }
       const { roundLimitHandoffSha: _h, lastTakeoverSha, ...base } = item;
-      await put({ ...base, ...(lastTakeoverSha && lastTakeoverSha !== item.headSha ? { lastTakeoverSha } : {}), ...(item.reviewVerdict === "needs_owner" ? { reviewVerdict: "request_changes" as const } : {}), status: "waiting", takeoverPending: false, takeoverRounds: Math.min(item.takeoverRounds ?? 0, maxRounds), riskReasons: (item.riskReasons ?? []).filter((r) => r !== "takeoverRoundLimit" && r !== "reviewRoundLimit") });
+      await put({ ...base, ...(lastTakeoverSha && lastTakeoverSha !== item.headSha ? { lastTakeoverSha } : {}), ...(item.reviewVerdict === "needs_owner" ? { reviewVerdict: "request_changes" as const } : {}), status: "waiting", takeoverPending: false, takeoverRounds: Math.min(item.takeoverRounds ?? 0, config.prAutomation.maxTakeoverRounds), riskReasons: (item.riskReasons ?? []).filter((r) => r !== "takeoverRoundLimit" && r !== "reviewRoundLimit") });
       processed.add(item.id);
       recovered.add(item.id);
       deps.logger?.info?.(`[orchestrator] Recovered round-limit parked PR once: ${item.repo} #${item.number} sha=${shortSha(item.headSha ?? "unknown")}`);
     }
-    if (recovered.size > 0) {
+    if (owned) try { await persistGithub(owned); } catch {}
+    if (processed.size > (stored?.processedIds?.length ?? 0)) {
       await deps.kv.set(ROUND_LIMIT_RECOVERY_KEY, { processedIds: [...processed] });
       publish();
     }
@@ -518,7 +541,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
 
     try {
       await recoverLegacyTakeoverBlockedPrs(github);
-      await recoverRoundLimitParkedPrs();
+      await recoverRoundLimitParkedPrs(github);
       const dispatchedItemIds = new Set<string>();
       const writerRepos = new Set<string>();
 
@@ -609,6 +632,16 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
           config,
         });
         if (decision.kind === "skip") continue;
+
+        if (decision.kind === "recheck_mergeable") {
+          try {
+            if (await itemBusy(item)) continue;
+            const r = await refreshMergeable(item, github);
+            if (r && isPrConflicted(r) && r.lastFeedbackSha !== decision.headSha && (await postScreeningComment((await github()).api, r, "conflict")).posted) await put({ ...r, lastFeedbackSha: decision.headSha, status: "waiting", waitingSince: r.waitingSince ?? new Date().toISOString() });
+            publish();
+          } catch (error) { deps.logger?.warn?.(`[orchestrator] Mergeable recheck failed: ${item.repo} #${item.number} reason=${errorMessage(error)}`); }
+          continue;
+        }
 
         if (decision.kind === "screen_comment") {
           try {

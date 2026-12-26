@@ -31,6 +31,7 @@ export type PrNextAction =
       reason: ScreeningReason;
       headSha: string;
     }
+  | { kind: "recheck_mergeable"; headSha: string }
   | {
       kind: "author_reminder";
       headSha: string;
@@ -149,6 +150,7 @@ export function decideNextPrAction(
   const isOwner = isOwnerAuthor(item.author, config.owner);
   const externalProtected = hasExternalProtectedPaths(item, config);
   const conflicted = isPrConflicted(item);
+  const mergeableUnknown = !conflicted && (item.mergeable === null || item.mergeableState === "unknown");
   const takeoverAllowed =
     config.prAutomation.maintainerTakeover &&
     !externalProtected &&
@@ -162,7 +164,9 @@ export function decideNextPrAction(
   ): PrNextAction =>
     takeoverRounds > config.prAutomation.maxTakeoverRounds
       ? { kind: "handoff_author", headSha, reason: "takeoverRoundLimit", rereviewPatch }
-      : { kind: "maintainer_takeover", headSha, reason, fromFailure, rereviewPatch, takeoverRounds, finalizing: takeoverRounds === config.prAutomation.maxTakeoverRounds };
+      : mergeableUnknown
+        ? { kind: "recheck_mergeable", headSha }
+        : { kind: "maintainer_takeover", headSha, reason, fromFailure, rereviewPatch, takeoverRounds, finalizing: takeoverRounds === config.prAutomation.maxTakeoverRounds };
 
   const policyRisk = evaluatePrRisk({
     author: item.author,
@@ -200,6 +204,7 @@ export function decideNextPrAction(
       config.prAutomation,
     )
   ) {
+    if (mergeableUnknown) return { kind: "recheck_mergeable", headSha };
     return {
       kind: "review",
       headSha,
@@ -270,6 +275,7 @@ export function decideNextPrAction(
       config.prAutomation,
     )
   ) {
+    if (mergeableUnknown) return { kind: "recheck_mergeable", headSha };
     if (reviewRoundLimitReached(item.reviewRounds, config.prAutomation)) {
       return takeoverAllowed
         ? tryTakeover("reviewRoundLimit", false)
