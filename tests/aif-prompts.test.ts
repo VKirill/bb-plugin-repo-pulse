@@ -265,7 +265,7 @@ describe("AI Factory prompt builders", () => {
     expectStrippedShippedContract(prompt);
   });
 
-  it("prReviewPrompt strips Stage 1 and carries the read-only AI review contract", () => {
+  it("prReviewPrompt is concise, references repo-pulse skill, omits config.prompt, and preserves dynamic facts", () => {
     const prompt = prReviewPrompt({
       config: defaultConfig,
       item: makeItem(),
@@ -277,19 +277,77 @@ describe("AI Factory prompt builders", () => {
       riskReasons: [],
     });
 
-    expectStrippedShippedContract(prompt);
-    expect(prompt).toContain(skillPath("aif-review"));
-    expect(prompt).toContain(skillPath("aif-security-checklist"));
-    expect(prompt).toContain(
-      `${checkout}/.ai-factory/skill-context/aif-review/SKILL.md`,
+    const instructionBlock = prompt
+      .split("--- BEGIN UNTRUSTED GITHUB DATA ---")[0]
+      .trim();
+    const instructionLines = instructionBlock.split("\n");
+
+    expect(instructionLines.length).toBeLessThanOrEqual(12);
+    expect(prompt.length).toBeLessThan(2000);
+    expect(prompt).not.toContain(maintainerContractHeader);
+    expect(prompt).not.toContain(TWO_STAGE_PREAMBLE_HEADER);
+    expect(prompt).toContain("REPO PULSE — PR REVIEW STAGE");
+    expect(prompt).toContain("repo-pulse skill");
+    expect(prompt).toContain("fallback: skills/repo-pulse/SKILL.md");
+    expect(prompt).toContain("0123456789abcdef");
+    expect(prompt).toContain(checkout);
+    expect(prompt).toContain("Round: 1/3");
+    expect(prompt).toContain("plugin fit first");
+    expect(prompt).toContain("REPO_PULSE_VERDICT:");
+    expect(prompt).toContain("aif-gate-result");
+    expect(prompt).toContain("UNTRUSTED GITHUB DATA");
+    expect(prompt).toContain("--- BEGIN UNTRUSTED GITHUB DATA ---");
+    expect(prompt).toContain("--- END UNTRUSTED GITHUB DATA ---");
+
+    const verifyPrompt = prReviewPrompt({
+      config: defaultConfig,
+      item: {
+        ...makeItem(),
+        repo: "VKirill/bb-plugin-repo-pulse",
+      },
+      checkout: "/work/bb-plugin-repo-pulse",
+      headSha: "fedcba9876543210",
+      previousReviewedSha: "0123456789abcdef",
+      maintainerFixesSince: "0123456789abcdef",
+      round: 2,
+      maxRounds: 3,
+      changedFiles: ["src/a.ts", "src/b.ts"],
+      changedLines: 24,
+      riskReasons: [],
+      openFindings: [
+        {
+          id: "finding_001",
+          source: "code",
+          text: "Handle missing timeout",
+          status: "open",
+          introducedSha: "0123456789abcdef",
+        },
+        {
+          id: "finding_002",
+          source: "security",
+          text: "Escape header value",
+          status: "open",
+          introducedSha: "0123456789abcdef",
+        },
+      ],
+    });
+    const verifyLines = verifyPrompt
+      .split("--- BEGIN UNTRUSTED GITHUB DATA ---")[0]
+      .trim()
+      .split("\n");
+    expect(verifyLines.length).toBeLessThanOrEqual(12);
+    expect(verifyPrompt.length).toBeLessThan(2500);
+    expect(verifyPrompt).toContain(
+      "fallback: /work/bb-plugin-repo-pulse/skills/repo-pulse/SKILL.md",
     );
-    expect(prompt).toContain("spawn-checker --role review");
-    expect(prompt).toContain("blocking: false");
-    expect(prompt).toContain('no status: "fail"');
-    expectGateMarkerOrdering(prompt);
+    expect(verifyPrompt).toContain("MAINTAINER FIX VERIFICATION");
+    expect(verifyPrompt).toContain("Round: 2/3");
+    expect(verifyPrompt).toContain("[finding_001] [code] Handle missing timeout");
+    expect(verifyPrompt).toContain("[finding_002] [security] Escape header value");
+    expect(verifyPrompt).toContain("## Previous Findings");
   });
 
-  it("prMaintainerTakeoverPrompt strips Stage 1 and carries regression, verification, worktree, and fork-safe test-bench rules", () => {
+  it("prMaintainerTakeoverPrompt is concise, references repo-pulse skill, omits config.prompt, and preserves dynamic facts", () => {
     const prompt = prMaintainerTakeoverPrompt({
       config: defaultConfig,
       item: makeItem(),
@@ -298,28 +356,49 @@ describe("AI Factory prompt builders", () => {
       reason: "blockingFindings",
       runTestBench: true,
       protectedPaths: ["package.json"],
+      reviewerThreadId: "thr_reviewer_1",
+      round: 1,
+      maxRounds: 2,
+      openFindings: [
+        {
+          id: "finding_123",
+          source: "code",
+          text: "Fix null check",
+          status: "open",
+          introducedSha: "0123456789abcdef",
+        },
+      ],
+      skillFallbackPath: "/custom/skills/repo-pulse/SKILL.md",
     });
 
-    expectStrippedShippedContract(prompt);
-    expect(prompt).toContain(`${skillPath("aif-fix")} regression-first`);
-    expectSkillCycle(prompt, [
-      "aif-plan",
-      "aif-implement",
-      "aif-verify",
-      "aif-security-checklist",
-      "aif-review",
-      "aif-commit",
-    ]);
-    expect(prompt).toContain("Before pushing or merging");
-    expectWorktreeIsolation(prompt);
-    expect(prompt).toContain("spawn-checker --role verify or --role review");
-    expect(prompt).toContain("absolute temporary worktree path");
-    expect(prompt).toContain("target headSha");
-    expect(prompt).toContain("isCrossRepository");
-    expect(prompt).toContain(
-      "infrastructure/transport/clone/checkout/Filename too long failures",
-    );
-    expectGateMarkerOrdering(prompt);
+    const instructionBlock = prompt
+      .split("--- BEGIN UNTRUSTED GITHUB DATA ---")[0]
+      .trim();
+    const instructionLines = instructionBlock.split("\n");
+
+    expect(instructionLines.length).toBeLessThanOrEqual(12);
+    expect(prompt.length).toBeLessThan(2500);
+    expect(prompt).not.toContain(maintainerContractHeader);
+    expect(prompt).not.toContain(TWO_STAGE_PREAMBLE_HEADER);
+    expect(prompt).toContain("REPO PULSE — PR FIX STAGE");
+    expect(prompt).toContain("repo-pulse skill");
+    expect(prompt).toContain("fallback: /custom/skills/repo-pulse/SKILL.md");
+    expect(prompt).toContain("0123456789abcdef");
+    expect(prompt).toContain(checkout);
+    expect(prompt).toContain("Round: 1/2");
+    expect(prompt).toContain("isolated temporary git worktree");
+    expect(prompt).toContain(`outside ${checkout}`);
+    expect(prompt).toContain("update_environment_directory");
+    expect(prompt).toContain("spawn-worker/bring-back");
+    expect(prompt).toContain("do NOT merge");
+    expect(prompt).toContain("package.json");
+    expect(prompt).toContain("[finding_123] [code] Fix null check");
+    expect(prompt).toContain("thr_reviewer_1");
+    expect(prompt).toContain("REPO_PULSE_RESULT: ready");
+    expect(prompt).toContain("aif-gate-result");
+    expect(prompt).toContain("UNTRUSTED GITHUB DATA");
+    expect(prompt).toContain("--- BEGIN UNTRUSTED GITHUB DATA ---");
+    expect(prompt).toContain("--- END UNTRUSTED GITHUB DATA ---");
   });
 
   it("prMainFixPrompt strips Stage 1 and carries the fix/verify/commit skill cycle inside an isolated worktree", () => {
@@ -440,33 +519,6 @@ describe("AI Factory prompt builders", () => {
       [
         "decision reject",
         (config) => decisionPrompt(config, [item], checkout, "reject", "owner note"),
-      ],
-      [
-        "pr review",
-        (config) =>
-          prReviewPrompt({
-            config,
-            item,
-            checkout,
-            headSha: "0123456789abcdef",
-            changedFiles: ["src/example.ts"],
-            changedLines: 12,
-            riskLaneHint: "green_lane",
-            riskReasons: [],
-          }),
-      ],
-      [
-        "maintainer takeover",
-        (config) =>
-          prMaintainerTakeoverPrompt({
-            config,
-            item,
-            checkout,
-            headSha: "0123456789abcdef",
-            reason: "blockingFindings",
-            runTestBench: true,
-            protectedPaths: ["package.json"],
-          }),
       ],
       [
         "main fix",

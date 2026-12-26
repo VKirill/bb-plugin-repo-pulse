@@ -275,7 +275,7 @@ it("shows the core hourly budget, hides healthy search, and labels only exhauste
   }
 });
 
-it("renders PR check, risk lane, review verdict, and PR group pills", async () => {
+it("renders PR check, review verdict, and PR group pills without legacy risk lane pills", async () => {
   document.documentElement.lang = "ru-RU";
   const app = await loadPluginApp(() => import("../app"));
   const base = {
@@ -363,8 +363,8 @@ it("renders PR check, risk lane, review verdict, and PR group pills", async () =
     await slot.findByRole("heading", { name: "owner/plugin" });
     expect(await slot.findByText(ru.prChecksPassing)).toBeTruthy();
     expect(await slot.findByText(ru.prChecksPending)).toBeTruthy();
-    expect(await slot.findByText(ru.laneGreen)).toBeTruthy();
-    expect(await slot.findByText(ru.laneYellow)).toBeTruthy();
+    expect(slot.queryByText("Зелёный коридор")).toBeNull();
+    expect(slot.queryByText("Нужно одобрение")).toBeNull();
     expect(await slot.findByText(ru.verdictApproveAuto)).toBeTruthy();
     expect(await slot.findByText(ru.verdictNeedsOwner)).toBeTruthy();
     expect(
@@ -376,7 +376,7 @@ it("renders PR check, risk lane, review verdict, and PR group pills", async () =
   }
 });
 
-it("renders PR automation settings and saves updated values", async () => {
+it("renders simplified PR automation settings, omits removed controls, and saves updated values", async () => {
   document.documentElement.lang = "ru-RU";
   const app = await loadPluginApp(() => import("../app"));
   const initial = configSchema.parse({});
@@ -420,9 +420,43 @@ it("renders PR automation settings and saves updated values", async () => {
     expect(slot.getByLabelText(ru.trustedAuthors)).toBeTruthy();
     expect(slot.getByLabelText(ru.protectedPaths)).toBeTruthy();
 
+    // Removed controls must not exist
+    expect(document.getElementById("rp-pr-autoMergeGreenLane")).toBeNull();
+    expect(
+      document.getElementById("rp-pr-allowUntrustedGreenLane"),
+    ).toBeNull();
+    expect(document.getElementById("rp-pr-autoFixMainFailures")).toBeNull();
+    expect(
+      document.getElementById("rp-max-auto-merge-changed-lines"),
+    ).toBeNull();
+    expect(document.getElementById("rp-review-strategy")).toBeNull();
+
+    // New simplified pipeline numeric inputs render with defaults
+    expect(
+      (slot.getByLabelText(ru.dailyModelRunsLimit) as HTMLInputElement).value,
+    ).toBe("20");
+    expect(
+      (slot.getByLabelText(ru.authorReminderHours) as HTMLInputElement).value,
+    ).toBe("24");
+    expect(
+      (slot.getByLabelText(ru.authorTakeoverHours) as HTMLInputElement).value,
+    ).toBe("48");
+    expect(
+      (slot.getByLabelText(ru.maxTakeoverRounds) as HTMLInputElement).value,
+    ).toBe("2");
+
     fireEvent.change(groupName, { target: { value: "Reviewed PR" } });
-    fireEvent.change(slot.getByLabelText(ru.maxAutoMergeChangedLines), {
-      target: { value: "123" },
+    fireEvent.change(slot.getByLabelText(ru.dailyModelRunsLimit), {
+      target: { value: "35" },
+    });
+    fireEvent.change(slot.getByLabelText(ru.authorReminderHours), {
+      target: { value: "12" },
+    });
+    fireEvent.change(slot.getByLabelText(ru.authorTakeoverHours), {
+      target: { value: "72" },
+    });
+    fireEvent.change(slot.getByLabelText(ru.maxTakeoverRounds), {
+      target: { value: "4" },
     });
     fireEvent.change(slot.getByLabelText(ru.trustedAuthors), {
       target: { value: "alice\nbob" },
@@ -430,7 +464,6 @@ it("renders PR automation settings and saves updated values", async () => {
     fireEvent.change(slot.getByLabelText(ru.protectedPaths), {
       target: { value: ".github/workflows/\ncustom/secret.txt" },
     });
-    fireEvent.click(slot.getByRole("switch", { name: ru.autoMergeGreenLane }));
     fireEvent.click(slot.getByRole("button", { name: ru.save }));
 
     await waitFor(() => {
@@ -445,14 +478,15 @@ it("renders PR automation settings and saves updated values", async () => {
     ) as any;
     expect(saveCall.input.prAutomation).toMatchObject({
       prGroupName: "Reviewed PR",
-      autoMergeGreenLane: false,
       autoReviewOnGreen: true,
       autoFeedbackOnFailure: true,
       runTestBenchBeforeMerge: true,
+      dailyModelRunsLimit: 35,
+      authorReminderHours: 12,
+      authorTakeoverHours: 72,
+      maxTakeoverRounds: 4,
       trustedAuthors: ["alice", "bob"],
-      maxAutoMergeChangedLines: 123,
       protectedPaths: [".github/workflows/", "custom/secret.txt"],
-      reviewStrategy: "closure_first",
     });
   } finally {
     slot.lifecycle.unmount();
@@ -460,7 +494,7 @@ it("renders PR automation settings and saves updated values", async () => {
   }
 });
 
-it("renders review strategy label and PR structured findings pills for open and resolved blockers", async () => {
+it("renders PR structured findings pills for open and resolved blockers", async () => {
   document.documentElement.lang = "ru-RU";
   const app = await loadPluginApp(() => import("../app"));
   const slot = renderSlot(
@@ -542,8 +576,177 @@ it("renders review strategy label and PR structured findings pills for open and 
     fireEvent.click(await slot.findByRole("button", { name: ru.all }));
     await slot.findByText("Открыто блокеров: 1");
     await slot.findByText("Все блокеры закрыты (2)");
-    fireEvent.click(slot.getByRole("button", { name: ru.settings }));
-    await slot.findByLabelText(ru.reviewStrategy);
+  } finally {
+    slot.lifecycle.unmount();
+    document.documentElement.lang = "en";
+  }
+});
+
+it("renders daily budget paused banner and calls resume_daily_budget on Continue today", async () => {
+  document.documentElement.lang = "ru-RU";
+  const app = await loadPluginApp(() => import("../app"));
+  const toastSuccess = vi.spyOn(toast, "success");
+  const toastWarning = vi.spyOn(toast, "warning");
+  const slot = renderSlot(
+    app.navPanels[0],
+    { subPath: "" },
+    {
+      rpc: {
+        list: () => ({
+          items: [],
+          count: 0,
+          lastCheck: null,
+          errors: [],
+          authenticated: true,
+          remaining: 100,
+          modelBudget: {
+            date: "2026-12-26",
+            used: 20,
+            limit: 20,
+            effectiveLimit: 20,
+            paused: true,
+          },
+        }),
+        config: () => configSchema.parse({}),
+        routes: () => ({ sections: [], routes: [] }),
+        resume_daily_budget: () => ({
+          date: "2026-12-26",
+          used: 20,
+          limit: 20,
+          effectiveLimit: 30,
+          paused: false,
+        }),
+      },
+    },
+  );
+  const overlay = renderSlot(app.appOverlays[0], {});
+  try {
+    const statusPill = await slot.findByTestId("daily-budget-status");
+    expect(statusPill.textContent).toBe(
+      ru.dailyBudgetStatus.replace("{used}", "20").replace("{limit}", "20"),
+    );
+    const banner = await slot.findByTestId("daily-budget-banner");
+    expect(banner.textContent).toContain(
+      ru.budgetReachedHint.replace("{used}", "20").replace("{limit}", "20"),
+    );
+    const resumeButton = slot.getByRole("button", {
+      name: ru.resumeDailyBudget,
+    });
+    fireEvent.click(resumeButton);
+    await waitFor(() => {
+      expect(
+        slot.inspection.rpcCalls.some(
+          (call: any) => call.method === "resume_daily_budget",
+        ),
+      ).toBe(true);
+    });
+    expect(toastSuccess).toHaveBeenCalledWith(
+      ru.budgetResumed.replace("{limit}", "30"),
+    );
+
+    await overlay.behavior.emitRealtime("budget-reached", {
+      used: 20,
+      effectiveLimit: 20,
+      date: "2026-12-26",
+    });
+    expect(toastWarning).toHaveBeenCalledWith(
+      ru.budgetReachedHint.replace("{used}", "20").replace("{limit}", "20"),
+    );
+  } finally {
+    overlay.lifecycle.unmount();
+    slot.lifecycle.unmount();
+    toastSuccess.mockRestore();
+    toastWarning.mockRestore();
+    document.documentElement.lang = "en";
+  }
+});
+
+it("renders SHA-pinned Approve merge button for protected external PRs and calls approve_protected_merge", async () => {
+  document.documentElement.lang = "ru-RU";
+  const app = await loadPluginApp(() => import("../app"));
+  const slot = renderSlot(
+    app.navPanels[0],
+    { subPath: "" },
+    {
+      rpc: {
+        list: () => ({
+          items: [
+            {
+              id: "pr-protected",
+              repo: "VKirill/plugin",
+              kind: "pr",
+              number: 42,
+              author: "external-contributor",
+              title: "Update CI workflow",
+              url: "https://github.com/VKirill/plugin/pull/42",
+              updated: "2026-12-26T00:00:00Z",
+              fingerprint: "fp-protected",
+              closed: false,
+              status: "awaiting_decision",
+              reviewVerdict: "approve_auto",
+              headSha: "deadbeef1234567890",
+              riskReasons: ["protectedPath:.github/workflows/ci.yml"],
+            },
+            {
+              id: "pr-unprotected",
+              repo: "VKirill/plugin",
+              kind: "pr",
+              number: 43,
+              author: "external-contributor",
+              title: "Regular PR",
+              url: "https://github.com/VKirill/plugin/pull/43",
+              updated: "2026-12-26T00:01:00Z",
+              fingerprint: "fp-unprotected",
+              closed: false,
+              status: "awaiting_decision",
+              reviewVerdict: "approve_auto",
+              headSha: "cafebabe00001111",
+              riskReasons: [],
+            },
+          ],
+          count: 2,
+          lastCheck: null,
+          errors: [],
+          authenticated: true,
+          remaining: 100,
+        }),
+        config: () => configSchema.parse({}),
+        routes: () => ({ sections: [], routes: [] }),
+        approve_protected_merge: (input: { id: string; headSha: string }) => ({
+          id: input.id,
+          repo: "VKirill/plugin",
+          kind: "pr",
+          number: 42,
+          author: "external-contributor",
+          title: "Update CI workflow",
+          url: "https://github.com/VKirill/plugin/pull/42",
+          updated: "2026-12-26T00:00:00Z",
+          fingerprint: "fp-protected",
+          closed: false,
+          status: "awaiting_decision",
+          reviewVerdict: "approve_auto",
+          headSha: input.headSha,
+          ownerApprovedMergeSha: input.headSha,
+        }),
+      },
+    },
+  );
+  try {
+    const approveButtons = await slot.findAllByRole("button", {
+      name: ru.approveProtectedMerge,
+    });
+    expect(approveButtons).toHaveLength(1);
+    fireEvent.click(approveButtons[0]);
+    await waitFor(() => {
+      expect(
+        slot.inspection.rpcCalls.some(
+          (call: any) =>
+            call.method === "approve_protected_merge" &&
+            call.input.id === "pr-protected" &&
+            call.input.headSha === "deadbeef1234567890",
+        ),
+      ).toBe(true);
+    });
   } finally {
     slot.lifecycle.unmount();
     document.documentElement.lang = "en";

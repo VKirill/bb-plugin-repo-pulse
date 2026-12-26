@@ -154,42 +154,44 @@ export const en = {
   autoReviewOnGreen: "Auto-review when checks pass",
   reviewWhenNoChecks: "Auto-review PRs when repo has no CI checks",
   autoFeedbackOnFailure: "Auto-reply when checks fail",
-  autoMergeGreenLane: "Auto-merge low-risk PRs (Green lane)",
-  autoReleaseAfterMerge: "Auto-release new version after Green-lane merge",
+  autoReleaseAfterMerge: "Auto-release new version after merge",
   autoReleaseOnMergedPr: "Auto-release when any tracked PR is merged",
-  allowUntrustedGreenLane:
-    "Allow clean external PRs in Green lane (requires 3-OS CI, AI review and no protected paths)",
   runTestBenchBeforeMerge: "Run 3-OS test-bench before merge",
-  autoFixMainFailures:
-    "Auto-fix a failing default branch through a separate PR",
   maintainerTakeover:
     "Finish PRs as maintainer: fix blockers and failing checks, verify on 3 OS, merge and release without sending work back to the author",
   autoIssues:
     "Issue autopilot: answer or close already-fixed issues, fix bugs through a verified PR, merge, release and close without waiting for the owner",
+  dailyModelRunsLimit: "Daily model run limit (emergency fuse)",
+  authorReminderHours: "Author reminder delay (hours)",
+  authorTakeoverHours: "Agent takeover delay (hours)",
   maxReviewRounds:
     "Max automated review rounds per PR before the owner decides",
-  reviewStrategy: "Re-review strategy (AI Factory)",
-  reviewStrategyClosureFirst:
-    "Closure first (verify closed blockers, no moving goalposts)",
-  reviewStrategySearchThenClose:
-    "Search then close (search rounds 1..N-1, strict closure on final)",
-  reviewStrategyFullReReview: "Full re-review (scan full diff every round)",
+  maxTakeoverRounds: "Max fixer rounds per PR",
   openFindingsCount: "{count} open blockers",
   allFindingsResolved: "All {count} blockers closed",
   trustedAuthors:
     "Trusted authors (one GitHub login per line; owner is always trusted)",
-  maxAutoMergeChangedLines: "Max changed lines for auto-merge",
   protectedPaths: "Protected paths requiring owner approval (one per line)",
   prChecksPassing: "Checks passing",
   prChecksFailing: "Checks failing",
   prChecksPending: "Checks pending",
   prChecksNone: "No CI checks",
   prChecksAwaitingApproval: "Checks await approval",
-  laneGreen: "Green lane",
-  laneYellow: "Owner approval",
   verdictApproveAuto: "Review: approved",
   verdictRequestChanges: "Review: changes requested",
   verdictNeedsOwner: "Review: needs owner",
+  dailyBudgetStatus: "Daily model runs: {used}/{limit}",
+  budgetReachedHint:
+    "Daily model run limit reached ({used}/{limit}). Queued PRs are waiting.",
+  resumeDailyBudget: "Continue today",
+  budgetResumed: "Daily model run limit extended to {limit} for today.",
+  approveProtectedMerge: "Approve merge",
+  protectedMergeApproved: "Merge approved for this commit.",
+  headShaMismatch:
+    "The PR head commit changed. Review the latest commit before approving merge.",
+  reviewNotApproved: "This PR has not passed automated review.",
+  openFindings: "Open review blockers must be resolved before merge.",
+  checksNotPassing: "PR checks are not passing yet.",
 };
 export const ru: Record<keyof typeof en, string> = {
   analysis: "Анализ",
@@ -346,32 +348,23 @@ export const ru: Record<keyof typeof en, string> = {
   autoReviewOnGreen: "Авторевью при зелёных проверках",
   reviewWhenNoChecks: "Авторевью, если в репозитории нет проверок CI",
   autoFeedbackOnFailure: "Автоответ при падении проверок",
-  autoMergeGreenLane: "Автослияние безопасных изменений (зелёный коридор)",
-  autoReleaseAfterMerge: "Автовыпуск новой версии после автослияния",
+  autoReleaseAfterMerge: "Автовыпуск новой версии после слияния",
   autoReleaseOnMergedPr: "Автовыпуск новой версии после слияния любого отслеживаемого PR",
-  allowUntrustedGreenLane:
-    "Допускать чистые внешние PR в зелёный коридор (нужны проверки 3 систем, ревью и без защищённых путей)",
   runTestBenchBeforeMerge: "Запускать test-bench на 3 системах перед слиянием",
-  autoFixMainFailures:
-    "Автоматически чинить сломанную главную ветку через отдельный запрос на слияние",
   maintainerTakeover:
     "Доводить запросы самим: исправлять замечания и упавшие проверки, проверять на 3 системах, сливать и выпускать версию, не возвращая работу автору",
   autoIssues:
     "Автопилот обращений: отвечать и закрывать уже решённые, чинить ошибки через проверенный запрос на слияние, сливать, выпускать и закрывать без ожидания владельца",
+  dailyModelRunsLimit: "Дневной лимит запусков моделей (предохранитель)",
+  authorReminderHours: "Напоминание автору через (часов)",
+  authorTakeoverHours: "Подключение нашего агента через (часов)",
   maxReviewRounds:
     "Максимум автоматических раундов ревью на один запрос, дальше решает владелец",
-  reviewStrategy: "Стратегия повторного ревью (AI Factory)",
-  reviewStrategyClosureFirst:
-    "Сначала закрытие (проверять закрытие блокеров без новых придирок)",
-  reviewStrategySearchThenClose:
-    "Поиск → закрытие (поиск на кругах 1..N-1, закрытие на последнем)",
-  reviewStrategyFullReReview:
-    "Полный пересмотр (искать по всему diff на каждом круге)",
+  maxTakeoverRounds: "Максимум кругов исправлений на PR",
   openFindingsCount: "Открыто блокеров: {count}",
   allFindingsResolved: "Все блокеры закрыты ({count})",
   trustedAuthors:
     "Доверенные авторы (по одному логину GitHub в строке; владелец всегда доверенный)",
-  maxAutoMergeChangedLines: "Максимум изменённых строк для автослияния",
   protectedPaths:
     "Защищённые пути, требующие одобрения владельца (по одному в строке)",
   prChecksPassing: "Проверки зелёные",
@@ -379,9 +372,19 @@ export const ru: Record<keyof typeof en, string> = {
   prChecksPending: "Проверки идут",
   prChecksNone: "Без проверок CI",
   prChecksAwaitingApproval: "Проверки ждут одобрения",
-  laneGreen: "Зелёный коридор",
-  laneYellow: "Нужно одобрение",
   verdictApproveAuto: "Ревью: одобрено",
   verdictRequestChanges: "Ревью: нужны правки",
   verdictNeedsOwner: "Ревью: нужен владелец",
+  dailyBudgetStatus: "Запуски моделей сегодня: {used}/{limit}",
+  budgetReachedHint:
+    "Достигнут дневной лимит запусков моделей ({used}/{limit}). Очередь PR на паузе.",
+  resumeDailyBudget: "Продолжить сегодня",
+  budgetResumed: "Дневной лимит запусков моделей продлён до {limit} на сегодня.",
+  approveProtectedMerge: "Разрешить слияние",
+  protectedMergeApproved: "Слияние одобрено для этого коммита.",
+  headShaMismatch:
+    "Коммит PR изменился. Проверьте новый коммит перед одобрением слияния.",
+  reviewNotApproved: "Этот PR ещё не прошёл автоматическое ревью.",
+  openFindings: "Перед слиянием нужно закрыть открытые замечания ревью.",
+  checksNotPassing: "Проверки PR ещё не зелёные.",
 };

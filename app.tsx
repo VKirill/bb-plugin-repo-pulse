@@ -44,6 +44,13 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import "./app.css";
+type ModelBudget = {
+  date: string;
+  used: number;
+  limit: number;
+  effectiveLimit: number;
+  paused: boolean;
+};
 type Snapshot = {
   items: Item[];
   count: number;
@@ -54,6 +61,7 @@ type Snapshot = {
   limits?: RateLimits;
   nextCheck?: string | null;
   timeZone?: string;
+  modelBudget?: ModelBudget;
 };
 function usePulse() {
   const rpc = useRpc<typeof rpcContract>();
@@ -87,6 +95,14 @@ function Notifications() {
       `${t.notification}: ${Number((payload as { count?: number })?.count ?? 1)}`,
     );
   });
+  useRealtime("budget-reached", (payload) => {
+    const data = payload as { used?: number; effectiveLimit?: number } | null;
+    toast.warning(
+      t.budgetReachedHint
+        .replace("{used}", String(Number(data?.used ?? 0)))
+        .replace("{limit}", String(Number(data?.effectiveLimit ?? 0))),
+    );
+  });
   return null;
 }
 const kindKeys = {
@@ -108,13 +124,6 @@ const prCheckPills: Record<
   failing: { key: "prChecksFailing", className: "rp-pill-danger" },
   pending: { key: "prChecksPending", className: "rp-pill-neutral" },
   none: { key: "prChecksNone", className: "rp-pill-neutral" },
-};
-const riskLanePills: Record<
-  NonNullable<Item["riskLane"]>,
-  { key: keyof typeof en; className: string }
-> = {
-  green_lane: { key: "laneGreen", className: "rp-pill-success" },
-  yellow_lane: { key: "laneYellow", className: "rp-pill-warning" },
 };
 const reviewVerdictPills: Record<
   NonNullable<Item["reviewVerdict"]>,
@@ -355,12 +364,9 @@ function Settings({
             ["autoReviewOnGreen", t.autoReviewOnGreen],
             ["reviewWhenNoChecks", t.reviewWhenNoChecks],
             ["autoFeedbackOnFailure", t.autoFeedbackOnFailure],
-            ["autoMergeGreenLane", t.autoMergeGreenLane],
             ["autoReleaseAfterMerge", t.autoReleaseAfterMerge],
             ["autoReleaseOnMergedPr", t.autoReleaseOnMergedPr],
-            ["allowUntrustedGreenLane", t.allowUntrustedGreenLane],
             ["runTestBenchBeforeMerge", t.runTestBenchBeforeMerge],
-            ["autoFixMainFailures", t.autoFixMainFailures],
             ["maintainerTakeover", t.maintainerTakeover],
             ["autoIssues", t.autoIssues],
           ] as const
@@ -385,49 +391,49 @@ function Settings({
           />
         </div>
         <div>
-          <Label htmlFor="rp-max-auto-merge-changed-lines">
-            {t.maxAutoMergeChangedLines}
+          <Label htmlFor="rp-daily-model-runs-limit">
+            {t.dailyModelRunsLimit}
           </Label>
           <Input
-            id="rp-max-auto-merge-changed-lines"
+            id="rp-daily-model-runs-limit"
             type="number"
             min={1}
-            max={10000}
-            value={config.prAutomation.maxAutoMergeChangedLines}
+            max={500}
+            value={config.prAutomation.dailyModelRunsLimit}
             onChange={(e) =>
-              changePrAutomation(
-                "maxAutoMergeChangedLines",
-                Number(e.target.value),
-              )
+              changePrAutomation("dailyModelRunsLimit", Number(e.target.value))
             }
           />
         </div>
         <div>
-          <Label htmlFor="rp-review-strategy">{t.reviewStrategy}</Label>
-          <Select
-            value={config.prAutomation.reviewStrategy}
-            onValueChange={(value) =>
-              changePrAutomation(
-                "reviewStrategy",
-                value as Config["prAutomation"]["reviewStrategy"],
-              )
+          <Label htmlFor="rp-author-reminder-hours">
+            {t.authorReminderHours}
+          </Label>
+          <Input
+            id="rp-author-reminder-hours"
+            type="number"
+            min={1}
+            max={336}
+            value={config.prAutomation.authorReminderHours}
+            onChange={(e) =>
+              changePrAutomation("authorReminderHours", Number(e.target.value))
             }
-          >
-            <SelectTrigger id="rp-review-strategy">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="closure_first">
-                {t.reviewStrategyClosureFirst}
-              </SelectItem>
-              <SelectItem value="search_then_close">
-                {t.reviewStrategySearchThenClose}
-              </SelectItem>
-              <SelectItem value="full_re_review">
-                {t.reviewStrategyFullReReview}
-              </SelectItem>
-            </SelectContent>
-          </Select>
+          />
+        </div>
+        <div>
+          <Label htmlFor="rp-author-takeover-hours">
+            {t.authorTakeoverHours}
+          </Label>
+          <Input
+            id="rp-author-takeover-hours"
+            type="number"
+            min={1}
+            max={720}
+            value={config.prAutomation.authorTakeoverHours}
+            onChange={(e) =>
+              changePrAutomation("authorTakeoverHours", Number(e.target.value))
+            }
+          />
         </div>
         <div>
           <Label htmlFor="rp-max-review-rounds">{t.maxReviewRounds}</Label>
@@ -439,6 +445,19 @@ function Settings({
             value={config.prAutomation.maxReviewRounds}
             onChange={(e) =>
               changePrAutomation("maxReviewRounds", Number(e.target.value))
+            }
+          />
+        </div>
+        <div>
+          <Label htmlFor="rp-max-takeover-rounds">{t.maxTakeoverRounds}</Label>
+          <Input
+            id="rp-max-takeover-rounds"
+            type="number"
+            min={1}
+            max={10}
+            value={config.prAutomation.maxTakeoverRounds}
+            onChange={(e) =>
+              changePrAutomation("maxTakeoverRounds", Number(e.target.value))
             }
           />
         </div>
@@ -544,6 +563,16 @@ function Page() {
           <span className="rp-pill rp-pill-warning">
             {data?.count ?? "…"} {t.attention}
           </span>
+          {data?.modelBudget && (
+            <span
+              data-testid="daily-budget-status"
+              className={`rp-pill font-mono ${data.modelBudget.paused ? "rp-pill-warning" : "rp-pill-neutral"}`}
+            >
+              {t.dailyBudgetStatus
+                .replace("{used}", String(data.modelBudget.used))
+                .replace("{limit}", String(data.modelBudget.effectiveLimit))}
+            </span>
+          )}
           <div className="rp-actions ml-auto">
             <Button
               className="rp-accent"
@@ -596,6 +625,37 @@ function Page() {
             ? `${t.nextCheck}: ${new Date(data.nextCheck).toLocaleString(detectLocale() === "ru" ? "ru-RU" : "en-US", { timeZone: data.timeZone ?? "Europe/Madrid" })} · ${data.timeZone ?? "Europe/Madrid"}`
             : t.scheduleDisabled}
         </p>
+        {data?.modelBudget?.paused && (
+          <div
+            role="alert"
+            data-testid="daily-budget-banner"
+            className="rp-card p-3 flex flex-wrap items-center justify-between gap-3"
+          >
+            <span className="rp-pill rp-pill-warning">
+              {t.budgetReachedHint
+                .replace("{used}", String(data.modelBudget.used))
+                .replace("{limit}", String(data.modelBudget.effectiveLimit))}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() =>
+                void action(async () => {
+                  const resumed = await rpc.call("resume_daily_budget", null);
+                  toast.success(
+                    t.budgetResumed.replace(
+                      "{limit}",
+                      String(resumed.effectiveLimit),
+                    ),
+                  );
+                })
+              }
+            >
+              {t.resumeDailyBudget}
+            </Button>
+          </div>
+        )}
         {config && (!config.hostId || !config.projectId) && (
           <p className="rp-pill rp-pill-warning">{t.unconfigured}</p>
         )}
@@ -705,13 +765,6 @@ function Page() {
                                     {t.prChecksAwaitingApproval}
                                   </span>
                                 )}
-                              {item.kind === "pr" && item.riskLane && (
-                                <span
-                                  className={`rp-pill ${riskLanePills[item.riskLane].className}`}
-                                >
-                                  {t[riskLanePills[item.riskLane].key]}
-                                </span>
-                              )}
                               {item.kind === "pr" && item.reviewVerdict && (
                                 <span
                                   className={`rp-pill ${reviewVerdictPills[item.reviewVerdict].className}`}
@@ -765,6 +818,34 @@ function Page() {
                           </TableCell>
                           <TableCell>
                             <div className="rp-actions">
+                              {item.kind === "pr" &&
+                                !item.closed &&
+                                item.status === "awaiting_decision" &&
+                                item.reviewVerdict === "approve_auto" &&
+                                item.headSha &&
+                                (item.riskReasons ?? []).some((r) =>
+                                  r.startsWith("protectedPath:"),
+                                ) && (
+                                  <Button
+                                    size="sm"
+                                    className="rp-accent"
+                                    disabled={busy || item.ignored}
+                                    onClick={() =>
+                                      void action(async () => {
+                                        await rpc.call(
+                                          "approve_protected_merge",
+                                          {
+                                            id: item.id,
+                                            headSha: item.headSha!,
+                                          },
+                                        );
+                                        toast.success(t.protectedMergeApproved);
+                                      })
+                                    }
+                                  >
+                                    {t.approveProtectedMerge}
+                                  </Button>
+                                )}
                               {(item.status === "awaiting_decision" ||
                                 (item.kind === "pr" &&
                                   (item.status === "waiting" ||

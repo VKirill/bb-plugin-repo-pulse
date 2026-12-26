@@ -12,6 +12,32 @@ export type AifStage =
 const skillPath = (checkout: string, skill: string) =>
   `${checkout}/.claude/skills/${skill}/SKILL.md`;
 
+export function repoPulseSkillFallbackPath(
+  checkout: string,
+  skillFallbackPath?: string,
+  repo?: string,
+  checkouts?: Record<string, string>,
+): string {
+  if (skillFallbackPath?.trim()) return skillFallbackPath.trim();
+  if (checkouts) {
+    for (const [entryRepo, entryPath] of Object.entries(checkouts)) {
+      if (
+        entryRepo.toLowerCase().endsWith("/bb-plugin-repo-pulse") &&
+        entryPath.trim()
+      ) {
+        return `${entryPath.replace(/\/+$/, "")}/skills/repo-pulse/SKILL.md`;
+      }
+    }
+  }
+  const normalizedCheckout = checkout.replace(/\/+$/, "");
+  const isRepoPulse =
+    repo?.toLowerCase().endsWith("/bb-plugin-repo-pulse") ||
+    normalizedCheckout.toLowerCase().endsWith("/bb-plugin-repo-pulse");
+  return isRepoPulse
+    ? `${normalizedCheckout}/skills/repo-pulse/SKILL.md`
+    : "skills/repo-pulse/SKILL.md";
+}
+
 export function aifContextPaths(checkout: string): string {
   return [
     `AI FACTORY CONTEXT: when ${checkout}/.ai-factory/ or ${checkout}/.claude/skills/ exist, read ${checkout}/.ai-factory/config.yaml, ${checkout}/.ai-factory/DESCRIPTION.md, ${checkout}/.ai-factory/ARCHITECTURE.md (Structured Modules rules), ${checkout}/.ai-factory/RULES.md, ${checkout}/.ai-factory/rules/base.md, and ${checkout}/.ai-factory/skill-context/global-skill-context.md by absolute path from ${checkout}.`,
