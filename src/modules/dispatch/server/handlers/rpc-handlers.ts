@@ -138,6 +138,7 @@ export function registerDispatchHandlers({
         await queue.run(async () => {
           const config = getConfig();
           if (signal.aborted || !config.projectId) return;
+          await dispatchService.recoverStaleOwnerAcceptPrs();
           if (
             config.schedule.mode !== "off" &&
             startupDue(getMeta().lastCheck, Date.now())

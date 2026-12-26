@@ -31,6 +31,7 @@ import {
   isQualityOwnerSummary,
   issueAutopilotPrompt,
   parseOwnerSummary,
+  parseReviewVerdict,
   parseTranslatedRejectReply,
   type Decision,
 } from "../../../review/index";
@@ -1226,6 +1227,164 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     return toBudgetSummary(latest);
   }
 
+  const OWNER_ACCEPT_STALE_RECOVERY_KEY = "owner-accept-stale-recovery:v1";
+
+  async function recoverStaleOwnerAcceptPrs(): Promise<void> {
+    const stored = await deps.kv.get<{ processedIds?: unknown }>(
+      OWNER_ACCEPT_STALE_RECOVERY_KEY,
+    );
+    const processed = new Set(
+      Array.isArray(stored?.processedIds)
+        ? stored.processedIds.filter((e): e is string => typeof e === "string")
+        : [],
+    );
+    let dirty = false;
+    for (const item of [...deps.items.values()]) {
+      if (
+        item.kind !== "pr" ||
+        item.sourceRepo === "get-bb/marketplace" ||
+        item.closed ||
+        item.status !== "awaiting_decision" ||
+        item.decision ||
+        !item.headSha ||
+        item.lastReviewedSha !== item.headSha ||
+        !item.threadId ||
+        !item.ownerActedAt ||
+        !item.handledAt ||
+        item.reviewVerdict !== "needs_owner" ||
+        item.ownerScopeApproved ||
+        item.ownerSummary
+      ) {
+        continue;
+      }
+      const actedMs = Date.parse(item.ownerActedAt);
+      const handledMs = Date.parse(item.handledAt);
+      if (
+        !Number.isFinite(actedMs) ||
+        !Number.isFinite(handledMs) ||
+        handledMs < actedMs ||
+        handledMs - actedMs > 60_000
+      ) {
+        continue;
+      }
+      const key = `${item.id}@${item.headSha}@${item.ownerActedAt}`;
+      if (processed.has(key)) continue;
+      if (await prThreadRunner.readPrRun(item.threadId)) continue;
+
+      let thread: Awaited<ReturnType<typeof deps.threads.get>>;
+      try {
+        thread = await deps.threads.get({ threadId: item.threadId });
+      } catch (error) {
+        deps.logger?.warn?.(
+          `[dispatch] [FIX] Post-accept stale recovery skipped (thread lookup failed): ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+        );
+        continue;
+      }
+
+      const {
+        lastReviewedSha: _lastReviewedSha,
+        reviewVerdict: _reviewVerdict,
+        ...base
+      } = item;
+      const openFindingsCount = (item.reviewFindings ?? []).filter(
+        (f) => f.status === "open",
+      ).length;
+      const filteredRiskReasons = (item.riskReasons ?? []).filter(
+        (r) => r !== "needsOwner" && r !== "scope" && r !== "reviewNotApproved",
+      );
+      const restored: Item = {
+        ...base,
+        ...(item.riskReasons ? { riskReasons: filteredRiskReasons } : {}),
+        ownerScopeApproved: true,
+        ownerScopeApprovedSummary: item.ownerScopeApprovedSummary ?? item.title,
+        ownerScopeApprovedSha: item.headSha,
+        ...(openFindingsCount === 0 ? { reviewRounds: 0 } : {}),
+      };
+
+      if (isActiveThread(thread.status)) {
+        await put({ ...restored, status: "analysis" });
+        await prThreadRunner.attachActivePrRun(item.threadId, {
+          phase: "review",
+          itemId: item.id,
+          headSha: item.headSha,
+          turnStarted: true,
+        });
+        processed.add(key);
+        dirty = true;
+        publish();
+        deps.logger?.info?.(
+          `[dispatch] [FIX] Recovered active post-accept PR review without re-dispatching: ${item.repo} #${item.number} sha=${shortSha(item.headSha)} thread=${item.threadId}`,
+        );
+        continue;
+      }
+
+      let output: string | null | undefined;
+      if (typeof deps.threads.output === "function") {
+        try {
+          output = (await deps.threads.output({ threadId: item.threadId }))
+            .output;
+        } catch {}
+      }
+      const verdict = parseReviewVerdict(output);
+      const citedShas = [...(output ?? "").matchAll(/\b(?:sha[=:\s]+|commit\s+|head\s+)([0-9a-f]{7,40})\b/gi)].map((m) => m[1].toLowerCase());
+      const headLower = item.headSha.toLowerCase();
+      const outputMatchesSha =
+        citedShas.length === 0 ||
+        citedShas.every((s) => headLower.startsWith(s) || s.startsWith(headLower));
+      if (
+        (verdict === "approve_auto" || verdict === "request_changes") &&
+        outputMatchesSha
+      ) {
+        await put({ ...restored, status: "analysis" });
+        await prThreadRunner.attachActivePrRun(item.threadId, {
+          phase: "review",
+          itemId: item.id,
+          headSha: item.headSha,
+          turnStarted: true,
+        });
+        processed.add(key);
+        dirty = true;
+        await deps.kv.set(OWNER_ACCEPT_STALE_RECOVERY_KEY, {
+          processedIds: [...processed].slice(-500),
+        });
+        deps.logger?.info?.(
+          `[dispatch] [FIX] Consuming finished post-accept PR code review without re-running: ${item.repo} #${item.number} sha=${shortSha(item.headSha)} verdict=${verdict}`,
+        );
+        await prThreadRunner.handleThreadIdleOrDone(
+          item.threadId,
+          output,
+          false,
+        );
+        continue;
+      }
+      if (verdict === "needs_owner" && parseOwnerSummary(output, item.headSha)) {
+        processed.add(key);
+        dirty = true;
+        continue;
+      }
+      await put({ ...restored, status: "new" });
+      processed.add(key);
+      dirty = true;
+      await deps.kv.set(OWNER_ACCEPT_STALE_RECOVERY_KEY, {
+        processedIds: [...processed].slice(-500),
+      });
+      publish();
+      deps.logger?.info?.(
+        `[dispatch] [FIX] Re-queuing post-accept PR review after stale-output drop: ${item.repo} #${item.number} sha=${shortSha(item.headSha)}`,
+      );
+      await loadInstalled().catch(() => {});
+      await prOrchestrator.runPrAutomation({
+        onlyItemIds: new Set([item.id]),
+        force: true,
+      });
+    }
+    if (dirty) {
+      await deps.kv.set(OWNER_ACCEPT_STALE_RECOVERY_KEY, {
+        processedIds: [...processed].slice(-500),
+      });
+    }
+  }
+
   const OWNER_SUMMARY_BACKFILL_KEY = "owner-summary-backfill:v3";
   const OWNER_SUMMARY_BACKFILL_MAX = 500;
   let summaryBackfillProcessed: Set<string> | null = null;
@@ -1470,6 +1629,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     saveConfig,
     getConfig: deps.getConfig,
     applyOwnerDecision,
+    recoverStaleOwnerAcceptPrs,
     backfillLegacyOwnerSummaries,
     list,
     attentionItems,

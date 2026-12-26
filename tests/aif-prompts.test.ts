@@ -601,4 +601,13 @@ describe("AI Factory prompt builders", () => {
     expect(skill).toContain("middle-ground");
     expect(skill).toContain("не принимать автоматически");
   });
+
+  it("SKILL.md plugin-fit rules treat replacing a separate plugin and off-by-default features as positives and limit reject advice to concrete user harm", () => {
+    const skill = readFileSync("skills/repo-pulse/SKILL.md", "utf8");
+    expect(skill).toMatch(/another plugin|separate plugin/i);
+    expect(skill).toMatch(/off by default/i);
+    expect(skill).toMatch(/concrete harm to users/i);
+    expect(skill).toMatch(/spends money|without user consent/i);
+    expect(skill).not.toContain("doubt whether the plugin needs the feature");
+  });
 });

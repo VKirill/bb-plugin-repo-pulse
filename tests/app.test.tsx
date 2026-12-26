@@ -1716,3 +1716,177 @@ it("passes visible headSha on Accept and keeps in-progress / freshly released it
     document.documentElement.lang = "en";
   }
 });
+
+it("immediately removes card from decisions and shows 'Принято, проверяем код' after Accept even with real turn-start delay", async () => {
+  document.documentElement.lang = "ru-RU";
+  const { createFakePluginHost } = await import("@get-bb/plugin-sdk/testing");
+  const { default: serverPlugin } = await import("../server");
+  const app = await loadPluginApp(() => import("../app"));
+
+  const oldOutput =
+    "Рекомендую оставить отдельным плагином.\nREPO_PULSE_VERDICT: needs_owner";
+  let threadStatus = "idle";
+  let sendCalls = 0;
+  let turnStartTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const fakeHost = createFakePluginHost({
+    pluginId: "repo-pulse",
+    settings: { githubToken: "test-only" },
+    experimental_callHostRpc: async (call: any) => ({ path: call.input.path }),
+    sdk: {
+      plugins: {
+        list: async () => ({
+          plugins: [
+            {
+              id: "project-folders",
+              name: "Projects & Sections",
+              enabled: true,
+              status: "running",
+              version: "1.0.0",
+              source:
+                "git:https://github.com/VKirill/bb-plugin-project-folders.git@v1.0.0",
+            },
+          ],
+        }),
+        callRpc: async ({ method }: any) => {
+          if (method === "sections_list") {
+            return {
+              sections: [
+                {
+                  id: "sec_pf",
+                  projectId: "proj_1",
+                  name: "project-folders",
+                  hostId: "host_1",
+                  path: "/work/bb-plugin-project-folders",
+                  kind: "folder",
+                  parentId: null,
+                },
+                {
+                  id: "grp_pr",
+                  projectId: "proj_1",
+                  name: "PR",
+                  hostId: "host_1",
+                  path: "",
+                  kind: "group",
+                  parentId: "sec_pf",
+                },
+              ],
+            };
+          }
+          if (method === "thread_place") return { ok: true };
+          return { id: "grp_pr" };
+        },
+      },
+      threads: {
+        get: async () => ({
+          id: "thr_delay_52",
+          status: threadStatus,
+          providerId: "pi",
+        }),
+        output: async () => ({ output: oldOutput }),
+        send: async () => {
+          sendCalls += 1;
+          // Simulate real BB async turn startup delay: thread stays "idle" for 80ms!
+          turnStartTimer = setTimeout(() => {
+            threadStatus = "active";
+          }, 80);
+          return {};
+        },
+        stop: async () => ({}),
+      },
+    },
+  } as any);
+  try {
+    await fakeHost.bb.storage.kv.set(
+      "config",
+      configSchema.parse({
+        owner: "VKirill",
+        projectId: "proj_1",
+        hostId: "host_1",
+        provider: "pi",
+        model: "openai-codex/gpt-6.3-astra",
+        permission: "full",
+        repositories: ["VKirill/bb-plugin-project-folders"],
+        checkouts: {
+          "VKirill/bb-plugin-project-folders":
+            "/work/bb-plugin-project-folders",
+        },
+      }),
+    );
+    await fakeHost.bb.storage.kv.set(
+      "item:VKirill/bb-plugin-project-folders:pr:52",
+      {
+        id: "VKirill/bb-plugin-project-folders:pr:52",
+        repo: "VKirill/bb-plugin-project-folders",
+        kind: "pr",
+        number: 52,
+        author: "Karatt",
+        title: "Name new chats from their conversation",
+        url: "https://github.com/VKirill/bb-plugin-project-folders/pull/52",
+        updated: new Date().toISOString(),
+        fingerprint: "fp_delay_52",
+        status: "awaiting_decision",
+        closed: false,
+        headSha: "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
+        lastReviewedSha: "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
+        reviewVerdict: "needs_owner",
+        reviewRounds: 1,
+        prChecksState: "passing",
+        threadId: "thr_delay_52",
+        prGroupId: "grp_pr",
+        ownerSummary: {
+          forSha: "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
+          whatChangesRu: "Добавляет автоматическое переименование новых чатов.",
+          whyAskRu: "Встроить функцию в плагин или оставить отдельно?",
+          recommendation: "accept",
+          recommendationReasonRu: "Полезная функция, выключена по умолчанию.",
+          rejectReplyEn: "Thanks @Karatt!",
+        },
+      },
+    );
+    await serverPlugin(fakeHost.bb);
+
+    const slot = renderSlot(
+      app.navPanels[0],
+      { subPath: "" },
+      {
+        rpc: {
+          list: () => fakeHost.harness.behavior.callRpc("list", null),
+          config: () => fakeHost.harness.behavior.callRpc("config", null),
+          routes: () => fakeHost.harness.behavior.callRpc("routes", null),
+          decide: (input: any) =>
+            fakeHost.harness.behavior.callRpc("decide", input),
+        },
+      },
+    );
+    try {
+      const card = await slot.findByTestId(
+        "owner-card-VKirill/bb-plugin-project-folders:pr:52",
+      );
+      fireEvent.click(
+        within(card).getByRole("button", { name: ru.ownerAccept }),
+      );
+
+      // Immediately after Accept (while threadStatus is STILL "idle" during the 80ms delay):
+      // card leaves owner decisions and shows "Принято, проверяем код"
+      await waitFor(() => {
+        expect(sendCalls).toBe(1);
+        expect(
+          slot.queryByTestId(
+            "owner-card-VKirill/bb-plugin-project-folders:pr:52",
+          ),
+        ).toBeNull();
+        expect(
+          slot.getByTestId("owner-recent-decisions").textContent,
+        ).toContain(ru.ownerStatusAcceptedChecking);
+      });
+      expect(threadStatus).toBe("idle");
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  } finally {
+    if (turnStartTimer) clearTimeout(turnStartTimer);
+    document.documentElement.lang = "en";
+    await fakeHost.harness.lifecycle.dispose();
+  }
+});

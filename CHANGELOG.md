@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.3 — 2026-12-26
+
+- Guard all continued (`continued=true`) PR phases (`review`, `maintainer_takeover`/fix, finalizing round, etc.) against reading stale pre-turn assistant output during BB's async turn-start delay: `dispatchPrPhase` snapshots the SHA-256 fingerprint of the prior output and marks `turnStarted: false` in `pr-run:*`, `reconcile` and non-terminal `thread.idle` ignore matching pre-turn output until the new turn starts (`thread.active` or observed active status), terminal thread events strip stale pre-turn output, and identical text emitted after `thread.active` is still accepted.
+- Add one-shot startup recovery (`owner-accept-stale-recovery:v1`) for PRs parked back in `awaiting_decision` by the pre-fix stale-output race right after owner Accept (restoring `ownerScopeApproved` and re-attaching an active review thread or consuming an already-finished valid code review without duplicating runs).
+- Update `skills/repo-pulse/SKILL.md` plugin-fit rules: replacing a separate plugin with a built-in feature and shipping an off-by-default non-breaking option count in favor of accepting; ask the owner only for interference, user-facing removal, unconsented spend, or clearly unrelated scope; recommend reject only with concrete user harm.
+
 ## 0.12.2 — 2026-12-26
 
 - Use configured `config.permission` instead of hardcoded `"auto"` in hidden model prompts (`backfillLegacyOwnerSummaries` and `translateRejectReason`) so providers like `pi` that require `"full"` permission mode succeed, and advance backfill key to `owner-summary-backfill:v3` so cards skipped on `0.12.1` rebuild once on startup.

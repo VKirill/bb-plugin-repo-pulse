@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { threadStatus, type Item } from "../../../activity/index";
 import type { Github } from "../../../activity/server/index";
@@ -61,9 +62,27 @@ export const prRunSchema = z.object({
   itemId: z.string(),
   headSha: z.string(),
   unfinished: z.boolean().optional(),
+  turnStarted: z.boolean().optional(),
+  previousOutputHash: z.string().optional(),
 });
 export type PrRun = z.infer<typeof prRunSchema>;
 export type PrPhase = PrRun["phase"];
+
+const hashAssistantOutput = (text: string | null | undefined): string =>
+  createHash("sha256")
+    .update((text ?? "").replace(/\r\n/g, "\n").trim())
+    .digest("hex");
+
+export const isStalePreTurnOutput = (
+  prRun: PrRun | undefined,
+  text: string | null | undefined,
+): boolean =>
+  Boolean(
+    prRun &&
+      prRun.turnStarted === false &&
+      (prRun.previousOutputHash === undefined ||
+        hashAssistantOutput(text) === prRun.previousOutputHash),
+  );
 
 export const prPhaseActiveStatus = (phase: PrPhase): Item["status"] =>
   phase === "review" || phase === "failure_feedback"
@@ -174,6 +193,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
   } = ctx;
 
   const prRunKey = (threadId: string) => "pr-run:" + threadId;
+  const lastObservedOutputHash = new Map<string, string>();
   const prRetryKey = (itemId: string, phase: PrPhase, headSha: string) =>
     `pr-retry:${itemId}:${phase}:${headSha}`;
 
@@ -215,6 +235,10 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
   async function clearPrRun(threadId: string) {
     if (deps.kv.delete) await deps.kv.delete(prRunKey(threadId));
     else await deps.kv.set(prRunKey(threadId), null);
+  }
+
+  async function attachActivePrRun(threadId: string, prRun: PrRun) {
+    await deps.kv.set(prRunKey(threadId), prRun);
   }
 
   async function deferOrClearPrRun(
@@ -277,6 +301,21 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
 
     if (existingThreadId && continueExisting) {
       const threadId = existingThreadId;
+      let previousOutputHash: string | undefined;
+      if (typeof deps.threads.output === "function") {
+        try {
+          previousOutputHash = hashAssistantOutput(
+            (await deps.threads.output({ threadId })).output,
+          );
+        } catch (outputError) {
+          previousOutputHash = lastObservedOutputHash.get(threadId);
+          deps.logger?.warn?.(
+            `[dispatch] [FIX] Pre-turn threads.output lookup failed; using last observed output hash fallback: thread=${threadId} hasFallback=${Boolean(previousOutputHash)} reason=${errorMessage(outputError, "outputFailed")}`,
+          );
+        }
+      } else {
+        previousOutputHash = lastObservedOutputHash.get(threadId);
+      }
       const next: Item = {
         ...item,
         status: input.nextStatus,
@@ -290,6 +329,8 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
           phase: input.phase,
           itemId: item.id,
           headSha: input.headSha,
+          turnStarted: false,
+          ...(previousOutputHash !== undefined ? { previousOutputHash } : {}),
         });
         await ensurePrThreadLineage(threadId, {
           projectId: input.route.projectId,
@@ -1088,8 +1129,17 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
   ) {
     if (isActive) {
       const prRun = await readPrRun(threadId);
-      if (prRun?.unfinished) {
-        await deps.kv.set(prRunKey(threadId), { ...prRun, unfinished: false });
+      if (prRun && (prRun.unfinished || prRun.turnStarted === false)) {
+        await deps.kv.set(prRunKey(threadId), {
+          ...prRun,
+          unfinished: false,
+          turnStarted: true,
+        });
+        if (prRun.turnStarted === false) {
+          deps.logger?.info?.(
+            `[dispatch] [FIX] Continued PR turn started: phase=${prRun.phase} thread=${threadId} sha=${shortSha(prRun.headSha)}`,
+          );
+        }
       }
       for (const item of deps.items.values()) {
         if (!ownsThread(item, threadId)) continue;
@@ -1110,9 +1160,29 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
       return;
     }
 
-    const hasGateBlock = hasAifGateResultBlock(assistantText);
     const prRun = await readPrRun(threadId);
     const automationItem = prRun ? deps.items.get(prRun.itemId) : undefined;
+    if (
+      prRun &&
+      automationItem &&
+      ownsThread(automationItem, threadId) &&
+      isStalePreTurnOutput(prRun, assistantText)
+    ) {
+      if (!terminalEvent) {
+        deps.logger?.info?.(
+          `[dispatch] [FIX] Ignoring stale pre-turn output before continued turn started: phase=${prRun.phase} repo=${automationItem.repo} #${automationItem.number} sha=${shortSha(prRun.headSha)} thread=${threadId}`,
+        );
+        return;
+      }
+      deps.logger?.warn?.(
+        `[dispatch] [FIX] Stripping stale pre-turn output on terminal thread event before turn started: phase=${prRun.phase} repo=${automationItem.repo} #${automationItem.number} sha=${shortSha(prRun.headSha)} thread=${threadId}`,
+      );
+      assistantText = undefined;
+    }
+    const hasGateBlock = hasAifGateResultBlock(assistantText);
+    if (typeof assistantText === "string" && assistantText.trim()) {
+      lastObservedOutputHash.set(threadId, hashAssistantOutput(assistantText));
+    }
     if (prRun && automationItem && ownsThread(automationItem, threadId)) {
       const item = automationItem;
       if (prRun.phase === "failure_feedback") {
@@ -1715,7 +1785,10 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
             output = (await deps.threads.output({ threadId: pendingTarget }))
               .output;
           } catch {}
-          if (hasTerminalPrOutput(pendingRun.phase, output)) {
+          if (
+            !isStalePreTurnOutput(pendingRun, output) &&
+            hasTerminalPrOutput(pendingRun.phase, output)
+          ) {
             handled.add(pendingTarget);
             await handleThreadIdleOrDone(pendingTarget, output, false);
           }
@@ -1729,8 +1802,13 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
         let running = false;
         for (const id of ids) {
           const thread = await deps.threads.get({ threadId: id });
-          if (isActiveThread(thread.status)) running = true;
-          else idle.push(id);
+          if (isActiveThread(thread.status)) {
+            running = true;
+            const run = await readPrRun(id);
+            if (run && run.turnStarted === false) {
+              await deps.kv.set(prRunKey(id), { ...run, turnStarted: true });
+            }
+          } else idle.push(id);
         }
         if (running) continue;
         let target: string | undefined;
@@ -1793,6 +1871,7 @@ export function createPrThreadRunner(ctx: PrThreadRunnerContext) {
     clearPrRetries,
     readPrRun,
     clearPrRun,
+    attachActivePrRun,
     deferOrClearPrRun,
     ensurePrThreadLineage,
     dispatchPrPhase,

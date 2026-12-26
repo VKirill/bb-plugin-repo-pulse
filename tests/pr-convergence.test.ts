@@ -362,7 +362,7 @@ async function setupHost(
       }),
     });
   };
-  return { h, idle, active, outputs, statuses };
+  return { h, idle, active, outputs, statuses, providers };
 }
 
 const calls = (h: FakePluginHost, path: string) =>
@@ -2620,5 +2620,405 @@ describe("owner simple home screen decisions & legacy backfill", () => {
     const afterReject = await pr(reloaded2);
     expect(afterReject.status).toBe("rejected");
     expect(afterReject.closed).toBe(true);
+  });
+
+  it("ignores stale pre-turn output on continued review/fix/finalizing phases during turn-start delay, but accepts identical text after thread.active", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "sha_stale_52" });
+    installFetch(f);
+    const { h, outputs, statuses, providers } = await setupHost({
+      activePlugin: true,
+      takeover: true,
+      fixer: true,
+    });
+    host = h;
+
+    // 1. Continued review after owner Accept (#52 bug): thread stays idle with old needs_owner output
+    const oldReviewText =
+      "Рекомендую оставить отдельным плагином.\nREPO_PULSE_VERDICT: needs_owner";
+    outputs.set("thr_review_52", oldReviewText);
+    statuses.set("thr_review_52", "idle");
+    providers.set("thr_review_52", "codex");
+    const item52: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "Karatt",
+      title: "Name new chats from their conversation",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T12:51:40Z",
+      fingerprint: "fp_52_stale",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "sha_stale_52",
+      lastReviewedSha: "sha_stale_52",
+      reviewVerdict: "needs_owner",
+      reviewRounds: 1,
+      prChecksState: "passing",
+      threadId: "thr_review_52",
+    };
+    await h.bb.storage.kv.set("item:" + item52.id, item52);
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+
+    // Override threads.send so the thread stays "idle" (delayed turn start!) with old output intact
+    reloaded.harness.sdk.stub("threads.send", async () => ({}) as any);
+
+    const res = await reloaded.harness.behavior.callRpc("decide", {
+      id: item52.id,
+      decision: "implement",
+      note: "",
+      headSha: "sha_stale_52",
+    });
+    expect(res.action).toBe("review_started");
+    expect(res.threadId).toBe("thr_review_52");
+
+    // Immediate list() (triggers reconcile while thread is STILL idle with old output!)
+    const snapDuringDelay = (await reloaded.harness.behavior.callRpc(
+      "list",
+      null,
+    )) as any;
+    const duringDelay = snapDuringDelay.items.find(
+      (i: Item) => i.id === item52.id,
+    );
+    expect(duringDelay.status).toBe("analysis");
+    expect(duringDelay.ownerScopeApproved).toBe(true);
+    expect(duringDelay.reviewVerdict).toBeUndefined();
+    expect(await reloaded.bb.storage.kv.get("pr-run:thr_review_52")).toBeTruthy();
+
+    // Stray thread.idle carrying the same pre-turn text before thread.active is also ignored
+    await reloaded.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_review_52",
+        status: "idle",
+        providerId: "codex",
+      }),
+      lastAssistantText: oldReviewText,
+    });
+    const afterStrayIdle = await pr(reloaded);
+    expect(afterStrayIdle.status).toBe("analysis");
+    expect(afterStrayIdle.ownerScopeApproved).toBe(true);
+
+    // Once thread.active arrives, the new turn has started; even identical output text is now accepted
+    statuses.set("thr_review_52", "active");
+    await reloaded.harness.behavior.emitThreadEvent("thread.active", {
+      thread: makeThreadResponse({
+        id: "thr_review_52",
+        status: "active",
+        providerId: "codex",
+      }),
+    });
+    statuses.set("thr_review_52", "idle");
+    const newReviewText = [
+      "## Blocking Findings",
+      "- [code] src/chat.ts:12 — Handle empty title response.",
+      "REPO_PULSE_VERDICT: request_changes",
+    ].join("\n");
+    outputs.set("thr_review_52", newReviewText);
+    await reloaded.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_review_52",
+        status: "idle",
+        providerId: "codex",
+      }),
+      lastAssistantText: newReviewText,
+    });
+    const afterRealReview = await pr(reloaded);
+    expect(afterRealReview.status).toBe("waiting");
+    expect(afterRealReview.reviewVerdict).toBe("request_changes");
+
+    // 2. Continued fix (maintainer_takeover / finalizing round) with identical REPO_PULSE_RESULT: ready
+    const readyText = "Исправления отправлены.\nREPO_PULSE_RESULT: ready";
+    outputs.set("thr_fixer_52", readyText);
+    statuses.set("thr_fixer_52", "idle");
+    providers.set("thr_fixer_52", "devin");
+    const fixerItem: Item = {
+      ...afterRealReview,
+      fixerThreadId: "thr_fixer_52",
+      authorRequestedTakeover: true,
+      takeoverRounds: 2, // triggers finalizing round (3rd takeover round)
+      status: "waiting",
+      reviewVerdict: "request_changes",
+      waitingSince: "2026-12-24T00:00:00Z",
+    };
+    await reloaded.bb.storage.kv.set("item:" + fixerItem.id, fixerItem);
+    const reloaded2 = await reloaded.harness.lifecycle.reload(plugin);
+    host = reloaded2;
+    reloaded2.harness.sdk.stub("threads.send", async () => ({}) as any);
+
+    await reloaded2.harness.behavior.callRpc("refresh", null);
+    // Before thread.active: list()/reconcile sees idle fixer with OLD "ready" text -> must ignore!
+    const snapFixDelay = (await reloaded2.harness.behavior.callRpc(
+      "list",
+      null,
+    )) as any;
+    const fixDelayItem = snapFixDelay.items.find(
+      (i: Item) => i.id === fixerItem.id,
+    );
+    expect(fixDelayItem.status).toBe("implementing");
+    expect(fixDelayItem.takeoverPending).toBe(false);
+    expect(await reloaded2.bb.storage.kv.get("pr-run:thr_fixer_52")).toBeTruthy();
+
+    // After thread.active: identical "ready" text IS accepted!
+    statuses.set("thr_fixer_52", "active");
+    await reloaded2.harness.behavior.emitThreadEvent("thread.active", {
+      thread: makeThreadResponse({
+        id: "thr_fixer_52",
+        status: "active",
+        providerId: "devin",
+      }),
+    });
+    statuses.set("thr_fixer_52", "idle");
+    await reloaded2.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_fixer_52",
+        status: "idle",
+        providerId: "devin",
+      }),
+      lastAssistantText: readyText,
+    });
+    const afterFixReady = await pr(reloaded2);
+    expect(afterFixReady.takeoverPending).toBe(true);
+    expect(afterFixReady.status).not.toBe("implementing");
+
+    // 3. Terminal thread.failed before turn starts must NOT parse stale pre-turn verdict
+    outputs.set("thr_fail_52", oldReviewText);
+    statuses.set("thr_fail_52", "idle");
+    providers.set("thr_fail_52", "codex");
+    const failItem: Item = {
+      ...item52,
+      id: "owner/repo:pr:7",
+      threadId: "thr_fail_52",
+      fixerThreadId: undefined,
+      ownerScopeApproved: undefined,
+      reviewVerdict: "needs_owner",
+      status: "awaiting_decision",
+    };
+    await reloaded2.bb.storage.kv.set("item:" + failItem.id, failItem);
+    const reloaded3 = await reloaded2.harness.lifecycle.reload(plugin);
+    host = reloaded3;
+    let sendCount = 0;
+    reloaded3.harness.sdk.stub("threads.send", async () => {
+      sendCount += 1;
+      return {} as any;
+    });
+    await reloaded3.harness.behavior.callRpc("decide", {
+      id: failItem.id,
+      decision: "implement",
+      note: "",
+      headSha: "sha_stale_52",
+    });
+    expect(sendCount).toBe(1);
+    await reloaded3.harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({
+        id: "thr_fail_52",
+        status: "failed",
+        providerId: "codex",
+      }),
+      lastAssistantText: oldReviewText,
+    });
+    // Must retry instead of treating old needs_owner as the failed turn's verdict
+    expect(sendCount).toBe(2);
+    const afterFailRetry = await pr(reloaded3);
+    expect(afterFailRetry.status).toBe("analysis");
+    expect(afterFailRetry.ownerScopeApproved).toBe(true);
+
+    // 4. V1: When pre-turn threads.output throws and no fallback hash exists in memory, fail closed until thread.active
+    outputs.set("thr_snap_err", oldReviewText);
+    statuses.set("thr_snap_err", "idle");
+    providers.set("thr_snap_err", "codex");
+    const snapErrItem: Item = {
+      ...item52,
+      id: "owner/repo:pr:7",
+      threadId: "thr_snap_err",
+      fixerThreadId: undefined,
+      ownerScopeApproved: undefined,
+      reviewVerdict: "needs_owner",
+      status: "awaiting_decision",
+    };
+    await reloaded3.bb.storage.kv.set("item:" + snapErrItem.id, snapErrItem);
+    const reloaded4 = await reloaded3.harness.lifecycle.reload(plugin);
+    host = reloaded4;
+    let outputReads = 0;
+    reloaded4.harness.sdk.stub("threads.output", async () => {
+      outputReads += 1;
+      if (outputReads === 1) throw new Error("transient output error");
+      return { output: oldReviewText } as any;
+    });
+    let snapSendCount = 0;
+    reloaded4.harness.sdk.stub("threads.send", async () => {
+      snapSendCount += 1;
+      return {} as any;
+    });
+    await reloaded4.harness.behavior.callRpc("decide", {
+      id: snapErrItem.id,
+      decision: "implement",
+      note: "",
+      headSha: "sha_stale_52",
+    });
+    expect(snapSendCount).toBe(1);
+    // reconcile() reads stale oldReviewText while thread is still idle -> must NOT accept it!
+    await reloaded4.harness.behavior.callRpc("list", null);
+    const afterSnapReconcile = await pr(reloaded4);
+    expect(afterSnapReconcile.status).toBe("analysis");
+    expect(afterSnapReconcile.ownerScopeApproved).toBe(true);
+    expect(await reloaded4.bb.storage.kv.get("pr-run:thr_snap_err")).toBeTruthy();
+    // thread.failed carrying oldReviewText before thread.active -> strips stale text & retries!
+    await reloaded4.harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({
+        id: "thr_snap_err",
+        status: "failed",
+        providerId: "codex",
+      }),
+      lastAssistantText: oldReviewText,
+    });
+    expect(snapSendCount).toBe(2);
+    expect((await pr(reloaded4)).ownerScopeApproved).toBe(true);
+  });
+
+  it("recovers a post-accept PR hit by stale output without re-asking owner or duplicating an active/finished code review, leaving #53 untouched", async () => {
+    original = globalThis.fetch;
+    const f = fixture({ author: "Karatt", headSha: "3d26306c4619fc5663b0340fb6b8681ff0b4e905" });
+    installFetch(f);
+    const { h, outputs, statuses } = await setupHost({
+      activePlugin: true,
+      takeover: true,
+    });
+    host = h;
+
+    // Case A: #52 hit stale-output bug while thr_52 is STILL active; #53 has no ownerActedAt
+    statuses.set("thr_52_active", "active");
+    statuses.set("thr_53_untouched", "idle");
+    const stuck52: Item = {
+      id: "owner/repo:pr:7",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 7,
+      author: "Karatt",
+      title: "Name new chats from their conversation",
+      url: "https://github.com/owner/repo/pull/7",
+      updated: "2026-12-26T12:51:40Z",
+      fingerprint: "fp_52_stuck",
+      status: "awaiting_decision",
+      closed: false,
+      headSha: "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
+      lastReviewedSha: "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
+      reviewVerdict: "needs_owner",
+      reviewRounds: 1,
+      prChecksState: "passing",
+      threadId: "thr_52_active",
+      ownerActedAt: "2026-12-26T18:33:22.361Z",
+      handledAt: "2026-12-26T18:33:22.692Z",
+      riskReasons: ["reviewNotApproved"],
+    };
+    const untouched53: Item = {
+      ...stuck52,
+      id: "owner/repo:pr:53",
+      number: 53,
+      title: "Remove the sidebar button",
+      url: "https://github.com/owner/repo/pull/53",
+      headSha: "6f948cf6451324d66adce74bc12fa61ecc5a76ca",
+      lastReviewedSha: "6f948cf6451324d66adce74bc12fa61ecc5a76ca",
+      threadId: "thr_53_untouched",
+      ownerActedAt: undefined,
+      handledAt: "2026-12-26T15:00:00.000Z",
+    };
+    await h.bb.storage.kv.set("item:" + stuck52.id, stuck52);
+    await h.bb.storage.kv.set("item:" + untouched53.id, untouched53);
+
+    const reloaded = await h.harness.lifecycle.reload(plugin);
+    host = reloaded;
+    await reloaded.harness.behavior.runService("startup").done;
+
+    const snap = (await reloaded.harness.behavior.callRpc("list", null)) as any;
+    const rec52 = snap.items.find((i: Item) => i.id === stuck52.id);
+    const rec53 = snap.items.find((i: Item) => i.id === untouched53.id);
+    expect(rec52.status).toBe("analysis");
+    expect(rec52.ownerScopeApproved).toBe(true);
+    expect(rec52.ownerScopeApprovedSha).toBe(stuck52.headSha);
+    expect(rec52.reviewVerdict).toBeUndefined();
+    expect(await reloaded.bb.storage.kv.get("pr-run:thr_52_active")).toMatchObject({
+      phase: "review",
+      itemId: stuck52.id,
+      headSha: stuck52.headSha,
+      turnStarted: true,
+    });
+    expect(calls(reloaded, "threads.send")).toHaveLength(0);
+    expect(calls(reloaded, "threads.spawn")).toHaveLength(0);
+    // #53 untouched
+    expect(rec53.status).toBe("awaiting_decision");
+    expect(rec53.ownerScopeApproved).toBeUndefined();
+
+    // Case B: thread already finished with valid code review verdict -> consumes it without launching a second review
+    statuses.set("thr_52_done", "idle");
+    outputs.set(
+      "thr_52_done",
+      "## Blocking Findings\n- [code] src/chat.ts:10 — Missing null check.\nREPO_PULSE_VERDICT: request_changes",
+    );
+    const stuck52Done: Item = {
+      ...stuck52,
+      threadId: "thr_52_done",
+      ownerActedAt: "2026-12-26T18:34:00.000Z",
+      handledAt: "2026-12-26T18:34:00.400Z",
+    };
+    await reloaded.bb.storage.kv.set("item:" + stuck52Done.id, stuck52Done);
+    const reloaded2 = await reloaded.harness.lifecycle.reload(plugin);
+    host = reloaded2;
+    await reloaded2.harness.behavior.runService("startup").done;
+    const afterDone = await pr(reloaded2);
+    expect(afterDone.ownerScopeApproved).toBe(true);
+    expect(afterDone.reviewVerdict).toBe("request_changes");
+    expect(afterDone.status).toBe("waiting");
+    expect(calls(reloaded2, "threads.send")).toHaveLength(0);
+    expect(calls(reloaded2, "threads.spawn")).toHaveLength(0);
+    // Idempotent on second startup
+    await reloaded2.harness.behavior.runService("startup").done;
+    expect(calls(reloaded2, "threads.send")).toHaveLength(0);
+
+    // Case C (V2): Never bind an active thread or finished output from OLD_SHA when headSha moved to NEW_SHA
+    statuses.set("thr_52_moved", "active");
+    const movedItem: Item = {
+      ...stuck52,
+      id: "owner/repo:pr:7",
+      headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      lastReviewedSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      threadId: "thr_52_moved",
+      ownerActedAt: "2026-12-26T18:35:00.000Z",
+      handledAt: "2026-12-26T18:35:00.200Z",
+    };
+    await reloaded2.bb.storage.kv.set("item:" + movedItem.id, movedItem);
+    const reloaded3 = await reloaded2.harness.lifecycle.reload(plugin);
+    host = reloaded3;
+    await reloaded3.harness.behavior.runService("startup").done;
+    const afterMoved = await pr(reloaded3);
+    expect(afterMoved.status).toBe("awaiting_decision");
+    expect(afterMoved.ownerScopeApproved).toBeUndefined();
+    expect(await reloaded3.bb.storage.kv.get("pr-run:thr_52_moved")).toBeUndefined();
+
+    // Case D (V2): Idle thread whose output cites a different SHA (even alongside current headSha) is NOT consumed
+    statuses.set("thr_52_wrong_sha_out", "idle");
+    outputs.set(
+      "thr_52_wrong_sha_out",
+      "Reviewed commit aaaaaaa; current head 3d26306.\n## Blocking Findings\n- [code] src/x.ts:1 — bug.\nREPO_PULSE_VERDICT: request_changes",
+    );
+    const wrongOutItem: Item = {
+      ...stuck52,
+      id: "owner/repo:pr:7",
+      headSha: "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
+      lastReviewedSha: "3d26306c4619fc5663b0340fb6b8681ff0b4e905",
+      threadId: "thr_52_wrong_sha_out",
+      ownerActedAt: "2026-12-26T18:36:00.000Z",
+      handledAt: "2026-12-26T18:36:00.200Z",
+    };
+    await reloaded3.bb.storage.kv.set("item:" + wrongOutItem.id, wrongOutItem);
+    const reloaded4 = await reloaded3.harness.lifecycle.reload(plugin);
+    host = reloaded4;
+    await reloaded4.harness.behavior.runService("startup").done;
+    const afterWrongOut = await pr(reloaded4);
+    expect(afterWrongOut.ownerScopeApproved).toBe(true);
+    // Did NOT adopt OLD_SHA request_changes verdict as current headSha's review
+    expect(afterWrongOut.reviewVerdict).toBeUndefined();
+    expect(afterWrongOut.status).toBe("analysis");
   });
 });
