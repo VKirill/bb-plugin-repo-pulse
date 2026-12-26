@@ -4,16 +4,16 @@
 
 ## Project Overview
 
-BB plugin that polls GitHub issues, pull requests, reviews, checks, and marketplace PRs, then dispatches and continues linked BB agent threads per repository. It places PR work in native `<plugin> -> PR` Project Folders groups, tracks recursive PR subthreads, and can run an owner-controlled automated PR lifecycle: failure feedback, AI Factory review, Green-Lane verification/merge, or Yellow-Lane owner approval.
+BB plugin that monitors GitHub issues, pull requests, reviews, checks, and marketplace PRs, then runs a low-LLM PR-to-release pipeline and dispatches linked BB agent threads per repository. It places PR work in native `<plugin> -> PR` Project Folders groups, tracks recursive PR subthreads, performs 1-minute conditional PR fast-polling, runs non-LLM screening, dispatches up to 3 parallel AI Factory reviews, executes deterministic code-driven squash merges, and immediately publishes scripted worktree releases with pre-tag 3-OS `test-bench` verification.
 
 ## Tech Stack
 
 - **Programming language:** TypeScript 5.7 (strict, ESM)
 - **Framework:** BB Plugin SDK (`@get-bb/plugin-sdk` 0.6.49; engines `bb >=0.46`, `bbPluginSdk >=0.6.49`), React 19, Radix UI
-- **Architecture:** Structured Modules (Technical Layer) under `src/`; thin BB runtime entries; root compatibility re-export shims
-- **Storage:** BB KV storage (items, PR thread lineage, PR automation runs, ETags, rate-limit budgets, schedule state); no database, no ORM
-- **Validation:** Zod 4 (`src/contracts/rpc.ts`, `src/contracts/host.ts`, `configSchema`)
-- **External API:** GitHub REST via the single `Github` adapter in `src/modules/activity/server/repositories/github-client.ts`
+- **Architecture:** Structured Modules (Technical Layer) under `src/`; thin BB runtime entries (`server.ts`, `app.tsx`, `host.ts`) with no root legacy shims
+- **Storage:** BB KV storage (`config`, `item:*`, `meta`, `http:v4:*`, `rate-limits:*`, `anonymous-budget`, `gate-result:v1:*`, `archived-repos`, `pr-thread:*`, `pr-run:*`, `pr-retry:*`, `model-budget:v1`, `legacy-takeover-recovery:v1`); no database, no ORM
+- **Validation:** Zod 4 (`src/contracts/rpc.ts`, `src/contracts/host.ts`, `src/contracts/review-contract.ts`, `configSchema`)
+- **External API:** GitHub REST (read + write) via the single `Github` adapter in `src/modules/activity/server/repositories/github-client.ts`
 - **Tests:** Vitest 5 (`tests/`, `jsdom` + React Testing Library, `createFakePluginHost`), including `tests/architecture.test.ts` boundary checks
 
 ## Project Structure
@@ -21,26 +21,18 @@ BB plugin that polls GitHub issues, pull requests, reviews, checks, and marketpl
 ```tree
 bb-plugin-repo-pulse/
 ├── server.ts               # Thin BB server composition root: wiring, RPC/CLI/tool registration, queue, schedule
-├── app.tsx                 # BB app composition root: activity, filters, decisions, settings, PR pills
-├── host.ts                 # Thin BB host entry: hostContract -> checkout inspect/scan handlers
-├── core.ts                 # Backward-compatible re-export shim
-├── checks.ts               # Backward-compatible re-export shim
-├── workflow.ts             # Backward-compatible re-export shim
-├── schedule.ts             # Backward-compatible re-export shim
-├── sections.ts             # Backward-compatible re-export shim
-├── agent-contract.ts       # Backward-compatible re-export shim
-├── i18n.ts, messages.ts    # Backward-compatible re-export shims
-├── repository-sections.tsx # Backward-compatible re-export shim
+├── app.tsx                 # BB app composition root: activity, filters, decisions, settings, budget & release UI
+├── host.ts                 # Thin BB host entry: hostContract -> checkout & release handlers
 ├── src/
-│   ├── contracts/          # Zod RPC/host contracts and default agent prompt contract
+│   ├── contracts/          # Zod RPC/host/review contracts and default agent prompt contract
 │   ├── shared/             # EN/RU messages, localization, serial queue
 │   └── modules/
-│       ├── activity/       # Item model, GitHub transport, polling, KV item/cache/rate repositories
+│       ├── activity/       # Item model, GitHub read/write transport, full & 1-min fast-poll services, KV item/cache/rate repository
 │       ├── checks/         # Check classifiers, maintainer gate, redacted bounded failure excerpts
-│       ├── dispatch/       # RPC/CLI/agent-tool handlers; manual dispatch and PR automation services
-│       ├── placement/      # Route matching, checkout host handlers, Project Folders client/service, section UI
-│       ├── policy/         # Green/Yellow lane risk policy and automation dedupe gates
-│       ├── review/         # Analysis/decision/PR prompts, verdict and result parsers
+│       ├── dispatch/       # RPC/CLI/agent-tool handlers; dispatch, pr-orchestrator, pr-thread-runner, github-actions-executor, release-service, budget-repository
+│       ├── placement/      # Route matching, host checkout & release/hub-update handlers, Project Folders client/service, section UI
+│       ├── policy/         # Pure PR state machine (pr-state-machine.ts) and risk/protected-path/takeover policy (risk-policy.ts)
+│       ├── review/         # AI Factory prompts, fence-aware marker parser, review gate, analysis/decision/PR prompts
 │       ├── schedule/       # Zoned schedule model
 │       └── settings/       # Config schema/repository, token resolution
 ├── components/ui/, hooks/, lib/   # Shared Radix/Tailwind UI kit
@@ -54,13 +46,17 @@ bb-plugin-repo-pulse/
 
 | File | Purpose |
 | --- | --- |
-| `server.ts` | Thin composition root: creates repositories/services, registers typed RPC (`rpcContract`), `bb repo-pulse` CLI, `repo_pulse_list` agent tool, serialized polling/dispatch queue, minute-tick schedule loop, thread events, KV-backed state |
-| `app.tsx` | Activity views, filters, owner decision actions, settings, PR automation controls, repository-section and PR-group readiness UI |
-| `host.ts` | Thin host entry wiring `hostContract` to Git checkout verification (`inspect`) and bounded shallow directory scanning (`scan`) |
-| `src/modules/dispatch/server/` | RPC/CLI/agent-tool handlers plus manual dispatch, owner-decision, and automated PR lifecycle services |
-| `src/modules/placement/` | Exact route matching, Project Folders integration, PR group placement/lineage, host checkout handlers, section UI |
-| `src/modules/activity/` | Item schema/state transitions, GitHub polling/enrichment, single `Github` HTTP/ETag/rate-limit transport |
-| `src/modules/policy/` and `src/modules/review/` | Deterministic Green/Yellow risk policy and constrained analysis/review/feedback/merge prompts |
+| `server.ts` | Thin composition root: creates repositories/services, registers typed RPC (`rpcContract`), `bb repo-pulse` CLI, `repo_pulse_list` agent tool, serialized polling/dispatch queue, minute-tick `poll` and `fast-poll` schedules, thread events, KV-backed state |
+| `app.tsx` | Activity views, filters, owner decisions, protected-path merge approval, daily model budget pill/resume banner, release failure banner with «Повторить выпуск», settings, repository-section and PR-group readiness UI |
+| `host.ts` | Thin host entry wiring `hostContract` to checkout handlers (`inspect`, `scan`) and scripted release handlers (`release`, `update_hub`) |
+| `src/modules/activity/server/services/fast-poll-service.ts` | Lightweight 1-minute ETag-conditional PR & pending-check poller running outside the serial queue |
+| `src/modules/policy/models/pr-state-machine.ts` | Pure state machine (`decideNextPrAction`) selecting screening, review, author reminder, gated fixer takeover, or post-merge release |
+| `src/modules/dispatch/server/services/pr-orchestrator.ts` | Orchestrates PR lifecycle across repos, enforces `MAX_PARALLEL_REVIEWS = 3`, serializes per-repo code merges, and runs one-shot `legacy-takeover-recovery:v1` |
+| `src/modules/dispatch/server/services/pr-thread-runner.ts` | Spawns/continues reviewer and fixer threads, tracks `pr-run:*` / `pr-retry:*`, parses verdicts/findings, and bridges to code merge or release |
+| `src/modules/dispatch/server/services/github-actions-executor.ts` | Zero-LLM GitHub actions: screening comments (draft/conflict/failing checks), 24h author reminders, and deterministic 5-guard `executeCodeSquashMerge` |
+| `src/modules/dispatch/server/services/release-service.ts` | Per-repo serialized immediate release coordinator: calls host `release`, creates GitHub Release, calls host `update_hub`, posts thank-you comment, stamps failure for «Повторить выпуск» |
+| `src/modules/dispatch/server/repositories/budget-repository.ts` | Daily LLM run counter and emergency fuse (`model-budget:v1`, default `dailyModelRunsLimit = 20`, timezone-aware midnight reset, owner resume) |
+| `src/modules/placement/host/release-handlers.ts` | Host-side scripted worktree release (semver bump, changelog, build/test, pre-tag 3-OS `test-bench`, fast-forward push, tag push) and serialized live hub update (`update_hub`) |
 | `package.json` | Scripts, engines, and the `bb` manifest (`server`, `app`, `host`) |
 
 ## Commands
@@ -76,15 +72,22 @@ Production installs on the live BB hub come **only from GitHub** (`bb plugin ins
 
 ## Plugin-Specific Invariants & Gotchas
 
-- **Architecture boundaries:** dependencies flow `handlers -> services -> repositories -> models`; `src/` modules never import root shims; models stay free of Node/BB SDK/server I/O; `tests/architecture.test.ts` enforces the boundaries and keeps `server.ts` small.
+- **Architecture boundaries:** dependencies flow `handlers -> services -> repositories -> models`; no root legacy shims exist; models stay free of Node/BB SDK/server I/O; `tests/architecture.test.ts` enforces the boundaries and keeps `server.ts` <= 160 lines.
 - **Exact checkout & section identity:** launch revalidates canonical Git root + matching GitHub origin (`src/modules/placement/host/checkout-handlers.ts`) and requires an exact same-host Project Folders section match (`src/modules/placement/models/route.ts`, no parent fallback). If root-thread placement fails, the spawned thread is stopped immediately.
 - **PR group & lineage:** PR/marketplace threads use the configured PR child group (default `PR`) inside the repository section. `group_create` is reused/created through Project Folders, `thread_place` moves the root thread, and `pr-thread:<threadId>` lineage plus `thread.created` recursively places child/grandchild subthreads in the same group.
-- **Automated PR lifecycle:** failing PR checks dispatch bounded redacted log excerpts for one English feedback comment per `headSha`; passing checks dispatch AI Factory review. Only a clean `approve_auto` on the unchanged reviewed `headSha` plus deterministic Green-Lane policy may continue to `test-bench --json` and `gh pr merge --squash --auto --match-head-commit <headSha>`; a commit pushed during review (`headShaChanged`) or any risky/uncertain path becomes Yellow Lane / `awaiting_decision`.
-- **Reviewer vs fixer:** reviews run on `provider`/`model`; code-changing phases run on optional `fixerProvider`/`fixerModel` in a separate thread (`fixerThreadId`). Maintainer takeover only fixes (`ready`), the reviewer verifies the fixer's commits, and only then `maintainer_merge` merges the approved head; max `maxTakeoverRounds` fix rounds.
+- **Low-LLM PR-to-release pipeline:**
+  - **1-minute fast poll:** `fast-poll-service.ts` checks open PRs with ETag conditional requests (304 hits) and pending checks outside the serial queue.
+  - **Non-LLM screening (0 model calls):** draft PRs, merge conflicts, and failing external PR checks receive one deterministic English comment per `headSha` via `github-actions-executor.ts` without spawning an LLM thread.
+  - **Parallel AI Factory reviews (<= 3):** up to `MAX_PARALLEL_REVIEWS = 3` concurrent PR reviews run across repositories; re-reviews use `closure_first` convergence with tracked `[id]` findings.
+  - **Author-first wait & gated takeover:** after `request_changes` or screening comments, Repo Pulse waits for the author, sends one non-LLM reminder at `authorReminderHours` (default 24h), and triggers fixer takeover only on owner PRs, explicit `@repo-pulse takeover` / request phrases, `authorTakeoverHours` (default 48h), `maxReviewRounds` (default 3), or a single minor code finding after 2 rounds (max `maxTakeoverRounds = 2`).
+  - **Deterministic code squash merge:** `executeCodeSquashMerge` verifies 5 live guards (exact `headSha === lastReviewedSha`, `approve_auto`, zero open findings, passing non-draft non-conflicted checks, and no unapproved external protected paths) before dismissing stale owner reviews, approving non-owner PRs, and squash-merging pinned to `headSha`. External PRs touching `protectedPaths` require one-click owner approval (`approve_protected_merge`) for that exact `headSha`.
+  - **Immediate scripted worktree release:** after merge, `release-service.ts` invokes host `release` (`release-handlers.ts`) in an isolated temporary worktree: semver bump, `CHANGELOG.md` prepend, local typecheck/test/build, **pre-tag 3-OS `test-bench`** (when `runTestBenchBeforeMerge` is enabled), fast-forward push, and tag push; then creates the GitHub Release, runs host `update_hub`, and posts a thank-you comment. Failures stamp `releaseFailedStep`/`releaseFailedError` and expose «Повторить выпуск» (`retry_release` / `bb repo-pulse retry-release <owner/repo>`).
+- **Daily model budget fuse:** `budget-repository.ts` (`model-budget:v1`) caps automated LLM launches at `dailyModelRunsLimit` (default 20/day in the configured schedule timezone). Reaching the limit pauses new automated LLM dispatches while keeping polling, non-LLM screening, code merge, and release running; the owner can extend today's limit via `resume_daily_budget`.
+- **Reviewer vs fixer:** reviews run on `provider`/`model`; fixer takeover and issue autopilot run on optional `fixerProvider`/`fixerModel` in a separate thread (`fixerThreadId`). The fixer only fixes (`ready`), the reviewer independently verifies the new head, and code squash merge merges the approved head.
 - **Stateful owner decisions:** `decide` requires an open item in `awaiting_decision` with an idle linked thread; automatic mode keeps the prompt guard prohibiting public actions without owner approval.
-- **GitHub transport safety:** `Github` accepts only single-slash relative paths against `https://api.github.com`, strips the token on log-download redirects, caps job logs at 2 MiB, and tracks per-resource rate limits/ETags in BB KV.
+- **GitHub transport safety:** `Github` accepts only single-slash relative paths against `https://api.github.com`, requires a token for write operations (`POST`/`PUT`), strips the token on log-download redirects, caps job logs at 2 MiB, and tracks per-resource rate limits and `http:v4:*` compact ETags in BB KV.
 - **Maintainer-gate & scanning bounds:** `maintainerGateOnly` (`src/modules/checks/models/check-classifier.ts`) requires corroborating job/annotation/log evidence; host `scan` inspects immediate children only and rejects roots with more than 1,000 entries.
-- **Schedule & credentials:** poll timing uses a minute tick against a computed zoned instant (`src/modules/schedule/models/schedule.ts`); GitHub tokens come from plugin secret settings with `bb env-catalog` (`GH_TOKEN`) fallback.
+- **Schedule & credentials:** full poll timing uses a minute tick against a computed zoned instant (`src/modules/schedule/models/schedule.ts`); GitHub tokens come from plugin secret settings with `bb env-catalog` (`GH_TOKEN`) fallback.
 
 ## Documentation
 
@@ -115,5 +118,5 @@ Production installs on the live BB hub come **only from GitHub** (`bb plugin ins
   - Wrong: `git checkout main && git pull`
   - Right: first `git checkout main`, then `git pull origin main`
 - Check `git status` before editing; parallel agents may share this repo. Preserve others' changes.
-- New code follows `.ai-factory/ARCHITECTURE.md`; do not add business logic to root compatibility shims.
+- New code follows `.ai-factory/ARCHITECTURE.md`; all modules live under `src/` with thin runtime entries (`server.ts`, `app.tsx`, `host.ts`).
 - Never put tokens in code or docs; reference `bb env-catalog` secret names (`GH_TOKEN`) only.

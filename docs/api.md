@@ -2,101 +2,143 @@
 title: Plugin API and commands
 type: component
 created: 2026-10-18
-updated: 2026-10-18
+updated: 2026-12-26
 status: active
-confidence: medium
+confidence: high
 tags: [api, rpc, cli]
-sources: [server.ts, host.ts, app.tsx, core.ts]
+sources:
+  - server.ts
+  - host.ts
+  - app.tsx
+  - src/contracts/rpc.ts
+  - src/contracts/host.ts
+  - src/modules/dispatch/server/handlers/rpc-handlers.ts
+  - src/modules/activity/server/repositories/github-client.ts
+  - src/modules/activity/server/services/fast-poll-service.ts
+  - src/modules/placement/host/checkout-handlers.ts
+  - src/modules/placement/host/release-handlers.ts
 ---
 # Plugin API and commands
 
-TL;DR: Repo Pulse exposes typed BB RPC methods to its app, a BB CLI command group, an agent read tool, and host RPC methods; GitHub requests are outbound calls made by the server (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/contracts/host.ts`).
+TL;DR: Repo Pulse exposes typed BB RPC methods to its app, a BB CLI command group, an agent read tool, background schedules (`poll` and `fast-poll`), and host RPC methods (`inspect`, `scan`, `release`, `update_hub`); GitHub requests (both read and write) are outbound calls made by the server (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/contracts/host.ts`).
 
 ## Purpose
 
-Reference the plugin's callable operations and outbound GitHub route families.
+Reference the plugin's callable operations, background schedules, host handlers, and outbound GitHub API endpoints.
 
 ## How it works
 
-The server builds `rpcContract` from Zod input/output schemas, then supplies handlers when registering that contract with BB (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). The app calls methods through BB's `useRpc`; CLI and agent tools are separate surfaces registered by the same plugin (`app.tsx`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). Contract validation rejects inputs that do not match each method schema before handler results are returned in the declared output shape (`src/contracts/rpc.ts`).
-
-The methods branch by responsibility: `list`, `refresh`, and `config` are reads or refreshes; `save_config`, `scan`, `bind_section`, and `create_section` update configuration or placement; `run`, `batch`, `track`, and `decide` start or continue work; `mark` accepts only its four declared display states (`src/contracts/rpc.ts`). `run` supplies false defaults for both `dryRun` and `automatic`; `track` requires `owner/repo` syntax and a positive integer; `decide` limits note text to 10,000 characters and allows only implement/reject (`src/contracts/rpc.ts`). Runtime handlers serialize mutations, and handler failures propagate to the caller; `batch` instead returns per-repository errors in its declared result (`src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
+The server builds `rpcContract` from Zod input/output schemas and registers handlers in `registerDispatchHandlers` (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). The app calls methods through BB's `useRpc`; CLI commands and the `repo_pulse_list` agent tool are registered alongside the RPC contract. Runtime handlers serialize mutations through the shared serial queue, except `config` (direct read) and `fast-poll` (which runs outside the queue and commits item updates back through the queue).
 
 ## Business rules
 
-The plugin API uses BB's host/plugin trust boundary; this code declares no HTTP server routes (`src/modules/dispatch/server/handlers/rpc-handlers.ts`). GitHub calls use a fixed API origin and optional bearer token; see [Activity and attention](features/activity.md) for request handling (`src/modules/activity/server/repositories/github-client.ts`).
+The plugin API uses BB's host/plugin trust boundary; this code declares no HTTP server routes. Outbound GitHub read calls use an optional bearer token; outbound GitHub write calls (`POST`/`PUT`) strictly require a configured token (`GH_TOKEN` in Env Catalog or the plugin secret setting) and fail closed with `githubTokenRequired` otherwise (`src/modules/activity/server/repositories/github-client.ts`).
 
 ## Public API
 
 ### BB RPC methods
 
-| Method | Input | Caller | Purpose and authorization |
+| Method | Input | Output | Purpose |
 |---|---|---|---|
-| `list` | `null` | App, CLI-backed server | Return snapshot; BB plugin RPC access (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `refresh` | `null` | App, CLI | Poll GitHub now (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `config` | `null` | App settings | Read config (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `save_config` | `Config` | App settings | Validate and persist config (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `scan` | `null` | App settings | Discover checkout paths on configured host (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `routes` | `null` | App and repository-section UI | Return folder list and repository routes (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `bind_section` | `{repo, folderId}` | Repository-section UI | Set or clear manual route (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `create_section` | `{repo}` | Repository-section UI | Create a folder for the checkout via Project Folders (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `run` | `{id, dryRun?, automatic?}` | App / CLI | Start analysis thread or dry-run launch (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `batch` | `null` | App | Dispatch eligible items grouped by repository (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `track` | `{repo, number}` | CLI / RPC caller | Add explicit issue or PR (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `decide` | `{id, decision, note?}` | App / CLI | Continue same thread (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `mark` | `{id, status}` | App | Mark item new, done, muted, or waiting (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+| `list` | `null` | `snapshotSchema` (includes `modelBudget?`) | Return current snapshot and daily model budget status (`src/contracts/rpc.ts`) |
+| `refresh` | `null` | `snapshotSchema` | Run a full GitHub poll now (`src/contracts/rpc.ts`) |
+| `config` | `null` | `configSchema` | Read current plugin config (`src/contracts/rpc.ts`) |
+| `save_config` | `configSchema` | `configSchema` | Validate and persist plugin config (`src/contracts/rpc.ts`) |
+| `scan` | `null` | `Record<repo, path>` | Discover checkout paths on the configured host (`src/contracts/rpc.ts`) |
+| `routes` | `null` | `{ sections, routes }` | Return Project Folders list and repository routes (`src/contracts/rpc.ts`) |
+| `bind_section` | `{ repo, folderId }` | `routeSchema` | Set or clear a manual repository-to-folder binding (`src/contracts/rpc.ts`) |
+| `create_section` | `{ repo }` | `routeSchema` | Create a repository section via Project Folders (`src/contracts/rpc.ts`) |
+| `run` | `{ id, dryRun?, automatic? }` | `{ threadId, prompt, checkoutPath, projectId, folderId }` | Start analysis thread or dry-run launch (`src/contracts/rpc.ts`) |
+| `batch` | `null` | `{ threads, errors }` | Dispatch eligible items grouped by repository (`src/contracts/rpc.ts`) |
+| `track` | `{ repo, number }` | `itemSchema` | Explicitly track an owned issue or PR (`src/contracts/rpc.ts`) |
+| `decide` | `{ id, decision, note? }` | `{ threadId }` | Continue an analysis thread with `implement` or `reject` (note max 10,000 chars) (`src/contracts/rpc.ts`) |
+| `mark` | `{ id, status }` | `boolean` | Mark item `new`, `done`, `muted`, or `waiting` (`src/contracts/rpc.ts`) |
+| `approve_protected_merge` | `{ id, headSha }` | `itemSchema` | Owner one-click approval for an external PR touching `protectedPaths` pinned to `headSha`; triggers immediate code squash merge + release (`src/contracts/rpc.ts`) |
+| `resume_daily_budget` | `null` | `modelBudgetSchema` | Extend today's daily model run limit by `DEFAULT_RESUME_STEP` (20) and resume queued automated PR work (`src/contracts/rpc.ts`) |
+| `retry_release` | `{ repo }` | `{ status, version?, step?, error? }` | Clear stamped release failure on unreleased merged PRs for `repo` and immediately retry the scripted worktree release (`released \| already_released \| nothing_to_release \| failed`) (`src/contracts/rpc.ts`) |
 
 BB mediates authorization for plugin RPC; this contract defines no per-method user/role checks (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).
 
 ### CLI commands
 
-| Command | Caller | Purpose / authorization |
+| Command | Purpose |
+|---|---|
+| `bb repo-pulse list [--json]` | Print current snapshot (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+| `bb repo-pulse refresh` | Poll GitHub immediately (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+| `bb repo-pulse track <owner/repo> <number>` | Explicitly track an issue or PR (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+| `bb repo-pulse decide <item-id> <implement\|reject> [owner note]` | Continue a linked analysis thread (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+| `bb repo-pulse run <item-id> [--dry-run]` | Launch analysis for an item (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+| `bb repo-pulse retry-release <owner/repo>` | Retry a failed or pending release for a repository (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+
+### Agent tool
+
+| Tool | Parameters | Purpose |
 |---|---|---|
-| `bb repo-pulse list [--json]` | BB CLI user | Print current snapshot (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `bb repo-pulse refresh` | BB CLI user | Poll immediately (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `bb repo-pulse track <owner/repo> <number>` | BB CLI user | Explicitly track issue/PR (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `bb repo-pulse decide <item-id> <implement|reject> [owner note]` | BB CLI user | Continue an analysis (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
-| `bb repo-pulse run <item-id> [--dry-run]` | BB CLI user | Launch analysis (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+| `repo_pulse_list` | `{ limit?: 1..50 (default 20) }` | Read-only list of up to 50 items needing attention; no model calls (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+
+### Background schedules & services
+
+| Name | Schedule / Trigger | Queue behavior | Purpose |
+|---|---|---|---|
+| `poll` | `* * * * *` (checks zoned due instant) | Inside serial queue | Full GitHub refresh (issues, PRs, reviews, CI, marketplace) when due (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
+| `fast-poll` | `* * * * *` (every minute) | Outside serial queue (commits changes via queue) | ETag-conditional open PR check across watched repos + pending check/mergeable polling (`src/modules/activity/server/services/fast-poll-service.ts`) |
+| `startup` | Plugin startup service | Inside serial queue | Runs a full refresh on startup when `schedule.mode !== "off"` and `startupDue` is true (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) |
 
 ### Host RPC
 
-| Method | Input | Caller | Purpose / authorization |
+| Method | Input | Output | Purpose |
 |---|---|---|---|
-| `inspect` | `{path, repo}` | Plugin server on selected host | Verify canonical Git root and GitHub origin (`src/contracts/host.ts`, `src/modules/placement/host/checkout-handlers.ts`) |
-| `scan` | `{root}` | Plugin server on selected host | Scan immediate child checkouts (`src/contracts/host.ts`, `src/modules/placement/host/checkout-handlers.ts`) |
+| `inspect` | `{ path, repo }` | `{ path }` | Verify canonical Git root and matching GitHub origin (`src/contracts/host.ts`, `src/modules/placement/host/checkout-handlers.ts`) |
+| `scan` | `{ root }` | `Record<repo, path>` | Scan immediate child checkouts (max 1,000 entries) (`src/contracts/host.ts`, `src/modules/placement/host/checkout-handlers.ts`) |
+| `release` | `{ checkoutPath, repo, defaultBranch?, prs[], runTestBench? }` | Discriminated union: `released` \| `already_released` \| `failed` (`step`: `worktree` \| `semver` \| `build_test` \| `commit_push` \| `test_bench` \| `fast_forward` \| `tag_push`) | Run scripted release in a temporary git worktree: SemVer bump, `CHANGELOG.md`, local build/test, pre-tag 3-OS `test-bench`, fast-forward push, and tag push (`src/contracts/host.ts`, `src/modules/placement/host/release-handlers.ts`) |
+| `update_hub` | `{ repo, expectedVersion, bump, projectId? }` | Discriminated union: `running` \| `not_installed` \| `failed` (`step`: `lock` \| `automation_wait` \| `plugin_list` \| `plugin_update` \| `verify`) | Acquire host lock, wait for hub automation window if active/imminent, run `bb plugin update`, and verify the running version without rollback (`src/contracts/host.ts`, `src/modules/placement/host/release-handlers.ts`) |
 
-The host contract requires nonempty path/repository strings for `inspect`, and a nonempty root for `scan`; output is a canonical path or repository-to-path map (`src/contracts/host.ts`). The host entry wires both methods to handlers (`src/contracts/host.ts`). `inspect` resolves the target, checks directory and Git-root identity, then compares the origin's GitHub repository; any failure is normalized to `checkoutInvalid` (`src/modules/placement/host/checkout-handlers.ts`). `scan` canonicalizes the root, rejects more than 1,000 entries, skips hidden/non-directory children, and checks each remaining directory's origin; per-child Git failures are ignored, while root resolution or enumeration errors reject the call (`src/modules/placement/host/checkout-handlers.ts`).
+`inspect` resolves the target, verifies Git-root identity and matching GitHub origin, and normalizes failures to `checkoutInvalid`. `scan` canonicalizes the root, rejects more than 1,000 entries, skips hidden/non-directory children, and ignores per-child Git failures.
 
-### Outbound GitHub route groups
+### Outbound GitHub API endpoints
 
-The server issues outbound `GET` requests through `Github.get` / `pages`; these are not public Repo Pulse HTTP routes. The poller or explicit `track` operation is the caller. Requests use the configured GitHub token as a bearer credential when present; otherwise they are anonymous (`src/modules/activity/server/repositories/github-client.ts`, `src/modules/activity/server/services/poll-service.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`).
+The server issues outbound requests exclusively through `Github` (`src/modules/activity/server/repositories/github-client.ts`).
 
-| Method and path | Caller | Purpose | Auth |
+#### Read endpoints (`GET`)
+
+| Path | Caller | Purpose | Auth |
 |---|---|---|---|
-| `GET /search/issues?q=repo:get-bb/marketplace...` | Poller | Find owner's open marketplace PRs (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/issues?state=open` | Poller | Collect open issues and PR records (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/pulls/{number}` | Poller | Load PR metadata (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/pulls/{number}/files` | Poller | Read changed files for PR classification (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{sourceRepo}/contents/{path}?ref={sha}` | Marketplace poller | Resolve changed marketplace entry to source plugin (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/commits/{sha}/check-runs` | Marketplace poller | Read PR check results (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/commits/{sha}/status` | Marketplace poller | Read combined commit status (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/check-runs/{id}/annotations` | Marketplace poller | Verify gate-only failure evidence (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/actions/jobs/{jobId}` | Marketplace poller | Read failed job steps (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/issues/{number}/comments` | Poller | Read issue discussion (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/pulls/{number}/reviews` | Poller | Read PR reviews (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/pulls/{number}/comments` | Poller | Read PR review comments (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/issues/{number}` | Explicit tracker | Add or refresh one issue/PR (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) | Optional bearer token |
-| `GET /users/{owner}/repos?type=owner&sort=full_name` | Poller | Discover owned repositories when list is empty (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}` | Poller | Read archived state and default branch (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
-| `GET /repos/{repo}/actions/runs?branch={defaultBranch}&per_page=1` | Poller | Read latest default-branch workflow result (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
+| `GET /repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page=30` | Fast poller (`getConditional`) | Conditional ETag poll for open PR changes (`src/modules/activity/server/services/fast-poll-service.ts`) | Optional bearer token |
+| `GET /search/issues?q=repo:get-bb/marketplace...` | Full poller | Find owner's open marketplace PRs (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
+| `GET /repos/{repo}/issues?state=open` | Full poller | Collect open issues and PR records (`src/modules/activity/server/services/poll-service.ts`) | Optional bearer token |
+| `GET /repos/{repo}/pulls/{number}` | Poller / Fast poller / Merge executor | Load PR metadata (`head.sha`, `draft`, `mergeable`, `merged`, `merge_commit_sha`) | Optional bearer token |
+| `GET /repos/{repo}/pulls/{number}/files` | Poller / Fast poller | Read changed files and line counts (`pullFiles`) | Optional bearer token |
+| `GET /repos/{sourceRepo}/contents/{path}?ref={sha}` | Marketplace poller | Resolve changed marketplace entry to source plugin | Optional bearer token |
+| `GET /repos/{repo}/commits/{sha}/check-runs` | Poller / Fast poller | Read PR check-runs (`checkRuns`, up to 10 pages) | Optional bearer token |
+| `GET /repos/{repo}/commits/{sha}/status` | Poller / Fast poller | Read combined commit status (`commitStatus`) | Optional bearer token |
+| `GET /repos/{repo}/actions/runs?head_sha={sha}&per_page=20` | Poller / Fast poller | Detect fork workflow runs awaiting approval (`action_required`) | Optional bearer token |
+| `GET /repos/{repo}/check-runs/{id}/annotations` | Poller / Failure log service | Read check annotations for gate or failure evidence | Optional bearer token |
+| `GET /repos/{repo}/actions/jobs/{jobId}` & `/logs` | Poller / Failure log service | Read failed job steps and bounded 2 MiB log (`jobLog`) | Optional bearer token (stripped on log redirect) |
+| `GET /repos/{repo}/issues/{number}/comments` | Poller (`get` / `getRaw`) | Read issue/PR discussion and detect `@repo-pulse takeover` triggers | Optional bearer token |
+| `GET /repos/{repo}/pulls/{number}/reviews` | Poller / Fast poller / Merge executor | Read PR reviews and owner `CHANGES_REQUESTED` history | Optional bearer token |
+| `GET /repos/{repo}/pulls/{number}/comments` | Poller | Read PR review comments | Optional bearer token |
+| `GET /repos/{repo}/issues/{number}` | Explicit tracker / Fast poller | Add or refresh one issue/PR | Optional bearer token |
+| `GET /users/{owner}/repos?type=owner&sort=full_name` | Poller | Discover owned repositories when `repositories` is empty | Optional bearer token |
+| `GET /repos/{repo}` | Poller / Release service | Read archived state and `default_branch` | Optional bearer token |
+| `GET /repos/{repo}/actions/runs?branch={defaultBranch}&per_page=1` | Poller | Read latest default-branch workflow result | Optional bearer token |
+| `GET /repos/{repo}/releases?per_page=10`, `/commits/{tag}`, `/compare/{sha}...{tagSha}` | `isCommitReleased` | Check whether a merged commit is already covered by a published release tag | Optional bearer token |
 
-Pagination requests use the same resource family and authentication behavior (`src/modules/activity/server/repositories/github-client.ts`, `src/modules/activity/server/services/poll-service.ts`).
+#### Write endpoints (`POST` / `PUT`)
+
+All write endpoints require a configured GitHub token (`githubTokenRequired` if missing) and never use the ETag cache (`src/modules/activity/server/repositories/github-client.ts`).
+
+| Method and path | Adapter method | Caller | Purpose |
+|---|---|---|---|
+| `POST /repos/{repo}/issues/{number}/comments` | `postIssueComment` | `github-actions-executor.ts`, `release-service.ts` | Post non-LLM screening comments, 24h author reminders, and post-release thank-you comments |
+| `POST /repos/{repo}/pulls/{number}/reviews` | `createPullReview` | `github-actions-executor.ts` | Submit `APPROVE` review on non-owner PRs before squash merge |
+| `PUT /repos/{repo}/pulls/{number}/reviews/{reviewId}/dismissals` | `dismissPullReview` | `github-actions-executor.ts` | Dismiss stale `CHANGES_REQUESTED` reviews by `config.owner` before merge |
+| `PUT /repos/{repo}/pulls/{number}/merge` | `mergePullSquash` | `github-actions-executor.ts` | Deterministic squash merge (`merge_method: "squash"`) pinned to exact `sha` |
+| `POST /repos/{repo}/releases` | `createRelease` | `release-service.ts` | Publish non-draft GitHub Release for the pushed version tag |
 
 ### GitHub transport behavior
 
-`Github` receives an optional token, cache adapter, fetch implementation, shared anonymous budget, abort signal, and resource limit map; its `authenticated` flag reflects token presence, and `remaining` exposes core quota only (`src/modules/activity/server/repositories/github-client.ts`). Each request validates a single-slash relative path, resets an expired anonymous budget, blocks anonymous calls at 45 requests per hour, classifies the resource, and rejects an exhausted resource before fetch (`src/modules/activity/server/repositories/github-client.ts`). Fetch uses the fixed API origin, bearer auth only when configured, optional ETag, a 20-second timeout combined with the lifecycle signal, and redirect mode selected for log downloads (`src/modules/activity/server/repositories/github-client.ts`).
+`Github` validates single-slash relative paths against `https://api.github.com`, resets expired anonymous budgets, blocks anonymous calls at 45 requests/hour, classifies `core` / `search` / `graphql` buckets, and rejects exhausted buckets before fetching. `getConditional` / `get` send `If-None-Match`, return cached compact data on `304`, and persist only allowlisted fields (`COMPACT_FIELDS`) into `http:v4:*`. `getRaw` performs uncached in-memory GETs (used to inspect comment bodies for author takeover phrases without persisting them). `jobLog` strips the GitHub token on 302 redirects to GitHub-owned HTTPS download hosts and caps downloads at 2 MiB.
 
-After the response, resource headers select the quota bucket; invalid or missing numeric headers preserve prior values. A 403/429 response becomes a rate-limit error only when that resource reports zero remaining (`src/modules/activity/server/repositories/github-client.ts`). `get` reads cache first, sends its ETag, returns cached data on 304, throws for other non-OK responses, compacts JSON to collector fields, and writes the compact result plus response ETag (`src/modules/activity/server/repositories/github-client.ts`). `jobLog` validates repository and numeric job id, accepts redirects only to HTTPS GitHub-owned download hosts, sends no GitHub token to the signed URL, rejects absent/error responses or logs above 2 MiB, and cancels the reader in `finally` (`src/modules/activity/models/item.ts`). `pages` fetches up to ten pages of 100 entries, returns when a page is short, and otherwise throws `paginationLimit`; non-array payloads throw `Unexpected GitHub response` (`src/modules/activity/models/item.ts`).
 ## Gotchas
 
 The CLI help fallback omits `track` and `decide` even though both commands are registered (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).

@@ -2,29 +2,36 @@
 title: Gotchas
 type: gotchas
 created: 2026-10-18
-updated: 2026-12-04
+updated: 2026-12-26
 status: active
 confidence: high
 tags: [gotchas, integration, failure-modes]
 sources:
   - host.ts
-  - sections.ts
   - server.ts
   - src/contracts/agent-contract.ts
+  - src/modules/activity/server/services/fast-poll-service.ts
+  - src/modules/dispatch/server/services/dispatch-service.ts
+  - src/modules/dispatch/server/services/github-actions-executor.ts
+  - src/modules/dispatch/server/services/pr-orchestrator.ts
+  - src/modules/dispatch/server/services/release-service.ts
+  - src/modules/dispatch/server/repositories/budget-repository.ts
+  - src/modules/placement/host/checkout-handlers.ts
+  - src/modules/placement/host/release-handlers.ts
+  - src/modules/placement/models/route.ts
   - src/modules/review/models/aif-prompts.ts
   - src/modules/review/models/marker-parser.ts
   - src/modules/review/models/pr-prompts.ts
-  - src/modules/dispatch/server/services/dispatch-service.ts
 ---
 # Gotchas
 
-TL;DR: Launch depends on exact checkout and section identity, owner decisions are stateful thread events, and polling/rate-limit state persists in BB KV (`src/modules/placement/models/route.ts`, `src/modules/review/models/pr-prompts.ts`, `src/modules/activity/server/services/poll-service.ts`).
+TL;DR: Launch and release depend on exact checkout and section identity, code squash merge enforces 5 live guards pinned to `headSha`, daily model budget pauses only LLM launches, and scripted worktree releases surface per-repo failures for «Повторить выпуск».
 
 ## Critical
 
-### A checkout path alone does not authorize a launch
+### A checkout path alone does not authorize a launch or release
 
-**Problem:** Launch revalidates the path as the Git root and compares the GitHub origin to the requested repository (`src/modules/placement/host/checkout-handlers.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
+**Problem:** Launch and host `release` revalidate the path as the canonical Git root and compare the GitHub origin to the requested repository (`src/modules/placement/host/checkout-handlers.ts`, `src/modules/placement/host/release-handlers.ts`).
 
 **Risk:** A parent directory, nested worktree path, or checkout with a mismatched origin fails as `checkoutInvalid`.
 
@@ -37,6 +44,14 @@ TL;DR: Launch depends on exact checkout and section identity, owner decisions ar
 **Risk:** Dispatch stops with `sectionMissing` or `bindingInvalid` when the checkout is not represented by a folder.
 
 **Workaround:** Register the checkout folder or bind the repository to a valid folder on the same host (`src/modules/dispatch/server/services/dispatch-service.ts`).
+
+### Protected-path approval is pinned to one `headSha`
+
+**Problem:** External PRs touching `protectedPaths` (or built-in sensitive filenames like `.env*`, `*secret*`, `*credential*`, `*.pem`, `*.key`) require owner approval via `approve_protected_merge` (`src/modules/policy/models/risk-policy.ts`, `src/modules/dispatch/server/services/github-actions-executor.ts`).
+
+**Risk:** Any new commit pushed to the PR automatically clears `ownerApprovedMergeSha` (`mergeItem` in `src/modules/activity/models/item.ts`) and blocks merge with `headShaMismatch` until the new head is reviewed and re-approved.
+
+**Workaround:** Wait for the new commit's review to finish, then click **Approve merge** («Разрешить слияние») again if needed.
 
 ## High
 
@@ -55,6 +70,22 @@ TL;DR: Launch depends on exact checkout and section identity, owner decisions ar
 **Risk:** The thread id is not saved on the item, even though spawn occurred.
 
 **Workaround:** Restore Project Folders access and retry launch.
+
+### Daily model budget fuse pauses LLM launches only
+
+**Problem:** When `model-budget:v1` reaches `dailyModelRunsLimit` (default 20/day in the configured schedule timezone), new automated LLM review/fixer launches pause (`src/modules/dispatch/server/repositories/budget-repository.ts`).
+
+**Risk:** Queued PR reviews wait until midnight rollover unless the owner extends the limit.
+
+**Workaround:** Click **Continue today** («Продолжить сегодня», RPC `resume_daily_budget`) to add +20 runs for today. Polling, non-LLM screening, code squash merges, and scripted releases continue even while paused.
+
+### Scripted release failures stay stamped until retried
+
+**Problem:** When host `release`, GitHub Release creation, or `update_hub` fails (for example, pre-tag 3-OS `test-bench` failure or hub lock timeout), `release-service.ts` stamps `releaseFailedStep` and `releaseFailedError` on the unreleased merged PRs and does not auto-loop (`src/modules/dispatch/server/services/release-service.ts`).
+
+**Risk:** Automatic polling skips re-running a failed release until the owner intervenes.
+
+**Workaround:** Fix the underlying issue and click **Retry release** («Повторить выпуск») in the repository banner or run `bb repo-pulse retry-release <owner/repo>`.
 
 ### Maintainer gate classification needs corroborating evidence
 
@@ -76,7 +107,7 @@ TL;DR: Launch depends on exact checkout and section identity, owner decisions ar
 
 **Problem:** `bb plugin run aif-chat spawn-worker` and `bring-back` copy from and write back to the thread's configured checkout, not an ad-hoc `/tmp` worktree (`src/modules/review/models/aif-prompts.ts`).
 
-**Risk:** Running `spawn-worker` or `bring-back` during `maintainer_takeover`, `main_fix`, or `issue_autopilot` mutates the shared repository checkout instead of the isolated PR worktree.
+**Risk:** Running `spawn-worker` or `bring-back` during `maintainer_takeover` or `issue_autopilot` mutates the shared repository checkout instead of the isolated PR worktree.
 
 **Workaround:** Edit directly inside the isolated `/tmp` worktree. Read-only `bb plugin run aif-chat spawn-checker --role review|verify` is safe when the brief explicitly pins the absolute worktree path, target `headSha`, and canonical `${checkout}` context paths.
 
@@ -84,9 +115,9 @@ TL;DR: Launch depends on exact checkout and section identity, owner decisions ar
 
 **Problem:** Local checkouts frequently contain untracked `.ai-factory.json`, `.bb/`, or `.claude/` files. Literal `git status` reports the tree as dirty even when no tracked file changed.
 
-**Risk:** Merge and release preconditions fail falsely if they check untracked files.
+**Risk:** Cleanliness checks fail falsely if they inspect untracked files.
 
-**Workaround:** Verify tracked cleanliness with `git status --porcelain --untracked-files=no` (`cleanTrackedTreeRule`).
+**Workaround:** Verify tracked cleanliness with `git status --porcelain --untracked-files=no` (`cleanTrackedTreeRule`). Scripted releases run inside a fresh temporary git worktree so the shared checkout is never mutated.
 
 ### Fork PR verification and infrastructure failures in `test-bench`
 
@@ -100,23 +131,23 @@ TL;DR: Launch depends on exact checkout and section identity, owner decisions ar
 
 ### Checkout scan is shallow and bounded
 
-**Problem:** Scan checks immediate child directories only and rejects roots with over 1000 entries (`src/modules/placement/host/checkout-handlers.ts`).
+**Problem:** Scan checks immediate child directories only and rejects roots with over 1,000 entries (`src/modules/placement/host/checkout-handlers.ts`).
 
 **Risk:** Nested checkouts are not discovered automatically.
 
 **Workaround:** Configure a scan root with direct checkout children or set checkout paths explicitly.
 
-### Schedule polling uses a minute tick and a computed zoned instant
+### `poll` vs `fast-poll` scheduling
 
-**Problem:** SDK cron has no timezone setting; the plugin checks its own scheduled instant inside the minute callback (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).
+**Problem:** Full `poll` uses a minute tick against a computed zoned instant inside the serial queue, while `fast-poll` runs every minute outside the serial queue (`src/modules/dispatch/server/handlers/rpc-handlers.ts`, `src/modules/activity/server/services/fast-poll-service.ts`).
 
-**Risk:** The callback is not itself the configured local schedule and a reload does not imply an immediate poll (`src/modules/schedule/models/schedule.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`).
+**Risk:** A reload does not imply an immediate full poll, and `fast-poll` only tracks open PRs and pending checks (not new issues or marketplace PRs).
 
-**Workaround:** Use the displayed next check and the manual refresh action for an immediate poll.
+**Workaround:** Use the displayed next check and the manual refresh action for an immediate full poll.
 
 ### CLI fallback help is incomplete
 
-**Problem:** The registered CLI includes `track` and `decide`, while fallback help lists only list, refresh, and run (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).
+**Problem:** The registered CLI includes `track` and `decide`, while fallback help lists only `list`, `refresh`, `run`, and `retry-release` (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).
 
 **Risk:** Help output omits valid commands.
 

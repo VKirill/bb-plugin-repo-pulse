@@ -2,7 +2,7 @@
 title: Settings and interface
 type: component
 created: 2026-10-18
-updated: 2026-12-02
+updated: 2026-12-26
 status: active
 confidence: high
 tags: [settings, interface, localization, pr-automation]
@@ -17,19 +17,25 @@ sources:
 ---
 # Settings and interface
 
-TL;DR: The BB app renders a live item snapshot, filters active/all/bot items, exposes repository, schedule, and PR automation settings, shows PR group readiness, and resolves English or Russian strings through a shared dictionary.
+TL;DR: The BB app renders a live item snapshot, filters active/all/bot items, shows the daily model budget pill and resume banner, surfaces per-repository release failure banners with «Повторить выпуск», offers one-click protected-path merge approval, exposes PR-to-release settings, shows PR group readiness, and resolves English or Russian strings through a shared dictionary.
 
 ## Purpose
 
-Give BB users a place to inspect attention items, configure polling and agent options, control the automated PR lifecycle, and launch or decide linked work.
+Give BB users a place to inspect attention items, monitor the daily LLM budget fuse, approve protected-path merges, retry failed releases, configure polling and agent options, and launch or decide linked work.
 
 ## How it works
 
-1. `usePulse` loads the list RPC and subscribes to `changed` realtime events.
+1. `usePulse` loads the `list` RPC (including `modelBudget`) and subscribes to `changed` realtime events.
 2. `Page` reads config and route data, then derives the visible list from the active/all/bots filter.
-3. Settings changes are sent through `save_config`; checkout discovery uses `scan` and section placement uses route RPCs.
-4. UI actions call run, batch, refresh, mark, and decide RPCs; errors are converted to localized text.
+3. Settings changes are sent through `save_config`; checkout discovery uses `scan` and section placement uses `routes`, `bind_section`, and `create_section`.
+4. UI actions call `run`, `batch`, `refresh`, `mark`, `decide`, `approve_protected_merge`, `resume_daily_budget`, and `retry_release` RPCs; errors are converted to localized text.
 5. Locale resolution checks document language, explicit preference, Russifier state, Pokecut language, then visible BB labels; English is the fallback.
+
+## Top-level status & action banners
+
+- **Daily model budget pill & pause banner:** the header displays `Daily model runs: {used}/{limit}` («Запуски моделей сегодня: {used}/{limit}»). When `modelBudget.paused` is true, a warning banner appears with the **Continue today** («Продолжить сегодня») button calling `resume_daily_budget` (+20 runs for today).
+- **Per-repository release failure banner:** when unreleased merged PRs in a repository have `releaseFailedStep`, the repository header shows the redacted failure (`Release failed ({step}): {error}` / «Сбой выпуска ({step}): {error}») alongside the **Retry release** («Повторить выпуск») button calling `retry_release`.
+- **Protected-path merge approval button:** on an open `awaiting_decision` PR with `reviewVerdict === "approve_auto"` and a `protectedPath:*` reason, the row shows **Approve merge** («Разрешить слияние»), calling `approve_protected_merge` pinned to the current `headSha`.
 
 ## Settings form
 
@@ -37,7 +43,7 @@ Give BB users a place to inspect attention items, configure polling and agent op
 
 Scan mode performs the same save first, calls `scan`, replaces the displayed checkout map, then updates local config and calls `onSaved`. Invalid JSON, schema validation, or RPC errors enter the toast path and do not call `onSaved`.
 
-The form branches on schedule mode: daily/twice show a time, twice adds a second time, off hides timezone, and frequent shows the interval field. It also edits repository lists, checkout mapping, automatic and marketplace switches, the prompt contract, and PR automation.
+The form branches on schedule mode: daily/twice show a time, twice adds a second time, off hides timezone, and frequent shows the interval field. It also configures reviewer (`provider`/`model`/`reasoning`) and optional fixer (`fixerProvider`/`fixerModel`/`fixerReasoning`) agents, repository lists, checkout mapping, automatic and marketplace switches, the prompt contract, and PR automation.
 
 ## PR automation settings
 
@@ -45,21 +51,25 @@ The `prAutomation` object is validated by `prAutomationSchema`. The UI exposes t
 
 | Field | Default | UI control | Effect |
 | --- | --- | --- | --- |
-| `enabled` | `true` | Switch | Enables PR metadata enrichment, PR-group dispatch, failure feedback, review, and merge automation. When off, automation gates fail closed. |
-| `prGroupName` | `PR` | Text input, 1-120 chars | Name of the child group inside each repository section. Lookup is trimmed and case-insensitive but must match exactly after normalization. |
-| `autoReviewOnGreen` | `true` | Switch | Allows a passing PR head to enter the AI Factory review stage once per `headSha`. |
-| `autoFeedbackOnFailure` | `true` | Switch | Allows a failing PR head to enter the bounded failure-feedback stage once per `headSha`. |
-| `autoMergeGreenLane` | `true` | Switch | Allows a fully clean Green-Lane evaluation to continue to the merge stage. When off, even approved PRs become Yellow Lane. |
-| `runTestBenchBeforeMerge` | `true` | Switch | Requires the Green-Lane merge prompt to run `test-bench <repository-url> <headSha> --json` across Linux, macOS, and Windows before merging. |
-| `trustedAuthors` | `[]` | One GitHub login per line/whitespace | Additional authors trusted for Green Lane. The configured owner is always trusted; comparisons are case-insensitive. |
-| `autoFixMainFailures` | `false` | Switch | Opt-in: when enabled and the latest default-branch run of an active plugin fails, dispatch one agent per failing commit that fixes the root cause on a `repo-pulse/fix-main-<sha7>` branch and opens a separate PR (never pushes to the default branch). |
-| `maintainerTakeover` | `true` | Switch | Instead of sending review findings or failing checks back to the author, or stopping a clean external/large PR for the owner, a maintainer agent finishes the PR itself: fixes blockers on top of the author's commits, verifies on three systems, merges the verified head and releases. `needs_owner` (scope/product/security decisions) still goes to the owner. |
-| `autoIssues` | `true` | Switch | Issue autopilot: new issues and their comments go to an agent pre-authorized to close already-fixed ones, answer questions, or fix bugs through a verified `Fixes #N` PR, merge, release and close. Product/scope/security decisions stay with the owner as `awaiting_decision`. |
-| `maxReviewRounds` | `3` | Number input, 1-20 | Automated review rounds per PR; the last round cannot request changes publicly, and after the limit a new commit waits for the owner (`reviewRoundLimit`). |
-| `maxAutoMergeChangedLines` | `300` | Number input, 1-10000 | Maximum added plus deleted lines eligible for auto-merge. Empty diffs and larger diffs are Yellow Lane. |
-| `protectedPaths` | `.github/workflows/`, `package.json`, `package-lock.json`, `.npmrc`, `.env` | One path per line | Exact files or directory prefixes that require owner approval. Built-in sensitive names (`.env*`, `secret`, `credential`, `.pem`, `.key`) are protected even when not listed. |
+| `enabled` | `true` | Switch | Master switch for PR enrichment, 1-minute fast-poll, non-LLM screening, review, code merge, and scripted release. |
+| `autoReviewOnGreen` | `true` | Switch | Runs AI Factory review when checks pass (up to 3 parallel reviews). |
+| `reviewWhenNoChecks` | `true` | Switch | Also runs AI Factory review when a repository has zero CI checks. |
+| `autoFeedbackOnFailure` | `true` | Switch | Posts one non-LLM English screening comment per `headSha` when external checks fail. |
+| `autoReleaseAfterMerge` | `true` | Switch | Immediately triggers scripted worktree release after Repo Pulse merges a PR. |
+| `autoReleaseOnMergedPr` | `true` | Switch | Immediately triggers scripted worktree release when any tracked PR is merged. |
+| `runTestBenchBeforeMerge` | `true` | Switch | Runs pre-tag 3-OS `test-bench` (Linux, macOS, Windows) during scripted worktree release. |
+| `maintainerTakeover` | `true` | Switch | Allows gated fixer takeover (owner PRs, `@repo-pulse takeover`, timeout, round limit, or single minor code finding). |
+| `autoIssues` | `true` | Switch | Issue autopilot: answers/closes already-fixed issues or fixes bugs via a verified `Fixes #N` PR. |
+| `prGroupName` | `PR` | Text input, 1–120 chars | Name of the child group inside each repository section (trimmed, case-insensitive match). |
+| `dailyModelRunsLimit` | `20` | Number input, 1–500 | Daily emergency fuse for automated LLM runs; pauses new LLM launches until midnight or «Продолжить сегодня». |
+| `authorReminderHours` | `24` | Number input, 1–336 | Hours of inactivity before posting one non-LLM author reminder comment. |
+| `authorTakeoverHours` | `48` | Number input, 1–720 | Hours of inactivity before gated fixer takeover engages. |
+| `maxReviewRounds` | `3` | Number input, 1–20 | Maximum automated review rounds per PR before takeover or owner decision. |
+| `maxTakeoverRounds` | `2` | Number input, 1–10 | Maximum fixer takeover rounds per PR before parking with `takeoverRoundLimit`. |
+| `trustedAuthors` | `[]` | One GitHub login per line/whitespace | Additional authors exempt from external protected-path merge approval (`owner` is always trusted). |
+| `protectedPaths` | `.github/workflows/`, `package.json`, `package-lock.json`, `.npmrc`, `.env` | One path per line | Exact files or directory prefixes requiring owner approval on external PRs. Built-in sensitive names (`.env*`, `secret`, `credential`, `.pem`, `.key`) are always protected. |
 
-The schema also contains `requiredChecks`, defaulting to `ubuntu`, `windows`, and `macos`; it drives required-check summarization but currently has no separate settings control.
+The schema also defines `requiredChecks` (default `["ubuntu", "windows", "macos"]`) and `reviewStrategy` (default `closure_first`), which have no separate UI controls yet. Legacy fields (`autoMergeGreenLane`, `allowUntrustedGreenLane`, `maxAutoMergeChangedLines`, `autoFixMainFailures`) remain in the schema only for backward compatibility and are not rendered in the UI.
 
 ## PR group readiness indicator
 
@@ -68,43 +78,33 @@ Each repository row uses the `routes` RPC. When the repository route is ready, `
 - Existing group: English `PR group: {name}`; Russian `Группа для запросов на слияние: {name}`.
 - Missing group: English `PR group will be created: {name}`; Russian `Группа для запросов на слияние будет создана: {name}`.
 
-The indicator uses `prGroupId` when the server supplies it, otherwise it looks for a same-parent group with the configured name. It is a readiness/placement hint; creation remains lazy and happens when a PR thread needs the group.
-
 ## PR status pills
 
-Open PR rows can show three independent pill families in addition to kind and workflow status. All pills are localized in English and Russian.
+Open PR rows can show independent localized pill families in addition to kind and workflow status:
 
 | Pill family | Values | English label | Russian label |
 | --- | --- | --- | --- |
 | PR checks | `passing` | Checks passing | Проверки зелёные |
 | PR checks | `failing` | Checks failing | Проверки красные |
 | PR checks | `pending` | Checks pending | Проверки идут |
-| Risk lane | `green_lane` | Green lane | Зелёный коридор |
-| Risk lane | `yellow_lane` | Owner approval | Нужно одобрение |
+| PR checks | `none` | No CI checks | Без проверок CI |
+| PR checks | `checksAwaitingApproval` | Checks await approval | Проверки ждут одобрения |
 | Review verdict | `approve_auto` | Review: approved | Ревью: одобрено |
 | Review verdict | `request_changes` | Review: changes requested | Ревью: нужны правки |
 | Review verdict | `needs_owner` | Review: needs owner | Ревью: нужен владелец |
+| Review findings | Open > 0 | `{count} open blockers` | `Открыто блокеров: {count}` |
+| Review findings | Open = 0 (count > 0) | `All {count} blockers closed` | `Все блокеры закрыты ({count})` |
 
-The check pill reflects the latest summarized head-check state. The lane and verdict pills appear only after the automated review stage has recorded them for the current head; item merging preserves them only while the head SHA is unchanged.
+Legacy Green-Lane / Yellow-Lane pills are no longer rendered; external protected-path holds are represented directly by the `awaiting_decision` status and the **Approve merge** button.
 
 ## Host chrome localization
 
-`mountChromeLocalization` builds exact English/Russian pairs for the plugin title and description; on the plugin settings URL it adds token-related labels. A scheduled microtask resolves the current dictionary, walks text nodes outside Repo Pulse content and excluded elements, and translates exact matching text and selected attributes. A `MutationObserver` watches body changes and a locale observer triggers resynchronization; the returned cleanup marks the callback disposed and disconnects both observers. The translator leaves unmatched text unchanged and does not translate other plugins or GitHub content.
-
-| Mode | Input | Result |
-|---|---|---|
-| Active filter | default filter | Actionable items and active workflow items |
-| All filter | user selection | Every snapshot item |
-| Bots filter | user selection | Non-CI items classified by bot flag/author |
-| English | no Russian locale signal | English dictionary |
-| Russian | language, preference, Pokecut marker, or Russifier label signal | Russian dictionary |
-| RPC failure | rejected app call | Localized error shown in app |
+`mountChromeLocalization` builds exact English/Russian pairs for the plugin title and description; on the plugin settings URL it adds token-related labels. A scheduled microtask resolves the current dictionary, walks text nodes outside Repo Pulse content and excluded elements, and translates exact matching text and selected attributes. A `MutationObserver` watches body changes and a locale observer triggers resynchronization; the returned cleanup marks the callback disposed and disconnects both observers.
 
 ## Business rules
 
-- UI filters do not mutate the stored item collection.
+- UI filters (`active`, `all`, `bots`) do not mutate the stored item collection.
 - `strings()` selects the Russian dictionary only when locale resolution returns `ru`, otherwise it returns English.
-- The settings schema restricts permission modes, schedule values, repository patterns, prompt size, PR automation bounds, trusted-author count, and protected-path count.
 - GitHub token input remains a BB plugin secret setting; documentation and UI text reference only the Env Catalog secret name `GH_TOKEN` for the fallback.
 
 ## Public API
@@ -112,7 +112,7 @@ The check pill reflects the latest summarized head-check state. The lane and ver
 | Import or operation | Source | Purpose |
 |---|---|---|
 | `useStrings`, `strings`, `errorText`, `detectLocale` | `src/shared/i18n.ts` | Resolve locale and user messages |
-| `en`, `ru` dictionaries | `src/shared/messages.ts` | English/Russian labels, including PR automation and pills |
+| `en`, `ru` dictionaries | `src/shared/messages.ts` | English/Russian labels, including budget fuse, protected merge, release retry, and pills |
 | `Page`, `Settings`, `Notifications`, `Count` | `app.tsx` | Main UI surfaces |
 | `RepositorySection`, `useRoutes` | `src/modules/placement/ui/repository-sections.tsx` | Show and edit repository placement plus PR group readiness |
 | `prAutomationSchema`, `configSchema` | `src/modules/settings/models/config.ts` | Validate settings and defaults |

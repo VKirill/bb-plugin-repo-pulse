@@ -2,34 +2,38 @@
 title: Repo Pulse Overview
 type: overview
 created: 2026-10-18
-updated: 2026-10-18
+updated: 2026-12-26
 status: active
-confidence: medium
+confidence: high
 tags: [repo-pulse, overview, bb-plugin]
 sources:
   - package.json
   - server.ts
-  - core.ts
   - app.tsx
   - host.ts
-  - schedule.ts
-  - workflow.ts
+  - src/contracts/rpc.ts
+  - src/contracts/host.ts
+  - src/modules/activity/server/services/fast-poll-service.ts
+  - src/modules/dispatch/server/services/pr-orchestrator.ts
+  - src/modules/dispatch/server/services/release-service.ts
 ---
 # Repo Pulse Overview
 
-TL;DR: Repo Pulse is a BB plugin that polls GitHub activity for configured repositories, presents actionable items in a BB interface, and starts linked agent threads for analysis and owner-approved follow-up (`package.json:9-17`, `src/contracts/rpc.ts`).
+TL;DR: Repo Pulse is a BB plugin that monitors GitHub activity across configured plugin repositories, runs a low-LLM PR-to-release pipeline (1-minute ETag fast-poll, zero-LLM screening, up to 3 parallel AI Factory reviews, deterministic code squash merge, and immediate scripted worktree release with pre-tag 3-OS `test-bench`), and supports manual analysis-first agent dispatch (`package.json`, `src/contracts/rpc.ts`, `src/contracts/host.ts`).
 
 ## What it is
 
-The plugin has server, app, and host entries registered in its package manifest (`package.json:9-17`). The server owns GitHub polling, persistent state, scheduling, RPC handlers, and thread lifecycle events (`src/contracts/rpc.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). The app displays the snapshot, settings, repository sections, and actions (`app.tsx`).
+The plugin registers three thin BB entry points in `package.json`: `server.ts`, `app.tsx`, and `host.ts`, backed by Structured Modules under `src/modules/` (no root legacy shims).
 
-Repo Pulse collects open repository issues and related activity, pull requests and checks, and the owner's marketplace pull requests. The server merges collected items with stored items before publishing a snapshot (`src/modules/activity/server/services/poll-service.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
+- **Server (`server.ts` + `src/modules/`):** runs scheduled full GitHub polling and 1-minute conditional PR fast-polling, stores state in BB KV, enforces a daily LLM budget fuse (`dailyModelRunsLimit = 20`), orchestrates parallel PR reviews and gated fixer takeovers, executes deterministic 5-guard code squash merges, coordinates immediate scripted releases, and exposes typed RPC, CLI (`bb repo-pulse`), and the `repo_pulse_list` agent tool.
+- **App (`app.tsx`):** renders the live snapshot, filters, daily budget pill/resume banner, per-repository release failure banner with **Retry release** («Повторить выпуск»), protected-path **Approve merge** button, owner decision controls, settings, and repository-section / PR-group readiness UI.
+- **Host (`host.ts`):** validates canonical Git checkouts (`inspect`), scans immediate checkout directories (`scan`), executes isolated temporary-worktree releases with pre-tag 3-OS `test-bench` (`release`), and updates the live BB hub plugin (`update_hub`).
 
 ## Stack
 
-- TypeScript ESM plugin, BB SDK `0.6.49`, BB engine `>=0.46` (`package.json:2-8`).
-- React `19.3.1` and Zod `4.6.5` (`package.json:19-24`, `package.json:49-50`).
-- Vitest `5.0.5`, TypeScript `5.7.0`, and `tsx` for development commands (`package.json:53-68`).
+- TypeScript `5.7.0` (strict ESM), BB Plugin SDK `0.6.49`, BB engine `>=0.46` (`package.json`).
+- React `19.3.1`, Radix UI, and Zod `4.6.5` (`package.json`).
+- Vitest `5.0.5` (`jsdom` + React Testing Library) and `tsx` (`package.json`).
 
 ## Quick start
 
@@ -40,11 +44,12 @@ npm test
 npm run build
 ```
 
-The commands map to the package scripts (`package.json:64-68`). Configure the plugin in BB after building; the setup path is in [Deployment](deployment.md).
+Configure GitHub access (plugin secret setting or `GH_TOKEN` in `bb env-catalog`), repository checkouts, and a BB project. See [Deployment](deployment.md) for the setup path.
 
 ## Where to look next
 
-- [Architecture](architecture.md) explains the server, app, host, and external calls.
-- [Feature pages](features/) describe polling, scheduling, dispatch, and repository placement.
-- [API](api.md) lists RPC and CLI operations.
-- [Data model](data-model.md) describes the BB KV records and their writers.
+- [Architecture](architecture.md) explains the server, app, host, Structured Modules, PR-to-release pipeline, and KV state.
+- [Feature pages](features/) describe activity polling, scheduling, agent dispatch, repository placement, and settings/interface.
+- [API](api.md) lists BB RPC, CLI, agent tool, schedules, host RPC, and outbound GitHub read/write endpoints.
+- [Data model](data-model.md) describes BB KV records, schemas, and invariants.
+- [Gotchas](gotchas.md) covers checkout/section matching, protected-path merge approval, daily budget pause, and release retries.

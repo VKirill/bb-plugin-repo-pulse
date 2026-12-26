@@ -2,15 +2,25 @@
 title: Data model
 type: data-model
 created: 2026-10-18
-updated: 2026-10-18
+updated: 2026-12-26
 status: active
-confidence: medium
+confidence: high
 tags: [data-model, storage, lifecycle]
-sources: [core.ts, schedule.ts, sections.ts, server.ts]
+sources:
+  - src/modules/activity/models/item.ts
+  - src/modules/activity/server/repositories/item-repository.ts
+  - src/modules/dispatch/server/repositories/budget-repository.ts
+  - src/modules/dispatch/server/services/pr-orchestrator.ts
+  - src/modules/dispatch/server/services/pr-thread-runner.ts
+  - src/modules/placement/models/route.ts
+  - src/modules/placement/server/services/placement-service.ts
+  - src/modules/schedule/models/schedule.ts
+  - src/modules/settings/models/config.ts
+  - src/contracts/review-contract.ts
 ---
 # Data model
 
-TL;DR: Repo Pulse persists configuration, activity items, polling metadata, rate budgets, rate limits, HTTP cache entries, and archived repository ids in BB key-value storage (`src/modules/activity/server/repositories/item-repository.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`, `src/modules/activity/server/services/poll-service.ts`).
+TL;DR: Repo Pulse persists configuration, activity items, polling metadata, rate budgets/limits, `http:v4:*` compact ETag cache entries, archived repositories, PR thread lineage/run/retry records, the `model-budget:v1` daily fuse, and `legacy-takeover-recovery:v1` migration state in BB KV storage.
 
 ## Schema overview
 
@@ -20,94 +30,126 @@ erDiagram
   CONFIG ||--o{ ROUTE_BINDING : contains
   CONFIG ||--|| SCHEDULE : contains
   ITEM ||--o| THREAD : links
+  ITEM ||--o| PR_RUN : tracks-active-phase
   META ||--o{ RATE_LIMIT : summarizes
   HTTP_CACHE }o..o{ ITEM : supports-polling
+  MODEL_BUDGET ||--o{ PR_RUN : gates-llm-launches
 ```
 
-These are logical records in BB KV, not SQL tables. Item, config, schedule, and route binding structures are declared in Zod schemas (`src/modules/settings/models/config.ts`, `src/modules/schedule/models/schedule.ts`, `src/modules/placement/models/route.ts`).
+These are logical records in BB KV, not SQL tables. Item, config, review finding, schedule, and route binding structures are declared in Zod schemas (`src/modules/settings/models/config.ts`, `src/modules/activity/models/item.ts`, `src/contracts/review-contract.ts`, `src/modules/schedule/models/schedule.ts`, `src/modules/placement/models/route.ts`).
 
 ## Records
 
 ### Config (`config`)
 
-Purpose: plugin settings and repository routing. Startup reads it; settings, scan, binding, and save-config operations write it. Polling, route resolution, scheduling, and thread launch read it (`src/modules/activity/server/repositories/item-repository.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`).
+Purpose: plugin settings, agent selection, repository routing, and PR pipeline configuration (`src/modules/settings/models/config.ts`).
 
 | Field | Meaning |
 |---|---|
-| `owner` | GitHub account queried for owned plugins; default `VKirill` (`src/modules/settings/models/config.ts`). |
-| `repositories` | GitHub `owner/repo` strings; maximum 100 (`src/modules/settings/models/config.ts`). |
-| `excludedRepositories` | Repositories excluded from monitoring; defaults include `VKirill/bb-plugin-agency` (`src/modules/settings/models/config.ts`). |
-| `projectId`, `hostId`, `scanRoot` | BB project, host, and directory used for checkout discovery (`src/modules/settings/models/config.ts`). |
-| `checkouts` | Map from `owner/repo` to local checkout path (`src/modules/settings/models/config.ts`). |
-| `bindings` | Manual repository-to-folder binding records (`src/modules/settings/models/config.ts`, `src/modules/placement/models/route.ts`). |
-| `parentFolderId` | Preferred parent folder id for newly created project sections (`src/modules/settings/models/config.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`). |
-| `provider`, `model`, `reasoning`, `permission` | BB agent spawn options for the reviewer agent (analysis, PR review, failure diagnosis); permission is `full`, `auto`, or `accept-edits` (`src/modules/settings/models/config.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`). |
-| `fixerProvider`, `fixerModel`, `fixerReasoning` | Optional separate agent for code-changing phases (`maintainer_takeover`, `maintainer_merge`, `green_lane_merge`, `post_merge_release`, `main_fix`, issue autopilot). Empty `fixerProvider` = use the reviewer agent. The fixer runs in its own PR thread (`fixerThreadId`), placed in the same PR group. |
-| `prAutomation.maxTakeoverRounds` | Maximum maintainer fix rounds per PR (default 3); afterwards the PR waits for the owner with `takeoverRoundLimit`. |
-| `intervalMinutes` | Frequent mode interval, integer 5–1440 minutes (`src/modules/settings/models/config.ts`). |
+| `owner` | GitHub account queried for owned plugins; default `VKirill`. |
+| `repositories` | GitHub `owner/repo` strings; maximum 100. Empty = discover owned repos. |
+| `excludedRepositories` | Repositories excluded from monitoring; defaults include `VKirill/bb-plugin-agency`. |
+| `projectId`, `hostId`, `scanRoot` | BB project, host, and directory used for checkout discovery. |
+| `checkouts` | Map from `owner/repo` to local checkout path. |
+| `bindings` | Manual repository-to-folder binding records (`src/modules/placement/models/route.ts`). |
+| `parentFolderId` | Preferred parent folder id for newly created project sections. |
+| `provider`, `model`, `reasoning`, `permission` | BB agent spawn options for the reviewer agent (analysis, PR review); permission is `full`, `auto`, or `accept-edits`. |
+| `fixerProvider`, `fixerModel`, `fixerReasoning` | Optional separate agent for code-changing phases (`maintainer_takeover`, issue autopilot). Empty `fixerProvider` = use the reviewer agent. The fixer runs in its own PR thread (`fixerThreadId`), placed in the same PR group. |
+| `intervalMinutes` | Frequent mode interval, integer 5–1440 minutes. |
 | `schedule` | Daily/twice/off/frequent mode, local times, IANA timezone (`src/modules/schedule/models/schedule.ts`). |
-| `automatic` | Enables automatic analysis launches after refresh (`src/modules/settings/models/config.ts`, `src/modules/activity/server/services/poll-service.ts`). |
-| `marketplace` | Enables marketplace polling (`src/modules/settings/models/config.ts`, `src/modules/activity/server/services/poll-service.ts`). |
-| `prompt` | Agent contract with recognized interpolation keys (`src/modules/settings/models/config.ts`, `src/modules/activity/models/item.ts`). |
+| `automatic` | Enables automatic analysis launches after refresh. |
+| `marketplace` | Enables marketplace polling. |
+| `prompt` | Agent contract template with `{{...}}` interpolation keys (max 50,000 chars). |
+| `prAutomation.enabled` | Master switch for PR enrichment, fast-poll, screening, review, code merge, and scripted release (default `true`). |
+| `prAutomation.prGroupName` | Child group name inside each repository section (default `PR`, 1–120 chars). |
+| `prAutomation.autoReviewOnGreen` | Run AI Factory review when checks pass (default `true`). |
+| `prAutomation.reviewWhenNoChecks` | Also run AI Factory review when a repo has zero CI checks (default `true`). |
+| `prAutomation.autoFeedbackOnFailure` | Post non-LLM screening comment on failing external PR checks (default `true`). |
+| `prAutomation.autoReleaseAfterMerge` | Trigger immediate release after Repo Pulse merges a PR (default `true`). |
+| `prAutomation.autoReleaseOnMergedPr` | Trigger immediate release for any tracked merged PR (default `true`). |
+| `prAutomation.runTestBenchBeforeMerge` | Run pre-tag 3-OS `test-bench` during scripted worktree release (default `true`). |
+| `prAutomation.maintainerTakeover` | Allow gated fixer takeover when author requests it, times out, or hits round limits (default `true`). |
+| `prAutomation.autoIssues` | Enable issue autopilot for new issues and issue comments (default `true`). |
+| `prAutomation.reviewStrategy` | Re-review convergence strategy: `closure_first` (default), `search_then_close`, or `full_re_review`. |
+| `prAutomation.maxReviewRounds` | Max automated review rounds per PR before takeover or owner decision (1–20, default `3`). |
+| `prAutomation.maxTakeoverRounds` | Max fixer takeover rounds per PR before parking with `takeoverRoundLimit` (1–10, default `2`). |
+| `prAutomation.authorReminderHours` | Hours of inactivity before posting one non-LLM author reminder (1–336, default `24`). |
+| `prAutomation.authorTakeoverHours` | Hours of inactivity before fixer takeover engages (1–720, default `48`). |
+| `prAutomation.dailyModelRunsLimit` | Daily automated LLM run limit emergency fuse (1–500, default `20`). |
+| `prAutomation.trustedAuthors` | Additional GitHub logins exempt from external protected-path approval (max 100, default `[]`; `owner` is always trusted). |
+| `prAutomation.protectedPaths` | Files/directory prefixes requiring owner approval on external PRs (default: `.github/workflows/`, `package.json`, `package-lock.json`, `.npmrc`, `.env`). Built-in sensitive names (`.env*`, `secret`, `credential`, `.pem`, `.key`) are always protected. |
+| `prAutomation.requiredChecks` | Required check substrings for check summarization (default `["ubuntu", "windows", "macos"]`). |
+
+> **Removed active concepts (retained in schema for backward-compatible KV deserialization only):** `prAutomation.autoMergeGreenLane`, `prAutomation.allowUntrustedGreenLane`, `prAutomation.maxAutoMergeChangedLines` (former 300-line cap), and `prAutomation.autoFixMainFailures` (`main_fix` default-branch auto-fix) are no longer exposed in the UI or used as green/yellow lane tiers or line-count gates.
 
 ### Item (`item:<id>`)
 
-Purpose: durable GitHub activity and workflow state. Startup and polling read records; `put`, mark, launch, and thread lifecycle handlers write them. The app snapshot, attention counter, batch dispatcher, and linked-thread reconciliation read them (`src/modules/activity/server/repositories/item-repository.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
+Purpose: durable GitHub activity and PR-to-release pipeline state (`src/modules/activity/models/item.ts`).
 
-| Field | Meaning |
+| Field group | Fields and meaning |
 |---|---|
-| `id` | Stable item key used as suffix in KV. |
-| `repo`, `sourceRepo` | Target repository and optional source repository, including marketplace origin (`src/modules/activity/models/item.ts`). |
-| `manual`, `decision`, `reason`, `bot`, `ignored` | Explicit tracking, owner decision (`implement`/`reject`), classification, bot and display/exclusion flags (`src/modules/activity/models/item.ts`). |
-| `kind` | `issue`, `pr`, `comment`, `review`, `ci`, or `marketplace` (`src/modules/activity/models/item.ts`). |
-| `number`, `author`, `title`, `url`, `updated` | GitHub source identity and display/update data (`src/modules/activity/models/item.ts`). |
-| `fingerprint` | Change detector used to reopen changed items and track seen state (`src/modules/activity/models/item.ts`). |
-| `status` | Lifecycle: new, running, analysis, awaiting_decision, implementing, rejected, waiting, done, muted, marketplace_waiting, maintainer_waiting (`src/modules/activity/models/item.ts`). |
-| `closed` | Source closure flag; closed records map to done/rejected (`src/modules/activity/models/item.ts`). |
-| `threadId` | BB thread associated with this work (`src/modules/activity/models/item.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`). |
-| `seen` | Fingerprint last acknowledged by user or launch (`src/modules/activity/models/item.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). |
+| Identity | `id`, `repo`, `sourceRepo?`, `kind` (`issue \| pr \| comment \| review \| ci \| marketplace`), `number`, `author`, `title`, `url`, `updated`, `fingerprint`, `closed`. |
+| Flags & manual workflow | `manual?`, `decision?` (`implement \| reject`), `reason?` (`checksFailed \| maintainerLabel`), `bot?`, `ignored?`, `status` (`new \| running \| analysis \| awaiting_decision \| implementing \| rejected \| waiting \| done \| muted \| marketplace_waiting \| maintainer_waiting`), `seen?`. |
+| Threads & placement | `threadId?` (reviewer/main thread), `fixerThreadId?` (separate fixer thread), `prGroupId?`. |
+| PR head & checks | `headSha?`, `isDraft?`, `prChecksState?` (`pending \| passing \| failing \| none`), `checksAwaitingApproval?`, `failedCheckNames?`, `prFiles?`, `prChangedLines?`, `mergeable?` (`boolean \| null`), `mergeableState?`. |
+| Screening, review & findings | `lastFeedbackSha?`, `lastReviewedSha?`, `reviewRounds?`, `handledAt?`, `escalationRereviewSha?`, `reviewVerdict?` (`approve_auto \| request_changes \| needs_owner`), `reviewStrategy?`, `reviewFindings?` (structured `{ id, source, text, status, introducedSha?, resolvedSha?, note? }[]`). |
+| Author-first wait & takeover | `waitingSince?`, `lastAuthorActivityAt?`, `reminderSentForWaitingSince?`, `authorRequestedTakeover?`, `lastTakeoverSha?`, `takeoverPending?`, `takeoverRounds?`. |
+| Protected merge & release | `ownerApprovedMergeSha?` (cleared automatically on new `headSha`), `mergedAt?`, `mergeCommitSha?`, `releasedMergeSha?`, `releaseFailedStep?`, `releaseFailedError?`. |
+| Legacy / diagnostic | `riskLane?` (`green_lane \| yellow_lane`, legacy persisted field—no longer rendered as a UI pill), `riskReasons?` (machine-readable block reasons such as `protectedPath:<file>`, `takeoverRoundLimit`, `headShaChanged`), `lastFixSha?` (legacy). |
 
-Lifecycle transitions occur through `mergeItem` and `threadStatus` (`src/modules/activity/models/item.ts`):
-
-| From | To | Function | When |
-|---|---|---|---|
-| absent | incoming state | `mergeItem` (`src/modules/activity/models/item.ts`) | First observation |
-| open, changed fingerprint | `new` | `mergeItem` (`src/modules/activity/models/item.ts`) | New source activity unless a protected active/decision state applies |
-| active thread | `awaiting_decision` | `threadStatus` (`src/modules/activity/models/item.ts`) | Analysis thread ends without closure |
-| awaiting decision | implementing | `decideUnlocked` (`src/modules/dispatch/server/services/dispatch-service.ts`) | Owner selects implement or reject |
-| any item | done/rejected | `mergeItem` / `threadStatus` (`src/modules/activity/models/item.ts`) | GitHub source closes |
-| idle item | waiting/marketplace_waiting/maintainer_waiting | `threadStatus` (`src/modules/activity/models/item.ts`) | Thread stops or marketplace classification applies |
-| any eligible item | muted | `mark` RPC (`src/modules/dispatch/server/handlers/rpc-handlers.ts`) | User mutes item |
-
-Invariants: closed items resolve according to decision; muted and active phases resist ordinary incoming status replacement; `threadId`, decision, and seen state survive merges (`src/modules/activity/models/item.ts`). The UI marks items as seen by fingerprint and cannot manually mark an active phase (`src/modules/dispatch/server/handlers/rpc-handlers.ts`).
+Invariants enforced by `mergeItem` and `threadStatus` (`src/modules/activity/models/item.ts`):
+- Pushing a new `headSha` resets `waitingSince`, `reminderSentForWaitingSince`, and `ownerApprovedMergeSha` so owner protected-merge approval never carries over to an unreviewed commit.
+- A closed, merged PR with `releasedMergeSha !== mergeCommitSha` stays in `waiting` (instead of `done`) until `release-service.ts` releases it or marks it `already_released`.
+- `threadId`, `fixerThreadId`, `prGroupId`, `reviewFindings`, `lastReviewedSha`, `lastFeedbackSha`, `decision` (while head is unchanged), and `seen` survive poll merges.
 
 ### Route binding
 
-Purpose: pin a repository to a BB project folder and checkout. Settings writes bindings inside `config`; route resolution and agent launch read them. Each binding contains nonempty project, folder, host, and checkout identifiers (`src/modules/placement/models/route.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`).
+Purpose: pin a repository to a BB project folder and checkout inside `config.bindings`. Each binding contains nonempty `projectId`, `folderId`, `hostId`, and `checkoutPath` (`src/modules/placement/models/route.ts`).
 
 ### Poll metadata (`meta`)
 
-Purpose: polling summary. Startup and snapshot read it; refresh writes it. Fields are last-check time, errors, authentication flag, core remaining count, and per-resource rate limits (`src/modules/activity/server/repositories/item-repository.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`, `src/modules/activity/server/services/poll-service.ts`). `lastCheck` is an ISO timestamp; errors are capped to 100 entries (`src/modules/activity/server/services/poll-service.ts`).
+Purpose: full-polling summary (`lastCheck`, `errors` capped to 100 entries, `authenticated`, `remaining` core budget, and `limits` per resource).
 
 ### Anonymous budget (`anonymous-budget`)
 
-Purpose: shared anonymous GitHub request count and reset instant. Refresh and explicit tracking read and write it (`src/modules/activity/server/services/poll-service.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). Request count resets after its one-hour window (`src/modules/activity/server/repositories/github-client.ts`).
+Purpose: shared anonymous GitHub request count (`used`, `reset`) capped at 45 requests per hour (`src/modules/activity/server/repositories/github-client.ts`).
 
 ### Per-token rate limits (`rate-limits:<sha256(token-or-anonymous)>`)
 
-Purpose: preserve core, search, and GraphQL remaining/limit/reset values separately for each credential identity. Refresh and tracking read and write these records (`src/modules/activity/server/services/poll-service.ts`, `src/modules/dispatch/server/handlers/rpc-handlers.ts`). Each resource record has nullable numeric `remaining`, `limit`, and reset epoch (`src/modules/activity/models/item.ts`).
+Purpose: preserve `core`, `search`, and `graphql` remaining/limit/reset values separately for each credential identity (`src/modules/activity/server/repositories/item-repository.ts`).
 
-### HTTP cache (`http:v3:<sha256(request-key)>`)
+### HTTP cache (`http:v4:<sha256(request-key)>`)
 
-Purpose: ETag plus cached response data for GitHub requests. The `Github` transport reads and writes entries as it polls or tracks an item (`src/modules/activity/server/services/poll-service.ts`, `src/modules/activity/server/repositories/github-client.ts`). Cache keys are hashes of request keys; response bodies used for comments are not persisted as arbitrary conversation records (`src/modules/activity/models/item.ts`, `src/modules/activity/server/services/poll-service.ts`).
+Purpose: ETag plus compacted response payload (`COMPACT_FIELDS` only—including `mergeable`, `mergeable_state`, `merged`, `merge_commit_sha`, `tag_name`, etc.; never comment/issue bodies or tokens) for conditional `If-None-Match` requests (`src/modules/activity/server/repositories/item-repository.ts`, `src/modules/activity/server/repositories/github-client.ts`).
 
-### Archived repositories (`archived-repos`)
+### Daily model budget (`model-budget:v1`)
 
-Purpose: retain repositories identified as archived so they can be excluded from watching. Startup and watch filtering read the list; polling writes it (`src/modules/activity/server/repositories/item-repository.ts`, `src/modules/dispatch/server/services/dispatch-service.ts`, `src/modules/activity/server/services/poll-service.ts`). Value is a string array of repository identifiers.
+Purpose: emergency fuse tracking automated LLM launches per local calendar day in `config.schedule.timeZone` (`src/modules/dispatch/server/repositories/budget-repository.ts`).
+
+| Field | Meaning |
+|---|---|
+| `date` | `YYYY-MM-DD` in the configured schedule timezone; automatically resets to `used: 0, extraAllowance: 0` on date rollover. |
+| `used` | Count of automated LLM runs consumed today. |
+| `extraAllowance` | Additional runs granted today by `resume_daily_budget` (+20 per click). |
+| `notifiedAt?` | ISO timestamp recording that the budget-reached notification was already emitted for today. |
+
+### Legacy takeover recovery (`legacy-takeover-recovery:v1`)
+
+Purpose: one-shot migration ledger (`initializedAt`, `pendingIds`, `processedIds`) used by `pr-orchestrator.ts` to cleanly recover PRs left in `takeoverBlocked` by pre-`v0.11.0` releases without looping.
+
+### PR thread lineage & run tracking
+
+| Key | Purpose |
+|---|---|
+| `pr-thread:<threadId>` | Lineage `{ projectId, folderId, prGroupId, repo }` for recursive child/grandchild subthread placement (`src/modules/placement/server/services/placement-service.ts`). |
+| `pr-run:<threadId>` | Active PR automation phase (`review`, `maintainer_takeover`, plus legacy phase values for in-flight deserialization), `itemId`, `headSha`, and optional `unfinished` flag (`src/modules/dispatch/server/services/pr-thread-runner.ts`). |
+| `pr-retry:<itemId>:<phase>:<headSha>` | Provider-failure retry counter (max 2 retries) for transient model/provider errors (`src/modules/dispatch/server/services/pr-thread-runner.ts`). |
+| `gate-result:v1:<checkId>:<completedAt>` | Cached maintainer-gate classification evidence (`src/modules/activity/server/repositories/item-repository.ts`). |
+| `archived-repos` | String array of archived repositories excluded from watching. |
 
 ## Retention and cleanup
 
-The code shown loads and updates KV records but defines no scheduled deletion or retention cleanup for items, cache entries, rate records, or archived repo keys (`src/modules/activity/server/repositories/item-repository.ts`, `src/modules/activity/server/services/poll-service.ts`).
+Repo Pulse loads and updates KV records in place and defines no scheduled retention purge for old items, `http:v4:*` cache entries, or rate records. `model-budget:v1` resets automatically on local date change.
 
 ## Referenced by
 
