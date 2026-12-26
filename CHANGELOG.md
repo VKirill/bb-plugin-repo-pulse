@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0 — 2026-12-26
+
+- Added lightweight 1-minute GitHub fast-poll (`fast-poll-service.ts`, independent `"fast-poll"` schedule running outside the ~60s full poll): 1 ETag-conditional request per repo (`304 Not Modified` skips detail fetches), selective detail refreshes only for changed PRs, and separate pending-check/mergeability tracking.
+- Enabled parallel read-only PR reviews (up to 3 concurrent across PRs, each pinned to its own `headSha`, unblocked by `awaiting_decision` PRs or worktree-isolated fixer threads) while keeping merge and release serialized per repository.
+- Bumped HTTP compact cache to `http:v4:`, whitelisted `mergeable`/`mergeable_state`, and added authenticated uncached write methods (`postIssueComment`, `createPullReview`, `dismissPullReview`, `mergePullSquash`, `createRelease`) on `Github`.
+- Replaced legacy Green/Yellow lanes, 300-line diff limit, `main_fix`, and multi-strategy review selector with a single low-LLM PR lifecycle: non-LLM screening comments for drafts/conflicts/failing checks (never blaming fork `action_required`), plugin-fit-first review, 24h author reminder, 48h/3-review/author-request/minor-fix gated fixer takeover (max 2 rounds, immediate for owner PRs), and deterministic code squash merge (`PUT /pulls/{n}/merge` with exact SHA pin, removing legacy LLM merge phases).
+- Added SHA-pinned owner approval (`approve_protected_merge` RPC + UI button) for external PRs touching `protectedPaths`, invalidated automatically on any new commit.
+- Added KV-backed daily model budget emergency fuse (`model-budget:v1`, default `dailyModelRunsLimit=20`) with once-daily owner notification, UI warning banner, and «Продолжить сегодня» (`resume_daily_budget`) override.
+- Consolidated standing automated PR rules into `skills/repo-pulse/SKILL.md` with checkout-resolved absolute fallback path (verified empirically on fresh `pi` and `antigravity-pool` threads) and shrunk automated `review` and `fix` prompts to 6–7 concise lines (<2 KB, ~95% reduction).
+
 ## 0.9.0 — 2026-12-26
 
 - Structural refactoring release (zero runtime behavior change):
