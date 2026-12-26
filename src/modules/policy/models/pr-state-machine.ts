@@ -104,7 +104,6 @@ export function decideNextPrAction(
   }
 
   if (item.closed) return { kind: "skip" };
-  if (item.roundLimitHandoffSha && item.roundLimitHandoffSha === item.headSha) return { kind: "skip", reason: "roundLimitHandoff" };
 
   if (
     item.takeoverPending &&
@@ -156,6 +155,8 @@ export function decideNextPrAction(
     !externalProtected &&
     !item.isDraft;
   const takeoverRounds = item.takeoverRounds ?? 0;
+  const handedOff = item.roundLimitHandoffSha === headSha;
+  if (handedOff && (!takeoverAllowed || takeoverRounds > config.prAutomation.maxTakeoverRounds)) return { kind: "skip", reason: "roundLimitHandoff" };
 
   const tryTakeover = (
     reason: TakeoverReason,
@@ -231,13 +232,13 @@ export function decideNextPrAction(
   }
 
   if (conflicted) {
-    if (item.lastFeedbackSha !== headSha) {
+    if (!handedOff && item.lastFeedbackSha !== headSha) {
       return { kind: "screen_comment", reason: "conflict", headSha };
     }
     if (item.status !== "waiting") {
       return { kind: "skip", reason: "conflict" };
     }
-  } else if (failingChecks) {
+  } else if (!handedOff && failingChecks) {
     if (isOwner && takeoverAllowed) {
       if (
         item.lastTakeoverSha === headSha ||
@@ -260,6 +261,7 @@ export function decideNextPrAction(
 
   // Step 2–3 — Model Review (every new commit + green checks).
   if (
+    !handedOff &&
     !conflicted &&
     !failingChecks &&
     shouldRunReview(
@@ -300,19 +302,19 @@ export function decideNextPrAction(
     item.lastFeedbackSha === headSha &&
     (conflicted || (failingChecks && !item.checksAwaitingApproval));
 
-  if (waitingAfterReview || waitingAfterScreening) {
+  if (waitingAfterReview || waitingAfterScreening || (handedOff && item.status === "waiting")) {
     if (takeoverRounds > config.prAutomation.maxTakeoverRounds)
       return { kind: "handoff_author", headSha, reason: "takeoverRoundLimit", rereviewPatch: {} };
     if (!takeoverAllowed && reviewRoundLimitReached(item.reviewRounds, config.prAutomation))
       return { kind: "handoff_author", headSha, reason: "reviewRoundLimit", rereviewPatch: {} };
     if (
-      item.lastTakeoverSha === headSha ||
+      (!handedOff && item.lastTakeoverSha === headSha) ||
       (item.riskReasons ?? []).includes("takeoverBlocked")
     ) {
       return { kind: "skip", reason: "alreadyTakenOver" };
     }
 
-    if (isOwner) {
+    if (isOwner && !handedOff) {
       if (takeoverAllowed) {
         return tryTakeover("ownerPr", failingChecks);
       }
@@ -337,9 +339,7 @@ export function decideNextPrAction(
       let triggerReason: TakeoverReason | undefined;
       if (item.authorRequestedTakeover === true) {
         triggerReason = "authorRequested";
-      } else if (
-        reviewRoundLimitReached(item.reviewRounds, config.prAutomation)
-      ) {
+      } else if (!handedOff && reviewRoundLimitReached(item.reviewRounds, config.prAutomation)) {
         triggerReason = "reviewRoundLimit";
       } else if (
         waitingAnchor &&
@@ -347,13 +347,14 @@ export function decideNextPrAction(
       ) {
         triggerReason = "authorTimeout";
       } else if (
+        !handedOff &&
         item.reviewVerdict === "request_changes" &&
         openFindings.length === 1 &&
         openFindings[0].source === "code" &&
         (item.reviewRounds ?? 0) >= 2
       ) {
         triggerReason = "minorFix";
-      } else if (takeoverRounds >= config.prAutomation.maxTakeoverRounds) {
+      } else if (!handedOff && takeoverRounds >= config.prAutomation.maxTakeoverRounds) {
         triggerReason = "blockingFindings";
       }
 

@@ -1107,7 +1107,7 @@ describe("Maintainer takeover", () => {
         const num = Number(url.pathname.match(/issues\/(\d+)/)![1]);
         const body = JSON.parse(String(init?.body ?? "{}")).body;
         posted.push({ number: num, body });
-        return new Response(JSON.stringify({ id: 900 + num, html_url: `https://github.com/owner/repo/pull/${num}#issuecomment-${num}` }), { status: 201 });
+        return new Response(JSON.stringify({ id: 900 + num, html_url: `https://github.com/owner/repo/pull/${num}#issuecomment-${num}`, created_at: "2026-12-26T10:39:27Z" }), { status: 201 });
       }
       return baseFetch(input, init);
     };
@@ -1175,12 +1175,104 @@ describe("Maintainer takeover", () => {
     expect(posted[0].body).toContain("Merge conflict with the base branch");
     expect(posted[0].body).toContain("technical defect");
     const items = (await h.harness.behavior.callRpc("list", null) as any).items as Item[];
-    expect(items.find((i) => i.number === 51)).toMatchObject({ status: "waiting", mergeable: false, mergeableState: "dirty", roundLimitHandoffSha: "sha_51" });
+    expect(items.find((i) => i.number === 51)).toMatchObject({ status: "waiting", mergeable: false, mergeableState: "dirty", roundLimitHandoffSha: "sha_51", waitingSince: "2026-12-26T10:39:27Z" });
     expect(items.find((i) => i.number === 52)?.status).toBe("awaiting_decision");
     expect(items.find((i) => i.number === 53)?.status).toBe("awaiting_decision");
     expect(items.find((i) => i.number === 54)?.status).toBe("awaiting_decision");
     // #55 moved to a new headSha on GitHub -> must NOT stamp old headSha as conflicted or post stale handoff.
     expect(items.find((i) => i.number === 55)).toMatchObject({ status: "awaiting_decision", headSha: "sha_55", mergeable: null });
+  });
+
+  it("formats author handoff comments strictly in English without Cyrillic or mid-word truncation, and backfills waitingSince from matching handoff comment with HTTP 503 retry", async () => {
+    begin();
+    const longEnglish = "First sentence clearly describes the bug in src/a.ts:10. Second sentence explains how to fix it cleanly without breaking existing callers. Third sentence adds extra background details that push the overall length well past two hundred eighty characters so that truncation must land cleanly on a sentence boundary instead of cutting a word.";
+    const comment = buildAuthorHandoffComment({
+      author: "Karatt",
+      headSha: "77e534f2b7faa520",
+      reason: "reviewRoundLimit",
+      conflicted: true,
+      failedCheckNames: ["Проверка типов", "build-ї-check", "test (ubuntu)"],
+      openFindings: [
+        { source: "code", text: "`src/modules/shared-files/sync.ts:177` — **закрытая вкладка может вернуться**. Описание на русском." },
+        { source: "regression", text: "`src/modules/shared-files/models/file-tabs.ts:272` — помилка і їжак." },
+        { source: "regression", text: longEnglish },
+        { source: "code", text: `Fix nulls. ${"generated-component-".repeat(20)}` },
+        { source: "code", text: `src/x.ts:42 ${"generated-component-".repeat(20)}` },
+      ],
+    });
+    expect(comment).not.toMatch(/\p{Script=Cyrillic}/u);
+    expect(comment).toContain("`src/modules/shared-files/sync.ts:177`");
+    expect(comment).toContain("`src/modules/shared-files/models/file-tabs.ts:272`");
+    expect(comment).toContain("Second sentence explains how to fix it cleanly without breaking existing callers.");
+    expect(comment).not.toContain("Third sentence");
+    expect(comment).toContain("- [code] Fix nulls.");
+    expect(comment).not.toContain("generated-componen…");
+    expect(comment).toContain("- `automated check`");
+    expect(comment).toContain("- `test (ubuntu)`");
+
+    // Backfill waitingSince for an already handed-off PR (#51):
+    // 1) Transient HTTP 503 must NOT persist a fake local timestamp;
+    // 2) Next startup retries, matches only the handoff comment for headSha (ignoring unrelated later owner comments), and posts zero duplicates.
+    const posted: string[] = [];
+    let failFirstGet = true;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET" && url.pathname === "/repos/owner/repo/issues/51/comments") {
+        if (failFirstGet) {
+          failFirstGet = false;
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Response(JSON.stringify([
+          { id: 1, user: { login: "owner" }, created_at: "2026-12-26T00:44:07Z", body: "This pull request (commit `sha_51`) currently has **merge conflicts**." },
+          { id: 2, user: { login: "owner" }, created_at: "2026-12-26T10:39:27Z", body: "Hi @Karatt, the automated review round limit was reached for commit `sha_51` with blocking items remaining:" },
+          { id: 3, user: { login: "owner" }, created_at: "2026-12-26T15:00:00Z", body: "Thanks for the update, I will take a look later." },
+        ]), { status: 200 });
+      }
+      if (method === "POST") {
+        posted.push(url.pathname);
+        return new Response(JSON.stringify({ id: 99, created_at: "2026-12-26T11:00:00Z" }), { status: 201 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    };
+    const h = createFakePluginHost({
+      settings: { githubToken: "tok" },
+      sdk: { plugins: { list: async () => ({ plugins: [] }), callRpc: async () => ({ sections }) }, threads: { get: async (i: any) => makeThreadResponse({ id: i.threadId, status: "idle" }) } },
+    } as any);
+    host = h;
+    await h.bb.storage.kv.set("config", configSchema.parse({ owner: "owner", projectId: "project", hostId: "host", repositories: ["owner/repo"], checkouts: { "owner/repo": "/work/repo" }, marketplace: false, prAutomation: { maintainerTakeover: true, maxReviewRounds: 3 } }));
+    await h.bb.storage.kv.set("meta", { lastCheck: new Date().toISOString(), errors: [], authenticated: true, remaining: 4990 });
+    await h.bb.storage.kv.set("item:owner/repo:pr:51", {
+      id: "owner/repo:pr:51",
+      repo: "owner/repo",
+      kind: "pr",
+      number: 51,
+      author: "Karatt",
+      title: "Shared tabs",
+      url: "https://github.com/owner/repo/pull/51",
+      updated: "2026-12-26T00:44:07Z",
+      fingerprint: "fp_51",
+      status: "waiting",
+      closed: false,
+      headSha: "sha_51",
+      lastReviewedSha: "sha_51",
+      prChecksState: "passing",
+      reviewVerdict: "request_changes",
+      reviewRounds: 3,
+      takeoverRounds: 0,
+      mergeable: false,
+      mergeableState: "dirty",
+      roundLimitHandoffSha: "sha_51",
+    });
+    await plugin(h.bb);
+    await h.harness.behavior.runService("startup").done;
+    const after503 = ((await h.harness.behavior.callRpc("list", null)) as any).items.find((i: any) => i.number === 51);
+    expect(after503.waitingSince).toBeUndefined();
+
+    await h.harness.behavior.runService("startup").done;
+    expect(posted).toHaveLength(0);
+    const after = ((await h.harness.behavior.callRpc("list", null)) as any).items.find((i: any) => i.number === 51);
+    expect(after.waitingSince).toBe("2026-12-26T10:39:27Z");
   });
 
   it("warns when a takeover gate block has no matching REPO_PULSE_RESULT", async () => {

@@ -451,14 +451,14 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     const cleanReasons = (item.riskReasons ?? []).filter((r) => r !== "takeoverRoundLimit" && r !== "reviewRoundLimit");
     const { waitingSince: _w, ...base } = item;
     if (item.roundLimitHandoffSha === headSha) {
-      await put({ ...base, status: "waiting", takeoverPending: false, riskReasons: cleanReasons });
+      await put({ ...base, ...(reason === "reviewRoundLimit" ? { waitingSince: item.waitingSince ?? new Date().toISOString() } : {}), status: "waiting", takeoverPending: false, riskReasons: cleanReasons });
       return publish();
     }
     let owned: GithubSession | null = null;
     try {
       const session = github ? await github() : (owned = await createGithub(deps.lifecycle.signal));
-      await postAuthorHandoffComment(session.api, { ...item, headSha }, reason);
-      await put({ ...base, status: "waiting", takeoverPending: false, roundLimitHandoffSha: headSha, riskReasons: cleanReasons });
+      const posted = await postAuthorHandoffComment(session.api, { ...item, headSha }, reason);
+      await put({ ...base, ...(reason === "reviewRoundLimit" ? { waitingSince: posted.createdAt ?? new Date().toISOString() } : {}), status: "waiting", takeoverPending: false, roundLimitHandoffSha: headSha, riskReasons: cleanReasons });
       deps.logger?.info?.(`[orchestrator] Handed PR back to author after round limit: ${item.repo} #${item.number} reason=${reason} sha=${shortSha(headSha)}`);
     } catch (error) {
       if (item.status !== "awaiting_decision") await put({ ...item, status: "waiting", takeoverPending: false, riskReasons: [...cleanReasons, reason] });
@@ -488,6 +488,12 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     let owned: GithubSession | null = null;
     const ensureGithub = async () => (github ? github() : (owned ??= await createGithub(deps.lifecycle.signal)));
     for (const item of [...deps.items.values()]) {
+      if (item.kind === "pr" && !item.closed && item.status === "waiting" && item.headSha && item.roundLimitHandoffSha === item.headSha && !item.waitingSince && (item.takeoverRounds ?? 0) <= config.prAutomation.maxTakeoverRounds && config.prAutomation.maintainerTakeover && !hasExternalProtectedPaths(item, config) && !item.isDraft) {
+        const rows = await (await ensureGithub()).api.getRaw(`/repos/${item.repo}/issues/${item.number}/comments?per_page=100`).catch(() => null);
+        const ts = Array.isArray(rows) ? rows.filter((c: any) => c?.user?.login?.toLowerCase() === config.owner.toLowerCase() && typeof c.created_at === "string" && typeof c.body === "string" && c.body.includes(shortSha(item.headSha!)) && /automated review round limit/i.test(c.body)).map((c: any) => String(c.created_at)).sort().at(-1) : undefined;
+        if (ts) { await put({ ...item, waitingSince: ts }); publish(); }
+        continue;
+      }
       if (processed.has(item.id) || item.kind !== "pr" || item.sourceRepo === "get-bb/marketplace" || item.closed || item.decision || item.status !== "awaiting_decision") continue;
       const hasLimit = (item.riskReasons ?? []).some((r) => r === "takeoverRoundLimit" || r === "reviewRoundLimit"), legacyOwner = !hasLimit && item.reviewVerdict === "needs_owner" && (item.reviewRounds ?? 0) >= config.prAutomation.maxReviewRounds;
       if (!hasLimit && !legacyOwner) continue;
@@ -835,8 +841,9 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
           const readyRoute: ReadyRoute = { ...route, folderId: route.folderId };
 
           if (decision.kind === "maintainer_takeover") {
+            const { roundLimitHandoffSha: _h, ...takeoverItem } = item;
             await prThreadRunner.dispatchPrPhase({
-              item,
+              item: takeoverItem,
               headSha: decision.headSha,
               phase: "maintainer_takeover",
               prompt: prMaintainerTakeoverPrompt({

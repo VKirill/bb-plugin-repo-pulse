@@ -148,21 +148,31 @@ export async function postAuthorReminder(
   };
 }
 
-const redactPublic = (v: string, max = 280) => sanitizeText(v, max).replace(/(?:[A-Za-z]:\\[^\s`'"()]+|\/(?:Users|home|private\/tmp|tmp|var\/folders)\/[^\s`'"()]+|\bthr_[a-z0-9]+\b)/gi, "[redacted]");
+const CYRILLIC_RE = /\p{Script=Cyrillic}/u;
+const cleanPublic = (v: string) => v.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().replace(/(?:[A-Za-z]:\\[^\s`'"()]+|\/(?:Users|home|private\/tmp|tmp|var\/folders)\/[^\s`'"()]+|\bthr_[a-z0-9]+\b)/gi, "[redacted]");
+const redactPublic = (v: string, max = 280, fb = "") => {
+  const s = cleanPublic(v), cut = s.slice(0, max + 1), sent = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? ")), sp = cut.lastIndexOf(" ");
+  return s.length <= max ? s : sent >= 3 ? cut.slice(0, sent + 1).trim() : sp >= 20 ? `${cut.slice(0, sp).trim()}…` : fb;
+};
+const formatPublicFinding = (f: { source: string; text: string }) => {
+  const s = cleanPublic(f.text), refs = [...new Set([...s.matchAll(/[\w./-]+\.[a-z]{1,6}:\d+(?:[–-]\d+)?/gi)].map((m) => `\`${m[0]}\``))].slice(0, 3);
+  const fb = `${refs.length ? `${refs.join(", ")} — ` : ""}open blocking issue from automated review (please inspect and fix).`;
+  return `- [${f.source}] ${CYRILLIC_RE.test(s) ? fb : redactPublic(s, 280, fb)}`;
+};
 
 export function buildAuthorHandoffComment(input: { author: string; headSha: string; reason: "takeoverRoundLimit" | "reviewRoundLimit"; openFindings?: Array<{ source: string; text: string }>; failedCheckNames?: string[]; conflicted?: boolean }): string {
   const handle = sanitizeText(input.author.replace(/^@+/, ""), 64);
-  const findings = (input.openFindings ?? []).slice(0, 10).map((f) => `- [${f.source}] ${redactPublic(f.text)}`);
-  const checks = (input.failedCheckNames ?? []).map((n) => `- \`${redactPublic(n, 100)}\``).filter(Boolean).slice(0, 10);
+  const findings = [...new Set((input.openFindings ?? []).slice(0, 10).map(formatPublicFinding))];
+  const checks = [...new Set((input.failedCheckNames ?? []).map((n) => { const s = cleanPublic(n); return s ? (CYRILLIC_RE.test(s) ? "automated check" : redactPublic(s, 100, "automated check")) : ""; }).filter(Boolean))].slice(0, 10).map((n) => `- \`${n}\``);
   const intro = `${handle ? `Hi @${handle},` : "Hi,"} ${input.reason === "takeoverRoundLimit" ? `automated fix and review rounds for commit \`${shortSha(input.headSha)}\` are complete, but blocking items remain:` : `the automated review round limit was reached for commit \`${shortSha(input.headSha)}\` with blocking items remaining:`}`;
-  return [intro, ...(input.conflicted ? ["", "- Merge conflict with the base branch (please merge/rebase the latest base branch)."] : []), ...(findings.length ? ["", ...findings] : []), ...(checks.length ? ["", "Failing checks:", ...checks] : []), "", "No further automated rounds will run on this commit. Push a new commit addressing these items to reset the round counters and restart automated review."].join("\n");
+  return [intro, ...(input.conflicted ? ["", "- Merge conflict with the base branch (please merge/rebase the latest base branch)."] : []), ...(findings.length ? ["", ...findings] : []), ...(checks.length ? ["", "Failing checks:", ...checks] : []), "", input.reason === "reviewRoundLimit" ? "Push a new commit addressing these items to reset the round counters and restart automated review. If we do not hear back, we will send a reminder and our maintainer agent may step in to finish the PR." : "No further automated rounds will run on this commit. Push a new commit addressing these items to reset the round counters and restart automated review."].join("\n");
 }
 
 export async function postAuthorHandoffComment(api: Pick<Github, "postIssueComment">, item: Pick<Item, "repo" | "number" | "author" | "headSha" | "roundLimitHandoffSha" | "reviewFindings" | "failedCheckNames" | "mergeable" | "mergeableState">, reason: "takeoverRoundLimit" | "reviewRoundLimit") {
   if (!item.headSha || item.roundLimitHandoffSha === item.headSha) return { posted: false };
   const body = buildAuthorHandoffComment({ author: item.author, headSha: item.headSha, reason, openFindings: (item.reviewFindings ?? []).filter((f) => f.status === "open"), failedCheckNames: item.failedCheckNames, conflicted: isPrConflicted(item) });
   const result = await api.postIssueComment(item.repo, item.number, body);
-  return { posted: true, commentId: result.id, commentUrl: result.html_url };
+  return { posted: true, commentId: result.id, commentUrl: result.html_url, createdAt: result.created_at };
 }
 
 export type CodeSquashMergeResult =

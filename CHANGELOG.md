@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.7 — 2026-12-26
+
+- Start the normal 24h author-reminder and 48h `maintainer_takeover` countdown (2 rounds + 1 finalizing round) after a `reviewRoundLimit` author handoff instead of stalling permanently; reserve permanent stops until a new author commit strictly for exhausted takeover rounds (`takeoverRounds > maxTakeoverRounds`) or disallowed takeover (e.g. external protected paths). Backfill `waitingSince` on startup from the matching owner handoff comment's `created_at` without posting a duplicate comment (retrying cleanly on transient GitHub errors) and use the returned GitHub comment `created_at` for new handoffs.
+- Require writing `## Blocking Findings` in concise English in `skills/repo-pulse/SKILL.md` and `prReviewPrompt` (keeping the owner summary in Russian), truncate public handoff comments cleanly at sentence or whole-word boundaries without mid-word cuts, and replace any Cyrillic finding or check name (`\p{Script=Cyrillic}`) with file:line references and a clean English fallback.
+
 ## 0.11.6 — 2026-12-26
 
 - Strip fenced `aif-gate-result` JSON blocks before running prose security/fit keyword checks in `isLegacyFinalRoundNeedsOwner` so non-blocking security gate notes (e.g. `"no confirmed security blocker"`) do not falsely block one-time recovery of legacy final-round `needs_owner` PRs.

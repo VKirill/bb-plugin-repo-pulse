@@ -755,5 +755,39 @@ describe("decideNextPrAction", () => {
         expect(decideNextPrAction({ item, ignored: false, active: false, config: cfg })).toEqual({ kind: "recheck_mergeable", headSha: "abcdef1234567890" });
       }
     });
+
+    it("counts 24h reminder and 48h takeover after reviewRoundLimit handoff, and stops permanently after exhausted takeover rounds or protected paths", () => {
+      const cfg = makeConfig({ maintainerTakeover: true });
+      const t0 = "2026-12-26T10:39:27Z";
+      const at = (h: number) => Date.parse(t0) + h * 3_600_000;
+      const handedOff = makePr({
+        author: "external-dev",
+        status: "waiting",
+        mergeable: false,
+        mergeableState: "dirty",
+        lastReviewedSha: "abcdef1234567890",
+        lastFeedbackSha: "abcdef1234567890",
+        reviewVerdict: "request_changes",
+        reviewRounds: 3,
+        takeoverRounds: 0,
+        roundLimitHandoffSha: "abcdef1234567890",
+        waitingSince: t0,
+      });
+
+      expect(decideNextPrAction({ item: handedOff, ignored: false, active: false, config: cfg, nowMs: at(1) })).toEqual({ kind: "skip", reason: "waitingForAuthor" });
+      expect(decideNextPrAction({ item: handedOff, ignored: false, active: false, config: cfg, nowMs: at(24) })).toEqual({ kind: "author_reminder", headSha: "abcdef1234567890", waitingSince: t0, hoursWaiting: 24 });
+      expect(decideNextPrAction({ item: { ...handedOff, reminderSentForWaitingSince: t0 }, ignored: false, active: false, config: cfg, nowMs: at(48) })).toMatchObject({ kind: "maintainer_takeover", reason: "authorTimeout", takeoverRounds: 0, finalizing: false });
+
+      // Even if a prior takeover already touched this headSha with unexhausted rounds, reviewRoundLimit handoff still counts 24h -> 48h takeover.
+      const priorTakeover = { ...handedOff, takeoverRounds: 1, lastTakeoverSha: "abcdef1234567890" };
+      expect(decideNextPrAction({ item: priorTakeover, ignored: false, active: false, config: cfg, nowMs: at(24) })).toEqual({ kind: "author_reminder", headSha: "abcdef1234567890", waitingSince: t0, hoursWaiting: 24 });
+      expect(decideNextPrAction({ item: { ...priorTakeover, reminderSentForWaitingSince: t0 }, ignored: false, active: false, config: cfg, nowMs: at(48) })).toMatchObject({ kind: "maintainer_takeover", reason: "authorTimeout", takeoverRounds: 1, finalizing: false });
+      // Non-handed-off PR with lastTakeoverSha === headSha keeps alreadyTakenOver guard.
+      expect(decideNextPrAction({ item: { ...priorTakeover, roundLimitHandoffSha: undefined }, ignored: false, active: false, config: cfg, nowMs: at(48) })).toEqual({ kind: "skip", reason: "alreadyTakenOver" });
+
+      // After exhausted takeover rounds (3 > 2) or protected paths -> permanent stop until new commit.
+      expect(decideNextPrAction({ item: { ...handedOff, takeoverRounds: 3 }, ignored: false, active: false, config: cfg, nowMs: at(72) })).toEqual({ kind: "skip", reason: "roundLimitHandoff" });
+      expect(decideNextPrAction({ item: { ...handedOff, prFiles: [".github/workflows/ci.yml"] }, ignored: false, active: false, config: cfg, nowMs: at(72) })).toEqual({ kind: "skip", reason: "roundLimitHandoff" });
+    });
   });
 });

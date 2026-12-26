@@ -209,7 +209,7 @@ export class Github {
     repo: string,
     number: number,
     body: string,
-  ): Promise<{ id: number; html_url?: string }> {
+  ): Promise<{ id: number; html_url?: string; created_at?: string }> {
     if (!REPO_RE.test(repo) || !Number.isSafeInteger(number) || number <= 0)
       throw Error("Invalid GitHub endpoint");
     const response = await this.request(
@@ -224,6 +224,7 @@ export class Github {
     return {
       id: data.id,
       ...(typeof data.html_url === "string" ? { html_url: data.html_url } : {}),
+      ...(typeof data.created_at === "string" ? { created_at: data.created_at } : {}),
     };
   }
   async createPullReview(
