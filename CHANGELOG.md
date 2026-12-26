@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0 — 2026-12-26
+
+- Replaced legacy LLM `post_merge_release` dispatch with a deterministic scripted immediate post-merge release runner (`host.ts`, `src/modules/placement/host/release-handlers.ts`, `src/modules/dispatch/server/services/release-service.ts`) while keeping `post_merge_release` in `prRunSchema` for in-flight upgrade thread reconciliation.
+- Isolated every release in a temporary git worktree under `os.tmpdir()` (read-only `git fetch` on the shared checkout): SemVer/CHANGELOG bump crediting every `@author` and `#number`, local typecheck/test/build, temporary branch push, pre-tag 3-OS `test-bench` on the exact release SHA, `origin/<defaultBranch>` advance re-verification (up to 2 retries), fast-forward and annotated tag push only after all 3 OSes pass, and guaranteed `finally` cleanup.
+- Added GitHub Release creation (`Github.createRelease`), lock- and `auto_tazi6qlubjo`-coordinated hub updates (`update_hub` host RPC using `~/.bb/locks/plugin-update-<id>.lock` + `bb automation show` coordination + silent rollback detection + `running` version check), and polite PR thank-you comments.
+- Added serialized per-repository release queueing so any PR merged during an active release immediately enters the follow-up release.
+- Added «Повторить выпуск» (`retry_release` RPC, `bb repo-pulse retry-release <owner/repo>` CLI, and repository header banner/button in `app.tsx`) for failed releases with EN/RU localization.
+- Updated `AGENTS.md`, `README.md`, `docs/*`, `.ai-factory/DESCRIPTION.md`, and `.ai-factory/ARCHITECTURE.md` to reflect the rebuilt `v0.11.0` architecture.
+
 ## 0.10.1 — 2026-12-26
 
 - Restricted `fast-poll` checkout auto-discovery strictly to repositories owned by `config.owner` when `config.repositories` is empty (preventing third-party reference checkouts from ever being polled).
