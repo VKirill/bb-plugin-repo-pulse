@@ -139,6 +139,13 @@ function installFetch(f: Fixture) {
       f.dismissedReviews.push(Number(dismissMatch[1]));
       return json({ id: Number(dismissMatch[1]), state: "DISMISSED" });
     }
+    if (method === "POST" && path === "/repos/owner/repo/releases") {
+      return json({
+        id: 700,
+        tag_name: "v1.0.1",
+        html_url: "https://github.com/owner/repo/releases/tag/v1.0.1",
+      });
+    }
     if (method === "POST" && path === "/repos/owner/repo/issues/7/comments") {
       const parsed = init?.body ? JSON.parse(String(init.body)) : {};
       if (typeof parsed?.body === "string") {
@@ -214,10 +221,29 @@ async function setupHost(
   const h = createFakePluginHost({
     settings: { githubToken: "test-only" },
     pluginId: "repo-pulse",
-    experimental_callHostRpc: async (call: any) =>
-      call.method === "scan"
-        ? { "owner/repo": "/work/repo" }
-        : { path: call.input.path },
+    experimental_callHostRpc: async (call: any) => {
+      if (call.method === "scan") return { "owner/repo": "/work/repo" };
+      if (call.method === "release")
+        return {
+          status: "released",
+          version: "1.0.1",
+          tagName: "v1.0.1",
+          releaseSha: "rel_sha_101",
+          bump: "patch",
+          changelogBody: "## 1.0.1 — 2026-10-16\n\n- Contribution (#7 by @owner)",
+          releasedMergeShas: (call.input?.prs ?? []).map(
+            (p: any) => p.mergeCommitSha,
+          ),
+          releasedPrNumbers: (call.input?.prs ?? []).map((p: any) => p.number),
+        };
+      if (call.method === "update_hub")
+        return {
+          status: "running",
+          pluginId: "repo",
+          version: call.input?.expectedVersion,
+        };
+      return { path: call.input.path };
+    },
     sdk: {
       plugins: {
         list: async () => ({
@@ -712,13 +738,7 @@ describe("Maintainer takeover", () => {
 
     await idle("thr_1", "Правки верны\nREPO_PULSE_VERDICT: approve_auto");
     expect(f.mergeCalls).toEqual([{ sha: "sha_b", merge_method: "squash" }]);
-    const release = calls(h, "threads.send").at(-1);
-    expect(release.threadId).toBe("thr_2");
-    const releasePrompt = String(release.input[0].text);
-    expect(releasePrompt).toContain("POST-MERGE RELEASE STAGE");
-    expect(releasePrompt).toContain("merged_sha_b");
-
-    await idle("thr_2", "Выпущено\nREPO_PULSE_RESULT: done");
+    // Non-LLM immediate release runner runs without spawning another LLM turn.
     expect(await pr(h)).toMatchObject({
       status: "done",
       closed: true,
@@ -854,15 +874,13 @@ describe("Maintainer takeover", () => {
     await idle("thr_2", "Все проверки прошли\nREPO_PULSE_RESULT: ready");
     expect(f.mergeCalls).toEqual([{ sha: "sha_a", merge_method: "squash" }]);
     expect(await pr(h)).toMatchObject({
-      status: "implementing",
+      status: "done",
       closed: true,
       takeoverPending: false,
       mergeCommitSha: "merged_sha_a",
+      releasedMergeSha: "merged_sha_a",
     });
     expect((await pr(h)).riskReasons ?? []).not.toContain("takeoverBlocked");
-    expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
-      "POST-MERGE RELEASE STAGE",
-    );
   });
 
   it("recovers an unfinished prRun via reconcile() when final ready output exists on disk", async () => {
@@ -887,14 +905,12 @@ describe("Maintainer takeover", () => {
     await h.harness.behavior.callRpc("list", null);
     expect(f.mergeCalls).toEqual([{ sha: "sha_a", merge_method: "squash" }]);
     expect(await pr(h)).toMatchObject({
-      status: "implementing",
+      status: "done",
       closed: true,
       takeoverPending: false,
       mergeCommitSha: "merged_sha_a",
+      releasedMergeSha: "merged_sha_a",
     });
-    expect(String(calls(h, "threads.send").at(-1).input[0].text)).toContain(
-      "POST-MERGE RELEASE STAGE",
-    );
   });
 
   it("spawns a fresh thread when configured provider changes and passes updated model/reasoning on same-provider sends", async () => {
@@ -931,8 +947,8 @@ describe("Maintainer takeover", () => {
     expect(reviewSend.model).toBe("gpt-6.3-astra");
     expect(reviewSend.reasoningLevel).toBe("xhigh");
 
-    // Reviewer approves -> merge dispatches on NEW provider (fresh thread, not old devin thr_2).
-    await idle("thr_1", "Правки верны\nREPO_PULSE_VERDICT: approve_auto");
+    // Reviewer requests another round -> fixer dispatches on NEW provider (fresh thread, not old devin thr_2).
+    await idle("thr_1", "Нужна ещё правка\nREPO_PULSE_VERDICT: request_changes");
     const spawns = calls(h, "threads.spawn");
     expect(spawns).toHaveLength(3);
     expect(spawns[2]).toMatchObject({

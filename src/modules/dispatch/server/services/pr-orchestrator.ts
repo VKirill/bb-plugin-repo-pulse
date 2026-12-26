@@ -12,7 +12,6 @@ import { resolveRoute, type Section } from "../../../placement/index";
 import {
   activePhase,
   prMaintainerTakeoverPrompt,
-  prPostMergeReleasePrompt,
   prReviewPrompt,
 } from "../../../review/index";
 import type { ModelBudgetStatus } from "../repositories/budget-repository";
@@ -60,6 +59,8 @@ export type PrOrchestratorContext = {
   repositoryBusy(repo: string): Promise<boolean>;
   checkModelBudget(): Promise<ModelBudgetStatus>;
   prThreadRunner: PrThreadRunner;
+  triggerRelease(repo: string): Promise<unknown>;
+  isReleasing(repo: string): boolean;
 };
 
 export function createPrOrchestrator(ctx: PrOrchestratorContext) {
@@ -72,6 +73,8 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     persistGithub,
     checkModelBudget,
     prThreadRunner,
+    triggerRelease,
+    isReleasing,
   } = ctx;
 
   const mergeRepoLocks = new Map<string, Promise<unknown>>();
@@ -177,7 +180,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     });
 
     if (result.merged && options.triggerRelease !== false) {
-      await runPrAutomation();
+      await triggerRelease(result.item.repo);
     }
     return result;
   }
@@ -456,7 +459,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
     }
 
     let githubState: GithubSession | null = null;
-    let mergedAny = false;
+    const mergedRepos = new Set<string>();
     const github = async () => {
       githubState ??= await createGithub(deps.lifecycle.signal);
       return githubState;
@@ -650,7 +653,7 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
                 triggerRelease: false,
               });
               if (mergeRes.merged) {
-                mergedAny = true;
+                mergedRepos.add(item.repo);
                 writerRepos.add(item.repo);
               }
               dispatchedItemIds.add(item.id);
@@ -721,15 +724,28 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
           continue;
         }
 
+        if (decision.kind === "post_merge_release") {
+          try {
+            if (isReleasing(item.repo) || (await repoWriterBusy(item.repo))) {
+              if (isReleasing(item.repo)) {
+                await triggerRelease(item.repo);
+              }
+              continue;
+            }
+            writerRepos.add(item.repo);
+            dispatchedItemIds.add(item.id);
+            await triggerRelease(item.repo);
+          } catch (error) {
+            deps.logger?.error?.(
+              `[dispatch] Immediate release trigger failed: ${item.repo} #${item.number} reason=${errorMessage(error)}`,
+            );
+          }
+          continue;
+        }
+
         try {
           if (await itemBusy(item)) continue;
           if ((await checkModelBudget()).paused) continue;
-
-          if (
-            decision.kind === "post_merge_release" &&
-            (await repoWriterBusy(item.repo))
-          )
-            continue;
 
           if (
             decision.kind === "review" &&
@@ -756,32 +772,6 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
             config.prAutomation.prGroupName,
           );
           const readyRoute: ReadyRoute = { ...route, folderId: route.folderId };
-
-          if (decision.kind === "post_merge_release") {
-            const prompt = prPostMergeReleasePrompt({
-              config,
-              item,
-              checkout: checked.path,
-              mergeCommitSha: decision.mergeCommitSha,
-              runTestBench: config.prAutomation.runTestBenchBeforeMerge,
-            });
-            await prThreadRunner.dispatchPrPhase({
-              item,
-              headSha: decision.mergeCommitSha,
-              phase: "post_merge_release",
-              prompt,
-              route: readyRoute,
-              prGroupId: prGroup.id,
-              checkoutPath: checked.path,
-              nextStatus: "implementing",
-            });
-            writerRepos.add(item.repo);
-            dispatchedItemIds.add(item.id);
-            deps.logger?.info?.(
-              `[dispatch] Dispatched PR post-merge release: ${item.repo} #${item.number} mergeSha=${shortSha(decision.mergeCommitSha)}`,
-            );
-            continue;
-          }
 
           if (decision.kind === "maintainer_takeover") {
             await prThreadRunner.dispatchPrPhase({
@@ -879,8 +869,8 @@ export function createPrOrchestrator(ctx: PrOrchestratorContext) {
           );
         }
     }
-    if (mergedAny) {
-      await runPrAutomation();
+    for (const repo of mergedRepos) {
+      await triggerRelease(repo);
     }
   }
 

@@ -550,7 +550,31 @@ function Page() {
         ? i.kind !== "ci" && (i.bot || isBot(i.author))
         : actionable(i) || (!i.ignored && !i.closed && activePhase(i.status))),
   );
-  const repos = [...new Set(visible.map((i) => i.repo))];
+  const failedReleasesByRepo = new Map<
+    string,
+    { step: string; error: string }
+  >();
+  for (const item of data?.items ?? []) {
+    if (
+      item.kind === "pr" &&
+      item.sourceRepo !== "get-bb/marketplace" &&
+      item.status !== "done" &&
+      item.releaseFailedStep &&
+      (!item.mergeCommitSha || item.releasedMergeSha !== item.mergeCommitSha) &&
+      !failedReleasesByRepo.has(item.repo)
+    ) {
+      failedReleasesByRepo.set(item.repo, {
+        step: item.releaseFailedStep,
+        error: item.releaseFailedError ?? "",
+      });
+    }
+  }
+  const repos = [
+    ...new Set([
+      ...visible.map((i) => i.repo),
+      ...(filter !== "bots" ? [...failedReleasesByRepo.keys()] : []),
+    ]),
+  ];
   return (
     <div
       data-rp-content
@@ -720,11 +744,56 @@ function Page() {
         ) : repos.length === 0 ? (
           <p className="rp-card p-6 text-sm text-muted-foreground">{t.empty}</p>
         ) : (
-          repos.map((repo) => (
+          repos.map((repo) => {
+            const failedRelease = failedReleasesByRepo.get(repo);
+            const repoItems = visible.filter((i) => i.repo === repo);
+            return (
             <section className="rp-panel" key={repo}>
-              <h2 className="rp-panel-head text-sm font-medium rp-title">
-                {repo}
-              </h2>
+              <div className="rp-panel-head flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-medium rp-title">{repo}</h2>
+                {failedRelease && (
+                  <div
+                    role="alert"
+                    data-testid={`release-failed-${repo}`}
+                    className="flex flex-wrap items-center gap-2"
+                  >
+                    <span className="rp-pill rp-pill-danger">
+                      {t.releaseFailed
+                        .replace("{step}", failedRelease.step)
+                        .replace("{error}", failedRelease.error)}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() =>
+                        void action(async () => {
+                          const res = await rpc.call("retry_release", { repo });
+                          if (
+                            res.status === "released" ||
+                            res.status === "already_released"
+                          ) {
+                            toast.success(
+                              t.releaseRetried.replace(
+                                "{version}",
+                                res.version ?? "",
+                              ),
+                            );
+                          } else if (res.status === "failed") {
+                            toast.error(
+                              t.releaseFailed
+                                .replace("{step}", res.step ?? "")
+                                .replace("{error}", res.error ?? ""),
+                            );
+                          }
+                        })
+                      }
+                    >
+                      {t.retryRelease}
+                    </Button>
+                  </div>
+                )}
+              </div>
               <RepositorySection
                 repo={repo}
                 route={routeData.routes.find((r) => r.repo === repo)}
@@ -732,12 +801,11 @@ function Page() {
                 reload={routeData.reload}
                 prGroupName={config?.prAutomation.prGroupName ?? "PR"}
               />
+              {repoItems.length > 0 && (
               <div className="rp-panel-body overflow-x-auto rp-items">
                 <Table>
                   <TableBody>
-                    {visible
-                      .filter((i) => i.repo === repo)
-                      .map((item) => (
+                    {repoItems.map((item) => (
                         <TableRow key={item.id}>
                           <TableCell className="min-w-48 max-w-xl whitespace-normal">
                             <div className="flex items-center gap-2 mb-1">
@@ -974,8 +1042,10 @@ function Page() {
                   </TableBody>
                 </Table>
               </div>
+              )}
             </section>
-          ))
+            );
+          })
         )}
         {preview && (
           <details open className="rp-card p-4">

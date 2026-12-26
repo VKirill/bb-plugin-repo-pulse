@@ -61,6 +61,8 @@ export function registerDispatchHandlers({
       queue.run(() => dispatchService.approveProtectedMerge(id, headSha)),
     resume_daily_budget: () =>
       queue.run(() => dispatchService.resumeDailyBudget()),
+    retry_release: ({ repo }) =>
+      queue.run(() => dispatchService.retryRelease(repo)),
   });
 
   bb.experimental_hooks.on("message.dispatch", async (context) => {
@@ -162,6 +164,11 @@ export function registerDispatchHandlers({
         summary: "Launch analysis per repository",
         usage: "bb repo-pulse run <item-id> [--dry-run]",
       },
+      {
+        name: "retry-release",
+        summary: "Retry a failed or pending release for a repository",
+        usage: "bb repo-pulse retry-release <owner/repo>",
+      },
     ],
     run: async (argv) => {
       try {
@@ -197,11 +204,16 @@ export function registerDispatchHandlers({
               ),
             );
             break;
+          case "retry-release":
+            result = await queue.run(() =>
+              dispatchService.retryRelease(argv[1] ?? ""),
+            );
+            break;
           default:
             return {
               exitCode: 0,
               stdout:
-                "bb repo-pulse list [--json] | refresh | run <item-id> [--dry-run]",
+                "bb repo-pulse list [--json] | refresh | run <item-id> [--dry-run] | retry-release <owner/repo>",
             };
         }
         return { exitCode: 0, stdout: JSON.stringify(result) };

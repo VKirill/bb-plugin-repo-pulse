@@ -40,10 +40,17 @@ import {
   type ModelBudgetStatus,
   type ModelBudgetSummary,
 } from "../repositories/budget-repository";
+import type {
+  ReleaseHostInput,
+  ReleaseHostOutput,
+  UpdateHubHostInput,
+  UpdateHubHostOutput,
+} from "../../../../contracts/host";
 import {
   createPrOrchestrator,
   type PrOrchestrator,
 } from "./pr-orchestrator";
+import { createReleaseService } from "./release-service";
 import {
   createPrThreadRunner,
   errorMessage,
@@ -80,6 +87,16 @@ export type DispatchHostClient = {
     input: { root: string },
     options: { hostId: string; signal?: AbortSignal },
   ): Promise<Record<string, string>>;
+  call(
+    method: "release",
+    input: ReleaseHostInput,
+    options: { hostId: string; signal?: AbortSignal },
+  ): Promise<ReleaseHostOutput>;
+  call(
+    method: "update_hub",
+    input: UpdateHubHostInput,
+    options: { hostId: string; signal?: AbortSignal },
+  ): Promise<UpdateHubHostOutput>;
 };
 
 type ConfigRepositoryLike = {
@@ -89,6 +106,13 @@ type ConfigRepositoryLike = {
 
 type PollServiceLike = {
   poll(serviceSignal?: AbortSignal): Promise<ActivityMeta>;
+};
+
+export type RetryReleaseResult = {
+  status: "released" | "already_released" | "nothing_to_release" | "failed";
+  version?: string;
+  step?: string;
+  error?: string;
 };
 
 export type DispatchServiceDependencies = {
@@ -313,6 +337,14 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     );
   }
 
+  const releaseService = createReleaseService({
+    deps,
+    put,
+    publish,
+    createGithub,
+    persistGithub,
+  });
+
   let prOrchestrator!: PrOrchestrator;
   const prThreadRunner = createPrThreadRunner({
     deps,
@@ -327,6 +359,7 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     consumeModelBudget,
     mergePrByCode: (item, options) =>
       prOrchestrator.mergePrByCode(item, options),
+    triggerRelease: (repo) => releaseService.triggerRelease(repo),
   });
   prOrchestrator = createPrOrchestrator({
     deps,
@@ -338,6 +371,8 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     repositoryBusy,
     checkModelBudget,
     prThreadRunner,
+    triggerRelease: (repo) => releaseService.triggerRelease(repo),
+    isReleasing: (repo) => releaseService.isReleasing(repo),
   });
 
   const fastCommitQueue = createSerialQueue({
@@ -876,6 +911,39 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     publish();
   }
 
+  async function retryRelease(repo: string): Promise<RetryReleaseResult> {
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Error("invalidSettings");
+    const result = await releaseService.retryRelease(repo, {
+      trigger: "retry_manual",
+    });
+    if (result.status === "released") {
+      return { status: "released", version: result.version };
+    }
+    if (result.status === "already_released") {
+      return {
+        status: "already_released",
+        ...(result.tagName
+          ? { version: result.tagName.replace(/^v/, "") }
+          : {}),
+      };
+    }
+    if (result.status === "failed") {
+      return {
+        status: "failed",
+        step: result.step,
+        error: result.error,
+      };
+    }
+    if (result.status === "queued") {
+      return {
+        status: "failed",
+        step: "release",
+        error: "Release already in progress; follow-up queued",
+      };
+    }
+    return { status: "nothing_to_release" };
+  }
+
   async function list() {
     await loadInstalled();
     await prThreadRunner.reconcile();
@@ -916,6 +984,9 @@ export function createDispatchService(deps: DispatchServiceDependencies) {
     fastPoll: (serviceSignal?: AbortSignal) =>
       fastPollService.fastPoll(serviceSignal),
     runPrAutomation: prOrchestrator.runPrAutomation,
+    triggerRelease: releaseService.triggerRelease,
+    retryRelease,
+    waitForReleaseIdle: releaseService.waitForIdle,
     dispatchPrPhase: prThreadRunner.dispatchPrPhase,
     handleThreadIdleOrDone: prThreadRunner.handleThreadIdleOrDone,
     handleThreadEvent: prThreadRunner.handleThreadEvent,

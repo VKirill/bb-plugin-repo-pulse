@@ -752,3 +752,76 @@ it("renders SHA-pinned Approve merge button for protected external PRs and calls
     document.documentElement.lang = "en";
   }
 });
+
+it("renders failed release banner and Retry release button on repository header even under active filter", async () => {
+  document.documentElement.lang = "ru-RU";
+  const app = await loadPluginApp(() => import("../app"));
+  const toastSuccess = vi.spyOn(toast, "success");
+  const slot = renderSlot(
+    app.navPanels[0],
+    { subPath: "" },
+    {
+      rpc: {
+        list: () => ({
+          items: [
+            {
+              id: "pr-failed-release",
+              repo: "VKirill/plugin",
+              kind: "pr",
+              number: 55,
+              author: "alice",
+              title: "fix: flaky build",
+              url: "https://github.com/VKirill/plugin/pull/55",
+              updated: "2026-12-26T00:00:00Z",
+              fingerprint: "fp-failed-release",
+              closed: true,
+              status: "waiting",
+              mergedAt: "2026-12-26T00:00:00Z",
+              mergeCommitSha: "merge_sha_55",
+              releaseFailedStep: "test_bench",
+              releaseFailedError: "macos failed",
+            },
+          ],
+          count: 0,
+          lastCheck: null,
+          errors: [],
+          authenticated: true,
+          remaining: 100,
+        }),
+        config: () => configSchema.parse({}),
+        routes: () => ({ sections: [], routes: [] }),
+        retry_release: () => ({
+          status: "released",
+          version: "1.2.4",
+        }),
+      },
+    },
+  );
+  try {
+    await slot.findByRole("heading", { name: "VKirill/plugin" });
+    const banner = await slot.findByTestId("release-failed-VKirill/plugin");
+    expect(banner.textContent).toContain(
+      ru.releaseFailed
+        .replace("{step}", "test_bench")
+        .replace("{error}", "macos failed"),
+    );
+    const retryButton = slot.getByRole("button", { name: ru.retryRelease });
+    fireEvent.click(retryButton);
+    await waitFor(() => {
+      expect(
+        slot.inspection.rpcCalls.some(
+          (call: any) =>
+            call.method === "retry_release" &&
+            call.input.repo === "VKirill/plugin",
+        ),
+      ).toBe(true);
+    });
+    expect(toastSuccess).toHaveBeenCalledWith(
+      ru.releaseRetried.replace("{version}", "1.2.4"),
+    );
+  } finally {
+    slot.lifecycle.unmount();
+    toastSuccess.mockRestore();
+    document.documentElement.lang = "en";
+  }
+});

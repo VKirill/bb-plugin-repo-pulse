@@ -631,3 +631,154 @@ describe("rate-limit snapshot", () => {
     }
   });
 });
+
+describe("retry_release RPC and CLI", () => {
+  it("retries a failed release via retry_release RPC, logs trigger=retry_manual, and supports CLI retry-release", async () => {
+    const original = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET" && url.pathname === "/repos/owner/repo") {
+        return new Response(JSON.stringify({ default_branch: "main" }), {
+          status: 200,
+        });
+      }
+      if (method === "POST" && url.pathname === "/repos/owner/repo/releases") {
+        return new Response(
+          JSON.stringify({
+            id: 701,
+            tag_name: "v1.2.4",
+            html_url: "https://github.com/owner/repo/releases/tag/v1.2.4",
+          }),
+          { status: 201 },
+        );
+      }
+      if (method === "POST") {
+        return new Response(JSON.stringify({ id: 702 }), { status: 201 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    const logs: string[] = [];
+    let h = createFakePluginHost({
+      pluginId: "repo-pulse",
+      settings: { githubToken: "test-only" },
+      experimental_callHostRpc: async (call: any) => {
+        if (call.method === "inspect") return { path: call.input.path };
+        if (call.method === "release") {
+          return {
+            status: "released",
+            version: "1.2.4",
+            tagName: "v1.2.4",
+            bump: "patch",
+            releaseSha: "rel_sha_124",
+            changelogBody: "- fix: retry release (#55, @alice)",
+            releasedMergeShas: ["merge_sha_55"],
+            releasedPrNumbers: [55],
+          };
+        }
+        if (call.method === "update_hub") {
+          return {
+            status: "running",
+            pluginId: "repo-pulse",
+            version: "1.2.4",
+          };
+        }
+        return { path: call.input.path };
+      },
+      sdk: {
+        plugins: {
+          list: async () => ({ plugins: [] }),
+          callRpc: async (args: any) =>
+            args.method === "sections_list"
+              ? {
+                  sections: [
+                    {
+                      id: "folder",
+                      projectId: "project",
+                      hostId: "host",
+                      name: "repo",
+                      parentId: null,
+                      path: "/work/repo",
+                      kind: "folder",
+                    },
+                  ],
+                }
+              : { ok: true },
+        },
+        threads: {
+          spawn: async () => ({ id: "thr_unused" }) as any,
+          get: async () =>
+            makeThreadResponse({ id: "thr_unused", status: "idle" }),
+        },
+      },
+    });
+    const origInfo = h.bb.log.info.bind(h.bb.log);
+    h.bb.log.info = (msg: string) => {
+      logs.push(msg);
+      origInfo(msg);
+    };
+
+    try {
+      await plugin(h.bb);
+      await h.harness.behavior.callRpc(
+        "save_config",
+        configSchema.parse({
+          projectId: "project",
+          hostId: "host",
+          checkouts: { "owner/repo": "/work/repo" },
+        }),
+      );
+      const failedPr = {
+        ...githubItem("owner/repo", "pr", {
+          id: 55,
+          number: 55,
+          title: "fix: retry release",
+          user: { login: "alice" },
+          html_url: "https://github.com/owner/repo/pull/55",
+          updated_at: "2026-12-26T00:00:00Z",
+          state: "closed",
+        }),
+        closed: true,
+        status: "waiting" as const,
+        mergedAt: "2026-12-26T00:00:00Z",
+        mergeCommitSha: "merge_sha_55",
+        releaseFailedStep: "test_bench",
+        releaseFailedError: "macos failed",
+      };
+      await h.bb.storage.kv.set("item:" + failedPr.id, failedPr);
+      h = await h.harness.lifecycle.reload(plugin);
+      const origInfoReloaded = h.bb.log.info.bind(h.bb.log);
+      h.bb.log.info = (msg: string) => {
+        logs.push(msg);
+        origInfoReloaded(msg);
+      };
+
+      const res = await h.harness.behavior.callRpc("retry_release", {
+        repo: "owner/repo",
+      });
+      expect(res).toEqual({
+        status: "released",
+        version: "1.2.4",
+      });
+      expect(
+        logs.some(
+          (line) =>
+            line.includes("[release]") && line.includes("trigger=retry_manual"),
+        ),
+      ).toBe(true);
+
+      const cli = await h.harness.behavior.runCli([
+        "retry-release",
+        "owner/repo",
+      ]);
+      expect(cli.exitCode).toBe(0);
+      expect(JSON.parse(cli.stdout)).toEqual({
+        status: "nothing_to_release",
+      });
+    } finally {
+      globalThis.fetch = original;
+      await h.harness.lifecycle.dispose();
+    }
+  });
+});

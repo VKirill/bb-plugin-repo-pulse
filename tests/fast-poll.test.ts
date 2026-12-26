@@ -568,12 +568,35 @@ describe("parallel PR review orchestrator", () => {
       plugins: plugins as any,
     });
 
+    const hostCalls: Array<{ method: string; input: any }> = [];
     const dispatch = createDispatchService({
       plugins: plugins as any,
       threads: threads as any,
       realtime: { publish: () => {} } as any,
       host: {
-        call: async (_method: any, input: any) => ({ path: input.path }) as any,
+        call: async (method: any, input: any) => {
+          hostCalls.push({ method, input });
+          if (method === "release")
+            return {
+              status: "released",
+              version: "1.0.1",
+              tagName: "v1.0.1",
+              releaseSha: "rel_sha",
+              bump: "patch",
+              changelogBody: "## 1.0.1",
+              releasedMergeShas: (input.prs ?? []).map(
+                (p: any) => p.mergeCommitSha,
+              ),
+              releasedPrNumbers: (input.prs ?? []).map((p: any) => p.number),
+            } as any;
+          if (method === "update_hub")
+            return {
+              status: "running",
+              pluginId: "repo",
+              version: input.expectedVersion,
+            } as any;
+          return { path: input.path } as any;
+        },
       },
       kv,
       configRepo,
@@ -613,7 +636,7 @@ describe("parallel PR review orchestrator", () => {
       },
     });
 
-    return { dispatch, items, spawned, threadStatuses, logs };
+    return { dispatch, items, spawned, threadStatuses, logs, hostCalls };
   }
 
   it("dispatches up to 3 concurrent reviews in the same repo, defers the 4th until a slot frees, and is not blocked by awaiting_decision", async () => {
@@ -696,7 +719,7 @@ describe("parallel PR review orchestrator", () => {
     expect(items.get(reviewPr.id)?.status).toBe("analysis");
   });
 
-  it("keeps post_merge_release writers strictly serialized per repository", async () => {
+  it("runs scripted non-LLM release once per repository for pending merged PRs without spawning LLM threads", async () => {
     const merged1 = makePrItem({
       number: 20,
       closed: true,
@@ -712,16 +735,18 @@ describe("parallel PR review orchestrator", () => {
       mergeCommitSha: "merge_sha_21",
     });
 
-    const { dispatch, items, spawned } = await setupOrchestrator([
+    const { dispatch, spawned, hostCalls } = await setupOrchestrator([
       merged1,
       merged2,
     ]);
 
     await dispatch.runPrAutomation();
-    expect(spawned).toHaveLength(1);
-    expect(spawned[0].metadata.phase).toBe("post_merge_release");
-    expect(items.get(merged1.id)?.status).toBe("implementing");
-    expect(items.get(merged2.id)?.status).toBe("waiting");
+    expect(spawned).toHaveLength(0);
+    const releaseCalls = hostCalls.filter((c) => c.method === "release");
+    expect(releaseCalls).toHaveLength(1);
+    expect(releaseCalls[0].input.prs.map((p: any) => p.number)).toEqual([
+      20, 21,
+    ]);
   });
 
   it("ignores third-party checkouts outside config.owner when config.repositories is empty", async () => {

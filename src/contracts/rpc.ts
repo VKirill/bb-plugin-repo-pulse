@@ -100,4 +100,20 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: modelBudgetSchema,
   },
+  retry_release: {
+    input: z.object({
+      repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+    }),
+    output: z.object({
+      status: z.enum([
+        "released",
+        "already_released",
+        "nothing_to_release",
+        "failed",
+      ]),
+      version: z.string().optional(),
+      step: z.string().optional(),
+      error: z.string().optional(),
+    }),
+  },
 });

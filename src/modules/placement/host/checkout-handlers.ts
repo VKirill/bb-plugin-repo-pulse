@@ -8,8 +8,9 @@ import { hostContract } from "../../../contracts/host";
 
 const exec = promisify(execFile);
 
-export const checkoutHandlers: ExperimentalHostRpcHandlers<
-  typeof hostContract
+export const checkoutHandlers: Pick<
+  ExperimentalHostRpcHandlers<typeof hostContract>,
+  "inspect" | "scan"
 > = {
   inspect: async ({ path: target, repo }, ctx) => {
     try {

@@ -192,6 +192,9 @@ export const en = {
   reviewNotApproved: "This PR has not passed automated review.",
   openFindings: "Open review blockers must be resolved before merge.",
   checksNotPassing: "PR checks are not passing yet.",
+  retryRelease: "Retry release",
+  releaseFailed: "Release failed ({step}): {error}",
+  releaseRetried: "Release v{version} published",
 };
 export const ru: Record<keyof typeof en, string> = {
   analysis: "Анализ",
@@ -387,4 +390,7 @@ export const ru: Record<keyof typeof en, string> = {
   reviewNotApproved: "Этот PR ещё не прошёл автоматическое ревью.",
   openFindings: "Перед слиянием нужно закрыть открытые замечания ревью.",
   checksNotPassing: "Проверки PR ещё не зелёные.",
+  retryRelease: "Повторить выпуск",
+  releaseFailed: "Сбой выпуска ({step}): {error}",
+  releaseRetried: "Выпуск v{version} опубликован",
 };

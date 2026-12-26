@@ -475,6 +475,13 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
             : "2026-12-11T10:15:00Z",
         pull_request: {},
       };
+      if (method === "POST" && path === "/repos/owner/repo/releases") {
+        return json({
+          id: 701,
+          tag_name: "v1.0.1",
+          html_url: "https://github.com/owner/repo/releases/tag/v1.0.1",
+        });
+      }
       if (path === "/repos/owner/repo")
         return json({ default_branch: "main", archived: false });
       if (path === "/repos/owner/repo/issues") return json([pr]);
@@ -511,10 +518,32 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
     const h = createFakePluginHost({
       settings: { githubToken: "test-only" },
       pluginId: "repo-pulse",
-      experimental_callHostRpc: async (call: any) =>
-        call.method === "scan"
-          ? { "owner/repo": "/work/repo" }
-          : { path: call.input.path },
+      experimental_callHostRpc: async (call: any) => {
+        if (call.method === "scan") return { "owner/repo": "/work/repo" };
+        if (call.method === "release")
+          return {
+            status: "released",
+            version: "1.0.1",
+            tagName: "v1.0.1",
+            releaseSha: "rel_sha_r2",
+            bump: "patch",
+            changelogBody:
+              "## 1.0.1 — 2026-12-11\n\n- External contribution (#7 by @external-contributor)",
+            releasedMergeShas: (call.input?.prs ?? []).map(
+              (p: any) => p.mergeCommitSha,
+            ),
+            releasedPrNumbers: (call.input?.prs ?? []).map(
+              (p: any) => p.number,
+            ),
+          };
+        if (call.method === "update_hub")
+          return {
+            status: "running",
+            pluginId: "repo",
+            version: call.input?.expectedVersion,
+          };
+        return { path: call.input.path };
+      },
       sdk: {
         plugins: {
           list: async () => ({ plugins: [] }),
@@ -640,24 +669,16 @@ describe("End-to-end PR author-fix -> closure_first -> auto-merge flow", () => {
       ].join("\n"),
     });
 
-    // Server approves under closure_first with explicit approve_auto, merges via code squash merge, and immediately dispatches post_merge_release!
+    // Server approves under closure_first with explicit approve_auto, merges via code squash merge, and runs the scripted non-LLM release runner (0 extra LLM prompts!).
     expect(mergeCalls).toBe(1);
-    expect(prompts).toHaveLength(3);
-    expect(prompts[2]).toContain("POST-MERGE RELEASE STAGE");
-    expect(prompts[2]).toContain("sha_merged_round2");
-
-    // 5. post_merge_release finishes cleanly -> PR is done with all findings resolved.
-    statuses.set("thr_pr_1", "idle");
-    await h.harness.behavior.emitThreadEvent("thread.idle", {
-      thread: makeThreadResponse({ id: "thr_pr_1", status: "idle" }),
-      lastAssistantText: "Выпущено.\n\nREPO_PULSE_RESULT: done",
-    });
+    expect(prompts).toHaveLength(2);
 
     const finalSnap = (await h.harness.behavior.callRpc("list", null)) as {
       items: Item[];
     };
     const prFinal = finalSnap.items.find((i) => i.kind === "pr")!;
     expect(prFinal.status).toBe("done");
+    expect(prFinal.releasedMergeSha).toBe("sha_merged_round2");
     expect(prFinal.reviewFindings).toHaveLength(2);
     expect(prFinal.reviewFindings!.every((f) => f.status === "resolved")).toBe(true);
   });

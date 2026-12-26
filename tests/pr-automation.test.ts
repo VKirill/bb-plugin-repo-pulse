@@ -64,6 +64,7 @@ type PrFixture = {
   }>;
   dismissedReviews?: number[];
   createdReviews?: Array<{ commit_id: string; event: string }>;
+  createdReleases?: Array<{ tag_name: string; name: string; body: string }>;
   postedComments?: string[];
 };
 
@@ -137,6 +138,23 @@ function installGithubFetch(fixture: PrFixture) {
       fixture.dismissedReviews ??= [];
       fixture.dismissedReviews.push(Number(dismissMatch[1]));
       return json({ id: Number(dismissMatch[1]), state: "DISMISSED" });
+    }
+    if (method === "POST" && path === "/repos/owner/repo/releases") {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      fixture.createdReleases ??= [];
+      fixture.createdReleases.push({
+        tag_name: String(parsed?.tag_name ?? ""),
+        name: String(parsed?.name ?? ""),
+        body: String(parsed?.body ?? ""),
+      });
+      return json(
+        {
+          id: 700 + fixture.createdReleases.length,
+          tag_name: String(parsed?.tag_name ?? "v0.1.1"),
+          html_url: `https://github.com/owner/repo/releases/tag/${parsed?.tag_name ?? "v0.1.1"}`,
+        },
+        201,
+      );
     }
     if (method === "POST" && path === "/repos/owner/repo/issues/7/comments") {
       const parsed = init?.body ? JSON.parse(String(init.body)) : {};
@@ -238,13 +256,38 @@ async function setupAutomationHost(
   let spawnCount = 0;
   const threadStatuses = new Map<string, string>();
   const threadProviders = new Map<string, string>();
+  const hostRpcCalls: Array<{ method: string; input: any }> = [];
   const h = createFakePluginHost({
     settings: { githubToken: "test-only" },
     pluginId: "repo-pulse",
-    experimental_callHostRpc: async (call: any) =>
-      call.method === "scan"
-        ? { "owner/repo": "/work/repo" }
-        : { path: call.input.path },
+    experimental_callHostRpc: async (call: any) => {
+      hostRpcCalls.push({ method: call.method, input: call.input });
+      if (call.method === "scan") return { "owner/repo": "/work/repo" };
+      if (call.method === "release") {
+        const prs = call.input.prs ?? [];
+        return {
+          status: "released",
+          version: "0.2.1",
+          tagName: "v0.2.1",
+          bump: "patch",
+          releaseSha: "rel_sha_021",
+          changelogBody: prs
+            .map((p: any) => `- ${p.title} (#${p.number}, @${p.author})`)
+            .join("\n"),
+          releasedMergeShas: prs.map((p: any) => p.mergeCommitSha),
+          releasedPrNumbers: prs.map((p: any) => p.number),
+        };
+      }
+      if (call.method === "update_hub") {
+        return {
+          status: "running",
+          pluginId: "repo",
+          version: call.input.expectedVersion,
+          alreadyCurrent: false,
+        };
+      }
+      return { path: call.input.path };
+    },
     sdk: {
       plugins: {
         list: async () => ({ plugins: [] }),
@@ -314,6 +357,7 @@ async function setupAutomationHost(
   );
   (h as any).markThreadIdle = (threadId: string) =>
     threadStatuses.set(threadId, "idle");
+  (h as any).hostRpcCalls = hostRpcCalls;
   return h;
 }
 
@@ -480,16 +524,22 @@ describe("PR automation lifecycle", () => {
       expect(fixture.mergeCalls).toEqual([
         { sha: "sha_green_1", merge_method: "squash" },
       ]);
-      // No green_lane_merge LLM prompt; immediately dispatched post_merge_release!
+      // No green_lane_merge or post_merge_release LLM prompt; non-LLM release runner executed immediately!
       expect(spawnInputs(h)).toHaveLength(1);
-      expect(sendInputs(h)).toHaveLength(1);
-      const releasePrompt = String(sendInputs(h)[0].input[0].text);
-      expect(releasePrompt).toContain("POST-MERGE RELEASE STAGE");
-      expect(releasePrompt).not.toContain("GREEN-LANE MERGE STAGE");
-      expect(releasePrompt).toContain("merged_sha_green_1");
-      expect(sendInputs(h)[0].threadId).toBe("thr_root");
+      expect(sendInputs(h)).toHaveLength(0);
+      expect(
+        (h as any).hostRpcCalls.some(
+          (call: any) => call.method === "release",
+        ),
+      ).toBe(true);
+      expect(
+        (h as any).hostRpcCalls.some(
+          (call: any) => call.method === "update_hub",
+        ),
+      ).toBe(true);
+      expect(fixture.createdReleases).toHaveLength(1);
+      expect(fixture.postedComments?.at(-1)).toContain("v0.2.1");
 
-      await emitIdle(h, "Выпущено\nREPO_PULSE_RESULT: done");
       expect(await item(h)).toMatchObject({
         status: "done",
         closed: true,
@@ -560,28 +610,26 @@ describe("PR automation lifecycle", () => {
       expect(fixture.mergeCalls).toEqual([
         { sha: "sha_green_1", merge_method: "squash" },
       ]);
-      expect(sendInputs(h)).toHaveLength(1);
-      const releasePrompt = String(sendInputs(h)[0].input[0].text);
-      expect(releasePrompt).toContain(
-        "CUSTOM OWNER CONTRACT for owner/repo: preserve this exact owner instruction.",
-      );
-      expect(releasePrompt).not.toContain(STAGE_ONE_HEADER);
-      expect(releasePrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
-      expect(releasePrompt).not.toContain(STAGE_TWO_HEADER);
+      expect(sendInputs(h)).toHaveLength(0);
+      expect(await item(h)).toMatchObject({
+        status: "done",
+        closed: true,
+        mergeCommitSha: "merged_sha_green_1",
+        releasedMergeSha: "merged_sha_green_1",
+      });
 
       const infoMessages = spyMessages(infoSpy);
       const phaseLogs = infoMessages.filter((message) =>
         message.includes("Phase dispatched"),
       );
-      for (const phase of ["review", "post_merge_release"])
-        expect(
-          phaseLogs.some(
-            (message) =>
-              message.startsWith("[dispatch]") &&
-              message.includes(`phase=${phase}`) &&
-              message.includes("contract=custom"),
-          ),
-        ).toBe(true);
+      expect(
+        phaseLogs.some(
+          (message) =>
+            message.startsWith("[dispatch]") &&
+            message.includes("phase=review") &&
+            message.includes("contract=custom"),
+        ),
+      ).toBe(true);
       expect(
         infoMessages.some(
           (message) =>
@@ -1002,24 +1050,14 @@ describe("PR automation lifecycle", () => {
       fixture.mergeCommitSha = "merge_commit_abc1234";
       await h.harness.behavior.callRpc("refresh", null);
 
-      expect(sendInputs(h)).toHaveLength(1);
-      const releasePrompt = String(sendInputs(h)[0].input[0].text);
-      expect(releasePrompt).toContain("REPO PULSE — POST-MERGE RELEASE STAGE");
-      expect(releasePrompt).toContain("merge_commit_abc1234");
-      expect(releasePrompt).toContain("chore(release): vX.Y.Z");
-      expect(releasePrompt).toContain("bb plugin update");
-      expect(releasePrompt).toContain(
-        "Run test-bench https://github.com/owner/repo.git vX.Y.Z --json",
+      expect(sendInputs(h)).toHaveLength(0);
+      const releaseCallsAfterFirst = (h as any).hostRpcCalls.filter(
+        (call: any) => call.method === "release",
       );
-      expect(releasePrompt).toContain(MAINTAINER_CONTRACT_HEADER);
-      expect(releasePrompt).not.toContain(STAGE_ONE_HEADER);
-      expect(releasePrompt).not.toContain(STAGE_ONE_ANALYSIS_RULE);
-      expect(releasePrompt).not.toContain(STAGE_TWO_HEADER);
-      expect(releasePrompt).toContain(GATE_ORDERING_RULE);
-      expect(releasePrompt).toContain("with nothing after the gate fence");
-      expect((await item(h)).status).toBe("implementing");
-
-      await emitIdle(h, "Выпущен релиз v0.2.2\nREPO_PULSE_RESULT: done");
+      expect(releaseCallsAfterFirst).toHaveLength(1);
+      expect(releaseCallsAfterFirst[0].input.prs[0].mergeCommitSha).toBe(
+        "merge_commit_abc1234",
+      );
       expect(await item(h)).toMatchObject({
         status: "done",
         closed: true,
@@ -1028,7 +1066,9 @@ describe("PR automation lifecycle", () => {
       });
 
       await h.harness.behavior.callRpc("refresh", null);
-      expect(sendInputs(h)).toHaveLength(1);
+      expect(
+        (h as any).hostRpcCalls.filter((call: any) => call.method === "release"),
+      ).toHaveLength(1);
     } finally {
       globalThis.fetch = original;
       if (h) await h.harness.lifecycle.dispose();
@@ -1316,15 +1356,16 @@ describe("PR automation lifecycle", () => {
       expect(fixture2.mergeCalls).toEqual([
         { sha: "sha_unchanged_1", merge_method: "squash" },
       ]);
-      expect(sendInputs(h)).toHaveLength(2);
-      const releasePrompt = String(sendInputs(h)[1].input[0].text);
-      expect(releasePrompt).toContain("POST-MERGE RELEASE STAGE");
-      expect(releasePrompt).toContain("merged_sha_unchanged_1");
+      expect(sendInputs(h)).toHaveLength(1);
+      expect(
+        (h as any).hostRpcCalls.some((call: any) => call.method === "release"),
+      ).toBe(true);
       expect(await item(h)).toMatchObject({
-        status: "implementing",
+        status: "done",
         closed: true,
         headSha: "sha_unchanged_1",
         mergeCommitSha: "merged_sha_unchanged_1",
+        releasedMergeSha: "merged_sha_unchanged_1",
         takeoverPending: false,
       });
     } finally {
@@ -1379,14 +1420,18 @@ describe("PR automation lifecycle", () => {
 
       await h.harness.behavior.callRpc("refresh", null);
       await emitIdle(h, "Clean review\nREPO_PULSE_VERDICT: approve_auto");
-      fixture.checks = passingChecks();
-      fixture.commitState = "success";
-      await emitIdle(h, "No changes needed\nREPO_PULSE_RESULT: ready");
-      expect(String(sendInputs(h).at(-1).input[0].text)).toContain(
-        "POST-MERGE RELEASE STAGE",
-      );
 
-      // PR was merged and released v0.24.0 on GitHub, then the provider crashed with 404.
+      // Simulate an in-flight legacy post_merge_release upgrade thread crashing with 404
+      // after the PR was already merged and released v0.24.0 on GitHub.
+      fixture.merged = true;
+      fixture.state = "closed";
+      fixture.mergedAt = "2026-12-25T10:00:00Z";
+      const existing = await item(h);
+      await h.bb.storage.kv.set("pr-run:thr_root", {
+        phase: "post_merge_release",
+        itemId: existing.id,
+        headSha: "sha_merged_46",
+      });
       await emitIdle(
         h,
         "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
